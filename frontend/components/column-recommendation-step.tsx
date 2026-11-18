@@ -11,61 +11,12 @@ import {
 } from "lucide-react"
 import { ColumnDefinition } from "@/lib/dataset-models"
 
-// ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// Default column mock data and quick analytical goal templates for client prototyping.
-// When integrated, these goals and schema will be provided by backend AI recommendation APIs.
-// ==============================================================================
-
-/** Fallback columns used only when testing step directly without dataset upload */
-const DEMO_FALLBACK_COLUMNS: ColumnDefinition[] = [
-  { name: "Order_Date", isAiPick: true, reason: "Timeline date of each transaction", dataType: "date" },
-  { name: "Product_Category", isAiPick: true, reason: "Type of product sold", dataType: "category" },
-  { name: "Gross_Revenue", isAiPick: true, reason: "Total sales amount ($)", dataType: "numeric" },
-  { name: "Units_Sold", isAiPick: true, reason: "Number of items sold", dataType: "numeric" },
-  { name: "Customer_ID", isAiPick: false, reason: "Customer identifier code", dataType: "identifier" },
-  { name: "Postal_Code", isAiPick: false, reason: "Delivery location area", dataType: "category" },
-]
-
 /** Interface representing a 1-click quick analytical goal template */
 export interface QuickGoalExample {
   label: string
   hint: string
   columns: string[]
 }
-
-/**
- * Pure helper providing pre-configured 1-click analysis goals based on dataset context.
- * In production: Backend will generate dynamic goals based on actual column semantics.
- */
-export function getDemoQuickGoals(datasetName?: string): QuickGoalExample[] {
-  if (datasetName?.includes("Customer_Retention")) {
-    return [
-      { label: " Churn Over Time", hint: "See how retention changes month by month", columns: ["Cohort_Month", "Retention_Rate"] },
-      { label: " Best Plans", hint: "Compare retention across subscription plans", columns: ["Subscription_Plan", "Retention_Rate"] },
-      { label: " Why Users Leave", hint: "See the most common cancellation reasons", columns: ["Churn_Reason"] },
-    ]
-  }
-
-  if (datasetName?.includes("Marketing_Campaign")) {
-    return [
-      { label: " Best Ad Channels", hint: "Compare return on ad spend across platforms", columns: ["Platform", "ROI_Multiplier"] },
-      { label: " Deals Growth", hint: "Track conversions growth throughout the year", columns: ["Campaign_Month", "Conversions"] },
-      { label: " Spend vs Deals", hint: "See if spending more brings more customers", columns: ["Ad_Spend", "Conversions"] },
-    ]
-  }
-
-  // Global Sales (Default Demo)
-  return [
-    { label: " Sales Growth", hint: "See revenue changes over time", columns: ["Order_Date", "Gross_Revenue"] },
-    { label: " Top Products", hint: "Compare revenue across categories", columns: ["Product_Category", "Gross_Revenue"] },
-    { label: " Channel Margins", hint: "Compare profit across sales channels", columns: ["Sales_Channel", "Profit_Margin"] },
-  ]
-}
-
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
-// ==============================================================================
 
 // ==============================================================================
 // Pure Helper Functions (Single Responsibility Principle)
@@ -385,7 +336,8 @@ function NavigationActionButtons({
 // ==============================================================================
 
 export function ColumnRecommendationStep({
-  columns = DEMO_FALLBACK_COLUMNS,
+  columns = [],
+  goalBundles,
   datasetName,
   onBack,
   onNext,
@@ -396,8 +348,8 @@ export function ColumnRecommendationStep({
   onBack: () => void
   onNext: (chosenCols: string[]) => void
 }) {
-  const activeColumns = columns && columns.length > 0 ? columns : DEMO_FALLBACK_COLUMNS
-  const quickGoals = getDemoQuickGoals(datasetName)
+  const activeColumns = columns || []
+  const quickGoals: QuickGoalExample[] = Array.isArray(goalBundles) ? goalBundles : []
   const recommendedColumns = extractRecommendedColumnNames(activeColumns)
 
   const [selectedColumns, setSelectedColumns] = useState<string[]>(recommendedColumns)

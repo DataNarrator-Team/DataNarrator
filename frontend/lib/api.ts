@@ -200,6 +200,8 @@ export const datasetApi = {
     apiRequest(`/dataset/${id}/select-columns`, { method: "POST", body: { selected_columns } }),
   cleanMissing: (id: number, strategies: Record<string, string>) =>
     apiRequest(`/dataset/${id}/clean-missing`, { method: "POST", body: { strategies } }),
+  standardizeDates: (id: number, dateColumns: string[]) =>
+    apiRequest(`/dataset/${id}/standardize-dates`, { method: "POST", body: { date_columns: dateColumns } }),
   detectDuplicateRows: (id: number) =>
     apiRequest(`/dataset/${id}/detect-duplicate-rows`, { method: "POST", body: {} }),
 };

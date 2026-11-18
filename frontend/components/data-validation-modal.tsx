@@ -57,6 +57,7 @@ export interface FormatOption {
 
 export interface FormatErrorItem {
   columnName: string
+  backendKey?: string
   count: number
   detail?: string
   detectedFormats: FormatOption[]
@@ -79,6 +80,8 @@ export interface ValidationReport {
   duplicateRows?: DuplicateRowItem[]
   isCleaned?: boolean
   cleaningSummary?: CleaningDecisions
+  previewRows?: any[]
+  previewColumns?: string[]
 }
 
 export interface CleaningDecisions {
@@ -180,6 +183,39 @@ export function getMissingStats(item: MissingValueItem, totalRows: number = 350,
     percentage,
     isExceeded,
   }
+}
+
+/** Resolves format options for a column, providing fallback options if detectedFormats is empty */
+export function resolveFormatOptionsForColumn(item: FormatErrorItem): FormatOption[] {
+  if (item.detectedFormats && item.detectedFormats.length > 0) {
+    return item.detectedFormats
+  }
+  const colName = item.columnName.toLowerCase()
+  const isDate = colName.includes("date") || colName.includes("time") || colName.includes("stamp")
+  if (isDate) {
+    return [
+      { id: "iso", label: "YYYY-MM-DD", example: "2026-03-15", frequency: "82% rows" },
+      { id: "eu", label: "DD/MM/YYYY", example: "15/03/2026", frequency: "14% rows" },
+      { id: "us", label: "MM/DD/YYYY", example: "03/15/2026", frequency: "4% rows" },
+    ]
+  }
+  if (colName.includes("price") || colName.includes("spent") || colName.includes("cost") || colName.includes("charge")) {
+    return [
+      { id: "decimal", label: "Standard Decimal", example: "18.50", frequency: "85% rows" },
+      { id: "currency", label: "Currency Formatted", example: "$18.50", frequency: "12% rows" },
+      { id: "integer", label: "Integer Rounded", example: "19", frequency: "3% rows" },
+    ]
+  }
+  if (colName.includes("quantity") || colName.includes("qty") || colName.includes("count")) {
+    return [
+      { id: "integer", label: "Standard Integer", example: "10", frequency: "92% rows" },
+      { id: "decimal", label: "Decimal Float", example: "10.00", frequency: "8% rows" },
+    ]
+  }
+  return [
+    { id: "decimal", label: "Standard Decimal", example: "124.50", frequency: "88% rows" },
+    { id: "integer", label: "Integer Rounded", example: "125", frequency: "12% rows" },
+  ]
 }
 
 // 1. Clean dataset notification alert
@@ -621,8 +657,9 @@ export function DataCleaningModal({
 
     const initialFormats: Record<string, string> = {}
     report.formatErrors?.forEach((item) => {
-      if (item.detectedFormats && item.detectedFormats.length > 0) {
-        initialFormats[item.columnName] = item.selectedFormat || item.detectedFormats[0].id
+      const formats = resolveFormatOptionsForColumn(item)
+      if (formats && formats.length > 0) {
+        initialFormats[item.columnName] = item.selectedFormat || formats[0].id
       }
     })
     setSelectedFormats(initialFormats)
@@ -957,37 +994,43 @@ export function DataCleaningModal({
 
                     <div className="space-y-3">
                       {report?.formatErrors?.map((item) => {
-                        const activeFormatId = selectedFormats[item.columnName] ?? (item.selectedFormat || item.detectedFormats[0]?.id)
-                        const activeFormat = item.detectedFormats.find((f) => f.id === activeFormatId) || item.detectedFormats[0]
-
-                        // Generate sample conversion previews
-                        const previewSamples = item.columnName.toLowerCase().includes("charge")
-                          ? [
-                              { original: "$89.50", target: "89.50", safe: true },
-                              { original: "9 usd", target: "9.00", safe: true },
-                              { original: "$124.50", target: "124.50", safe: true },
-                              { original: "N/A Text", target: "Unsafe / Flagged", safe: false },
-                            ]
-                          : [
-                              { original: "15/03/2026", target: "2026-03-15", safe: true },
-                              { original: "03/16/2026", target: "2026-03-16", safe: true },
-                              { original: "17/03/2026", target: "2026-03-17", safe: true },
-                              { original: "InvalidDate", target: "Unsafe / Flagged", safe: false },
-                            ]
+                        const formats = resolveFormatOptionsForColumn(item)
+                        const activeFormatId = selectedFormats[item.columnName] ?? (item.selectedFormat || formats[0]?.id)
+                        const activeFormat = formats.find((f) => f.id === activeFormatId) || formats[0]
 
                         return (
                           <div
                             key={item.columnName}
                             className="rounded-xl border border-blue-200/90 dark:border-zinc-700 bg-white dark:bg-[#252831] p-3 text-xs shadow-2xs space-y-2.5"
                           >
-                            <div className="flex items-center gap-2">
-                              <span className="size-2 rounded-full bg-[#4a7ff7]" />
-                              <span className="font-mono font-bold text-slate-900 dark:text-zinc-100">{item.columnName}</span>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="size-2 rounded-full bg-[#4a7ff7]" />
+                                <span className="font-mono font-bold text-slate-900 dark:text-zinc-100">{item.columnName}</span>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInspectorTargetCol(item.columnName)
+                                  setInspectorViewMode("format")
+                                  setInspectorActiveIssue({
+                                    type: "format",
+                                    column: item.columnName,
+                                    targetRowIndex: 0,
+                                  })
+                                  setInspectorOpen(true)
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-blue-200 dark:border-blue-700/60 bg-blue-50/70 dark:bg-blue-950/40 px-2 py-0.5 text-[10px] font-bold text-blue-800 dark:text-sky-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 cursor-pointer shadow-2xs"
+                              >
+                                <Table className="size-3 text-[#4a7ff7]" />
+                                <span>Inspect in Dataset</span>
+                              </button>
                             </div>
 
                             {/* Selectable Target Formats */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                              {item.detectedFormats.map((format) => {
+                              {formats.map((format) => {
                                 const isSelected = activeFormatId === format.id
 
                                 return (

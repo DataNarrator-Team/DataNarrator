@@ -493,8 +493,8 @@ function FAQModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void })
       a: "Yes. Generated dashboards and narrative summaries can be customized, downloaded as publication-ready PDFs, or shared with teammates.",
     },
     {
-      q: "How can I try DataNarrator right now?",
-      a: "You can sign in using our demo credentials (admin / 123456) in the login card above to experience the full workspace immediately.",
+      q: "How can I get started with DataNarrator?",
+      a: "You can create a new account via the register tab or log in with your credentials to start uploading datasets and analyzing insights immediately.",
     },
   ];
 
@@ -1251,34 +1251,10 @@ export function AuthView({ onSuccess }: { onSuccess?: (role?: "admin" | "user") 
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isLoginModalOpen]);
 
-  // ==============================================================================
-  // 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-  // Quick demo accounts auto-fill helpers (admin / user demo presets)
-  // ==============================================================================
-  const fillDemoAdmin = () => {
-    setIsSignUp(false);
-    setIdentifier("admin");
-    setPassword("123456");
-    setError("");
-  };
-
-  const fillDemoUser = () => {
-    setIsSignUp(false);
-    setIdentifier("user");
-    setPassword("123456");
-    setError("");
-  };
-
-  const fillDemo = fillDemoAdmin;
-
   const handleTryDemoFromVideo = () => {
     setIsDemoOpen(false);
     setIsLoginModalOpen(true);
-    fillDemoAdmin();
   };
-  // ==============================================================================
-  // 🔴 END DEMO / SIMULATION CODE
-  // ==============================================================================
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1542,65 +1518,7 @@ export function AuthView({ onSuccess }: { onSuccess?: (role?: "admin" | "user") 
               </button>
             </form>
 
-            {/* ============================================================================== */}
-            {/* 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration] */}
-            {/* Demo Helper Hint with Auto-fill */}
-            {/* ============================================================================== */}
-            <div className="mt-4 p-2.5 rounded-xl bg-slate-50/90 dark:bg-zinc-800/60 border border-slate-200/70 dark:border-zinc-700/60 space-y-2">
-              <div className="flex items-center justify-between px-0.5">
-                <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                  Quick Demo Accounts:
-                </span>
-                <span className="text-[10px] text-slate-400 dark:text-zinc-500">
-                  Click to auto-fill
-                </span>
-              </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                {/* Admin Demo Button */}
-                <button
-                  type="button"
-                  data-testid="demo-admin-btn"
-                  onClick={fillDemoAdmin}
-                  className="group flex flex-col items-start p-2 rounded-lg bg-white dark:bg-zinc-900/60 border border-slate-200/80 dark:border-zinc-700/80 hover:border-[#4a7ff7] dark:hover:border-[#4a7ff7] transition-all text-left cursor-pointer shadow-xs hover:shadow-sm"
-                >
-                  <div className="flex items-center justify-between w-full mb-1">
-                    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-200/60 dark:border-amber-800/60">
-                      Admin
-                    </span>
-                    <span className="text-[10px] font-semibold text-[#4a7ff7] group-hover:underline">
-                      Fill
-                    </span>
-                  </div>
-                  <span className="text-[11px] font-mono text-slate-700 dark:text-zinc-300">
-                    admin / 123456
-                  </span>
-                </button>
-
-                {/* User Demo Button */}
-                <button
-                  type="button"
-                  data-testid="demo-user-btn"
-                  onClick={fillDemoUser}
-                  className="group flex flex-col items-start p-2 rounded-lg bg-white dark:bg-zinc-900/60 border border-slate-200/80 dark:border-zinc-700/80 hover:border-[#4a7ff7] dark:hover:border-[#4a7ff7] transition-all text-left cursor-pointer shadow-xs hover:shadow-sm"
-                >
-                  <div className="flex items-center justify-between w-full mb-1">
-                    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 text-[#4a7ff7] dark:bg-blue-950/70 dark:text-blue-300 border border-blue-200/60 dark:border-blue-800/60">
-                      User
-                    </span>
-                    <span className="text-[10px] font-semibold text-[#4a7ff7] group-hover:underline">
-                      Fill
-                    </span>
-                  </div>
-                  <span className="text-[11px] font-mono text-slate-700 dark:text-zinc-300">
-                    user / 123456
-                  </span>
-                </button>
-              </div>
-            </div>
-            {/* ============================================================================== */}
-            {/* 🔴 END DEMO / SIMULATION CODE */}
-            {/* ============================================================================== */}
 
             {/* Footer Switcher */}
             <div className="mt-5 pt-4 border-t border-slate-200/60 dark:border-zinc-800 text-center text-xs text-slate-600 dark:text-zinc-400">

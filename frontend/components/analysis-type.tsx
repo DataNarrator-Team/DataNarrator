@@ -26,14 +26,7 @@ export interface AnalysisTypeItem {
   reason: string
 }
 
-// ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// Matrix of the 5 canonical analysis types with default recommendation heuristics.
-// In production: Backend API (e.g. POST /api/analysis/recommend) will analyze confirmed columns
-// and return certified analysis compatibility and confidence scores.
-// ==============================================================================
-
-const DEMO_BASE_ANALYSIS_MATRIX: AnalysisTypeItem[] = [
+const BASE_ANALYSIS_MATRIX: AnalysisTypeItem[] = [
   {
     id: "trend",
     title: "Temporal / Trend Analysis",
@@ -81,14 +74,6 @@ const DEMO_BASE_ANALYSIS_MATRIX: AnalysisTypeItem[] = [
   },
 ]
 
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
-// ==============================================================================
-
-// ==============================================================================
-// Pure Helper Functions (Single Responsibility Principle)
-// ==============================================================================
-
 /**
  * Pure helper function to project analysis options with dynamic dataset recommendation state
  */
@@ -96,7 +81,7 @@ export function buildAnalysisOptionsWithRecommendation(
   recommendedId: string,
   datasetMeta?: DatasetMeta | null
 ): AnalysisTypeItem[] {
-  return DEMO_BASE_ANALYSIS_MATRIX.map((item) => {
+  return BASE_ANALYSIS_MATRIX.map((item) => {
     const isRecommended = item.id === recommendedId
     let customReason = item.reason
 

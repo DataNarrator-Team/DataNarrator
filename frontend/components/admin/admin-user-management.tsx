@@ -74,77 +74,7 @@ export interface ManagedUser {
   deletionRequestedAt?: string;
 }
 
-// ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// Mock users storage key & initial demo dataset
-// ==============================================================================
-const STORAGE_KEY_ADMIN_USERS = "datanarrator_admin_managed_users";
 
-const INITIAL_USERS: ManagedUser[] = [
-  {
-    id: "usr-001",
-    name: "System Administrator",
-    username: "admin",
-    email: "admin@datanarrator.ai",
-    role: "admin",
-    status: "active",
-    joinedDate: "2024-01-10",
-    lastActive: "Just now",
-    datasetsCount: 24,
-    avatarBg: "bg-amber-500",
-  },
-  {
-    id: "usr-002",
-    name: "Shahad Saif",
-    username: "shahad_saif",
-    email: "shahad.saif@example.com",
-    role: "user",
-    status: "active",
-    joinedDate: "2024-02-14",
-    lastActive: "15 minutes ago",
-    datasetsCount: 12,
-    avatarBg: "bg-blue-600",
-  },
-  {
-    id: "usr-003",
-    name: "Rayan Al-Harbi",
-    username: "rayan_h",
-    email: "rayan.harbi@analytics.sa",
-    role: "user",
-    status: "active",
-    joinedDate: "2024-02-28",
-    lastActive: "3 hours ago",
-    datasetsCount: 19,
-    avatarBg: "bg-emerald-600",
-  },
-  {
-    id: "usr-004",
-    name: "Nora Al-Otaibi",
-    username: "nora_otb",
-    email: "nora.otaibi@company.com",
-    role: "user",
-    status: "active",
-    joinedDate: "2024-03-01",
-    lastActive: "Yesterday",
-    datasetsCount: 7,
-    avatarBg: "bg-purple-600",
-  },
-  {
-    id: "usr-005",
-    name: "Mona Al-Shehri",
-    username: "mona_sh",
-    email: "mona.shehri@cloudtech.sa",
-    role: "user",
-    status: "suspended",
-    joinedDate: "2024-03-18",
-    lastActive: "2 weeks ago",
-    datasetsCount: 1,
-    avatarBg: "bg-slate-600",
-  },
-];
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
-// ==============================================================================
 
 export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequests?: () => void } = {}) {
   const { profile } = useAuth();
@@ -188,87 +118,10 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
     });
   }, []);
 
-  useEffect(() => {
-    // Demo fallback disabled: users come from the backend (see loadBackendUsers)
-    if (true) return;
-    const loadAndSyncUsers = () => {
-      try {
-        const stored = localStorage.getItem(STORAGE_KEY_ADMIN_USERS);
-        const baseList: ManagedUser[] = stored ? JSON.parse(stored) : INITIAL_USERS;
 
-        // Cleanse old inactive records, remove Fahad, and normalize role to admin or user
-        let migrated: ManagedUser[] = baseList
-          .filter(
-            (u) =>
-              u.username !== "fahad_g" &&
-              !u.name?.toLowerCase().includes("fahad")
-          )
-          .map((u) => ({
-            ...u,
-            role: (u.role === "admin" ? "admin" : "user") as ManagedUser["role"],
-            status: (u.status as any) === "inactive" ? "suspended" : (u.status as ManagedUser["status"]),
-          }));
 
-        // Ensure Mona Al-Shehri exists as a suspended user example
-        if (!migrated.some((u) => u.username === "mona_sh")) {
-          const mona = INITIAL_USERS.find((u) => u.username === "mona_sh");
-          if (mona) migrated.push(mona);
-        }
-
-        // Overlay deletion requests from shared storage
-        const deletionReqs = getAccountDeletionRequests();
-        const pendingMap = new Map(
-          deletionReqs.filter((r) => r.status === "pending").map((r) => [r.username.toLowerCase(), r])
-        );
-
-        migrated = migrated.map((u) => {
-          const pending = pendingMap.get(u.username.toLowerCase());
-          if (pending) {
-            return {
-              ...u,
-              status: "deletion_requested" as const,
-              deletionReason: pending.reason,
-              deletionRequestedAt: pending.requestedAt,
-            };
-          }
-          if (u.status === "deletion_requested" && !pending) {
-            return {
-              ...u,
-              status: "active" as const,
-              deletionReason: undefined,
-              deletionRequestedAt: undefined,
-            };
-          }
-          return u;
-        });
-
-        setUsers(migrated);
-        localStorage.setItem(STORAGE_KEY_ADMIN_USERS, JSON.stringify(migrated));
-      } catch {
-        setUsers(INITIAL_USERS);
-      }
-    };
-
-    loadAndSyncUsers();
-    window.addEventListener(EVENT_DELETION_REQUESTS_CHANGED, loadAndSyncUsers);
-    window.addEventListener("storage", loadAndSyncUsers);
-    return () => {
-      window.removeEventListener(EVENT_DELETION_REQUESTS_CHANGED, loadAndSyncUsers);
-      window.removeEventListener("storage", loadAndSyncUsers);
-    };
-  }, []);
-  // ==============================================================================
-  // 🔴 END DEMO / SIMULATION CODE
-  // ==============================================================================
-
-  // Save changes to localStorage
   const updateUsers = (newUsers: ManagedUser[]) => {
     setUsers(newUsers);
-    try {
-      localStorage.setItem(STORAGE_KEY_ADMIN_USERS, JSON.stringify(newUsers));
-    } catch (e) {
-      console.error(e);
-    }
   };
 
   // Filtered users

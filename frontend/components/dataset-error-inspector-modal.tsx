@@ -152,122 +152,19 @@ export function getRowIssues(row: TableRow, allColumns: string[], report?: Valid
 }
 
 // ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// Mock dataset row generation for preview and error inspection table
-// When integrated with a real backend, rows will be fetched via pagination (e.g. GET /api/datasets/:id/rows)
-// ==============================================================================
-export function getSampleRows(datasetName: string = "", columns: string[] = []): TableRow[] {
-  let sampleRows: TableRow[] = []
-
-  if (datasetName.includes("Customer_Retention")) {
-    const plans = ["Pro Annual", "Starter", "Enterprise", "Starter", "Pro Annual", "Starter", "Enterprise", "Starter", "Pro Annual", "Starter", "Enterprise", "Starter"]
-    const months = ["2026-01", "2026-01", "2026-02", "2026-02", "2026-03", "2026-03", "2026-04", "2026-04", "2026-05", "2026-05", "2026-06", "2026-06"]
-    const retRates = ["92.4%", "76.0%", "96.2%", "68.5%", "88.0%", "72.1%", "94.8%", "64.2%", "85.0%", "69.0%", "97.1%", "63.5%"]
-
-    sampleRows = [
-      { rowNum: 1, Cohort_Month: months[0], Subscription_Plan: plans[0], Retention_Rate: retRates[0], Monthly_Charges: "79.99", Active_Subscribers: "1,240", Churn_Reason: "High Pricing", User_ID: "USR-1001", Status: "Active", Customer_ID_Alt: "USR-1001" },
-      { rowNum: 2, Cohort_Month: months[1], Subscription_Plan: plans[1], Retention_Rate: retRates[1], Monthly_Charges: "$89.50", Active_Subscribers: "890", Churn_Reason: null, User_ID: "USR-1002", Status: "Active", Customer_ID_Alt: "USR-1002" },
-      { rowNum: 3, Cohort_Month: months[2], Subscription_Plan: plans[2], Retention_Rate: retRates[2], Monthly_Charges: "119.00", Active_Subscribers: "450", Churn_Reason: "Poor Support", User_ID: "USR-1003", Status: "Paused", Customer_ID_Alt: "USR-1003" },
-      { rowNum: 4, Cohort_Month: months[3], Subscription_Plan: plans[3], Retention_Rate: retRates[3], Monthly_Charges: "64.00", Active_Subscribers: "1,100", Churn_Reason: null, User_ID: "USR-1004", Status: "Active", Customer_ID_Alt: "USR-1004" },
-      { rowNum: 5, Cohort_Month: months[4], Subscription_Plan: plans[4], Retention_Rate: retRates[4], Monthly_Charges: "$124.50", Active_Subscribers: "980", Churn_Reason: "Competitor Switch", User_ID: "USR-1005", Status: "Canceled", Customer_ID_Alt: "USR-1005" },
-      { rowNum: 6, Cohort_Month: months[5], Subscription_Plan: plans[5], Retention_Rate: retRates[5], Monthly_Charges: "89.00", Active_Subscribers: null, Churn_Reason: null, User_ID: "USR-1006", Status: "Active", Customer_ID_Alt: "USR-1006-OLD" },
-      { rowNum: 7, Cohort_Month: months[6], Subscription_Plan: plans[6], Retention_Rate: retRates[6], Monthly_Charges: "99.50", Active_Subscribers: "610", Churn_Reason: "Feature Gap", User_ID: "USR-1007", Status: "Active", Customer_ID_Alt: "USR-1007" },
-      { rowNum: 8, Cohort_Month: months[7], Subscription_Plan: plans[7], Retention_Rate: retRates[7], Monthly_Charges: "49.99", Active_Subscribers: "1,400", Churn_Reason: null, User_ID: "USR-1008", Status: "Active", Customer_ID_Alt: "USR-1008" },
-      { rowNum: 9, Cohort_Month: months[8], Subscription_Plan: plans[8], Retention_Rate: retRates[8], Monthly_Charges: "9 usd", Active_Subscribers: "830", Churn_Reason: "Budget Cut", User_ID: "USR-1009", Status: "Active", Customer_ID_Alt: "USR-1009" },
-      { rowNum: 10, Cohort_Month: months[9], Subscription_Plan: plans[9], Retention_Rate: retRates[9], Monthly_Charges: "119.00", Active_Subscribers: "1,050", Churn_Reason: null, User_ID: "USR-1010", Status: "Active", Customer_ID_Alt: "USR-1010" },
-      { rowNum: 11, Cohort_Month: months[10], Subscription_Plan: plans[10], Retention_Rate: retRates[10], Monthly_Charges: "84.50", Active_Subscribers: "520", Churn_Reason: "Low Engagement", User_ID: "USR-1011", Status: "Canceled", Customer_ID_Alt: "USR-1011" },
-      { rowNum: 12, Cohort_Month: months[11], Subscription_Plan: plans[11], Retention_Rate: retRates[11], Monthly_Charges: "99.00", Active_Subscribers: null, Churn_Reason: null, User_ID: "USR-1012", Status: "Active", Customer_ID_Alt: "USR-1012-ALT" },
-      { rowNum: 13, Cohort_Month: "2026-07", Subscription_Plan: "Pro Annual", Retention_Rate: "93.1%", Monthly_Charges: "79.99", Active_Subscribers: "1,310", Churn_Reason: null, User_ID: "USR-1013", Status: "Active", Customer_ID_Alt: "USR-1013" },
-      { rowNum: 14, Cohort_Month: "2026-07", Subscription_Plan: "Starter", Retention_Rate: "71.4%", Monthly_Charges: "49.99", Active_Subscribers: "1,150", Churn_Reason: "High Pricing", User_ID: "USR-1014", Status: "Paused", Customer_ID_Alt: "USR-1014" },
-      { rowNum: 15, Cohort_Month: "2026-08", Subscription_Plan: "Enterprise", Retention_Rate: "98.0%", Monthly_Charges: "199.00", Active_Subscribers: "420", Churn_Reason: null, User_ID: "USR-1015", Status: "Active", Customer_ID_Alt: "USR-1015" },
-      { rowNum: 16, Cohort_Month: "2026-08", Subscription_Plan: "Starter", Retention_Rate: "69.8%", Monthly_Charges: "$54.00", Active_Subscribers: "990", Churn_Reason: "Poor Support", User_ID: "USR-1016", Status: "Canceled", Customer_ID_Alt: "USR-1016" },
-      { rowNum: 17, Cohort_Month: "2026-09", Subscription_Plan: "Pro Annual", Retention_Rate: "89.5%", Monthly_Charges: "79.99", Active_Subscribers: "1,450", Churn_Reason: null, User_ID: "USR-1017", Status: "Active", Customer_ID_Alt: "USR-1017" },
-      { rowNum: 18, Cohort_Month: "2026-09", Subscription_Plan: "Starter", Retention_Rate: "73.2%", Monthly_Charges: "49.99", Active_Subscribers: null, Churn_Reason: null, User_ID: "USR-1018", Status: "Active", Customer_ID_Alt: "USR-1018" },
-      { rowNum: 19, Cohort_Month: "2026-10", Subscription_Plan: "Enterprise", Retention_Rate: "95.5%", Monthly_Charges: "199.00", Active_Subscribers: "480", Churn_Reason: null, User_ID: "USR-1019", Status: "Active", Customer_ID_Alt: "USR-1019" },
-      { rowNum: 20, Cohort_Month: "2026-10", Subscription_Plan: "Starter", Retention_Rate: "66.0%", Monthly_Charges: "49.99", Active_Subscribers: "1,220", Churn_Reason: "Competitor Switch", User_ID: "USR-1020", Status: "Canceled", Customer_ID_Alt: "USR-1020" },
-      { rowNum: 21, Cohort_Month: "2026-11", Subscription_Plan: "Pro Annual", Retention_Rate: "91.0%", Monthly_Charges: "79.99", Active_Subscribers: "1,520", Churn_Reason: null, User_ID: "USR-1021", Status: "Active", Customer_ID_Alt: "USR-1021" },
-      { rowNum: 22, Cohort_Month: "2026-03", Subscription_Plan: "Pro Annual", Retention_Rate: "88.0%", Monthly_Charges: "$124.50", Active_Subscribers: "980", Churn_Reason: "Competitor Switch", User_ID: "USR-1005", Status: "Canceled", Customer_ID_Alt: "USR-1005" },
-      { rowNum: 23, Cohort_Month: "2026-12", Subscription_Plan: "Enterprise", Retention_Rate: "97.2%", Monthly_Charges: "199.00", Active_Subscribers: "510", Churn_Reason: null, User_ID: "USR-1023", Status: "Active", Customer_ID_Alt: "USR-1023" },
-      { rowNum: 24, Cohort_Month: "2026-12", Subscription_Plan: "Starter", Retention_Rate: "68.0%", Monthly_Charges: "49.99", Active_Subscribers: null, Churn_Reason: "High Pricing", User_ID: "USR-1024", Status: "Paused", Customer_ID_Alt: "USR-1024" },
-      { rowNum: 25, Cohort_Month: "2026-12", Subscription_Plan: "Pro Annual", Retention_Rate: "94.0%", Monthly_Charges: "79.99", Active_Subscribers: "1,600", Churn_Reason: null, User_ID: "USR-1025", Status: "Active", Customer_ID_Alt: "USR-1025" },
-      { rowNum: 26, Cohort_Month: "2026-12", Subscription_Plan: "Pro Annual", Retention_Rate: "94.0%", Monthly_Charges: "79.99", Active_Subscribers: "1,600", Churn_Reason: null, User_ID: "USR-1025", Status: "Active", Customer_ID_Alt: "USR-1025" },
-      { rowNum: 27, Cohort_Month: "2027-01", Subscription_Plan: "Enterprise", Retention_Rate: "96.8%", Monthly_Charges: "199.00", Active_Subscribers: "530", Churn_Reason: null, User_ID: "USR-1027", Status: "Active", Customer_ID_Alt: "USR-1027" },
-      { rowNum: 28, Cohort_Month: "2027-01", Subscription_Plan: "Starter", Retention_Rate: "72.0%", Monthly_Charges: "49.99", Active_Subscribers: "1,350", Churn_Reason: null, User_ID: "USR-1028", Status: "Active", Customer_ID_Alt: "USR-1028" },
-      { rowNum: 29, Cohort_Month: "2027-02", Subscription_Plan: "Pro Annual", Retention_Rate: "90.4%", Monthly_Charges: "79.99", Active_Subscribers: "1,490", Churn_Reason: null, User_ID: "USR-1029", Status: "Active", Customer_ID_Alt: "USR-1029" },
-      { rowNum: 30, Cohort_Month: "2027-02", Subscription_Plan: "Starter", Retention_Rate: "65.5%", Monthly_Charges: "49.99", Active_Subscribers: "920", Churn_Reason: "Budget Cut", User_ID: "USR-1030", Status: "Canceled", Customer_ID_Alt: "USR-1030" },
-    ]
-  } else if (datasetName.includes("Global_Sales")) {
-    sampleRows = [
-      { rowNum: 1, Order_ID: "ORD-901", Order_Date: "2026-03-15", Customer_Postal_Code: "94103", Discount_Rate: "0.15", Sales_Revenue: "1,420.50", Postal_Code_Copy: "94103" },
-      { rowNum: 2, Order_ID: "ORD-902", Order_Date: "15/03/2026", Customer_Postal_Code: null, Discount_Rate: "0.10", Sales_Revenue: "890.00", Postal_Code_Copy: "94103" },
-      { rowNum: 3, Order_ID: "ORD-903", Order_Date: "2026-03-16", Customer_Postal_Code: "10001", Discount_Rate: "0.00", Sales_Revenue: "2,150.00", Postal_Code_Copy: "10001" },
-      { rowNum: 4, Order_ID: "ORD-904", Order_Date: "03/16/2026", Customer_Postal_Code: "90210", Discount_Rate: null, Sales_Revenue: "650.00", Postal_Code_Copy: "90210" },
-      { rowNum: 5, Order_ID: "ORD-905", Order_Date: "2026-03-17", Customer_Postal_Code: null, Discount_Rate: "0.20", Sales_Revenue: "3,400.00", Postal_Code_Copy: "30301" },
-      { rowNum: 6, Order_ID: "ORD-906", Order_Date: "2026-03-17", Customer_Postal_Code: "60601", Discount_Rate: "0.05", Sales_Revenue: "1,890.00", Postal_Code_Copy: "60601" },
-      { rowNum: 7, Order_ID: "ORD-907", Order_Date: "17/03/2026", Customer_Postal_Code: null, Discount_Rate: "0.00", Sales_Revenue: "920.00", Postal_Code_Copy: "94103" },
-      { rowNum: 8, Order_ID: "ORD-908", Order_Date: "2026-03-18", Customer_Postal_Code: "33101", Discount_Rate: null, Sales_Revenue: "2,410.00", Postal_Code_Copy: "33101" },
-      { rowNum: 9, Order_ID: "ORD-909", Order_Date: "18/03/2026", Customer_Postal_Code: "94103", Discount_Rate: "0.15", Sales_Revenue: "9 usd", Postal_Code_Copy: "94103" },
-      { rowNum: 10, Order_ID: "ORD-910", Order_Date: "2026-03-19", Customer_Postal_Code: null, Discount_Rate: "0.10", Sales_Revenue: "1,200.00", Postal_Code_Copy: "94103" },
-      { rowNum: 11, Order_ID: "ORD-911", Order_Date: "2026-03-20", Customer_Postal_Code: "75001", Discount_Rate: "0.00", Sales_Revenue: "3,100.00", Postal_Code_Copy: "75001" },
-      { rowNum: 12, Order_ID: "ORD-912", Order_Date: "20/03/2026", Customer_Postal_Code: null, Discount_Rate: "0.25", Sales_Revenue: "450.00", Postal_Code_Copy: "75001" },
-      { rowNum: 13, Order_ID: "ORD-913", Order_Date: "2026-03-21", Customer_Postal_Code: "94107", Discount_Rate: "0.10", Sales_Revenue: "1,850.00", Postal_Code_Copy: "94107" },
-      { rowNum: 14, Order_ID: "ORD-903", Order_Date: "2026-03-16", Customer_Postal_Code: "10001", Discount_Rate: "0.00", Sales_Revenue: "2,150.00", Postal_Code_Copy: "10001" },
-      { rowNum: 15, Order_ID: "ORD-915", Order_Date: "2026-03-22", Customer_Postal_Code: "78701", Discount_Rate: "0.00", Sales_Revenue: "2,600.00", Postal_Code_Copy: "78701" },
-      { rowNum: 16, Order_ID: "ORD-916", Order_Date: "22/03/2026", Customer_Postal_Code: null, Discount_Rate: "0.15", Sales_Revenue: "1,100.00", Postal_Code_Copy: "78701" },
-      { rowNum: 17, Order_ID: "ORD-917", Order_Date: "2026-03-23", Customer_Postal_Code: "10012", Discount_Rate: "0.20", Sales_Revenue: "3,150.00", Postal_Code_Copy: "10012" },
-      { rowNum: 18, Order_ID: "ORD-918", Order_Date: "2026-03-23", Customer_Postal_Code: "90001", Discount_Rate: null, Sales_Revenue: "800.00", Postal_Code_Copy: "90001" },
-      { rowNum: 19, Order_ID: "ORD-919", Order_Date: "2026-03-24", Customer_Postal_Code: "30309", Discount_Rate: "0.05", Sales_Revenue: "1,750.00", Postal_Code_Copy: "30309" },
-      { rowNum: 20, Order_ID: "ORD-920", Order_Date: "2026-03-24", Customer_Postal_Code: "94103", Discount_Rate: "0.00", Sales_Revenue: "2,400.00", Postal_Code_Copy: "94103" },
-      { rowNum: 21, Order_ID: "ORD-921", Order_Date: "2026-03-25", Customer_Postal_Code: null, Discount_Rate: "0.10", Sales_Revenue: "1,350.00", Postal_Code_Copy: "94103" },
-      { rowNum: 22, Order_ID: "ORD-922", Order_Date: "25/03/2026", Customer_Postal_Code: "60611", Discount_Rate: "0.25", Sales_Revenue: "4,200.00", Postal_Code_Copy: "60611" },
-      { rowNum: 23, Order_ID: "ORD-923", Order_Date: "2026-03-26", Customer_Postal_Code: "33139", Discount_Rate: "0.00", Sales_Revenue: "950.00", Postal_Code_Copy: "33139" },
-      { rowNum: 24, Order_ID: "ORD-924", Order_Date: "2026-03-26", Customer_Postal_Code: "75002", Discount_Rate: null, Sales_Revenue: "1,600.00", Postal_Code_Copy: "75002" },
-      { rowNum: 25, Order_ID: "ORD-925", Order_Date: "2026-03-27", Customer_Postal_Code: "94103", Discount_Rate: "0.15", Sales_Revenue: "2,050.00", Postal_Code_Copy: "94103" },
-      { rowNum: 26, Order_ID: "ORD-925", Order_Date: "2026-03-27", Customer_Postal_Code: "94103", Discount_Rate: "0.15", Sales_Revenue: "2,050.00", Postal_Code_Copy: "94103" },
-      { rowNum: 27, Order_ID: "ORD-927", Order_Date: "2026-03-28", Customer_Postal_Code: "10001", Discount_Rate: "0.00", Sales_Revenue: "1,450.00", Postal_Code_Copy: "10001" },
-      { rowNum: 28, Order_ID: "ORD-928", Order_Date: "2026-03-28", Customer_Postal_Code: null, Discount_Rate: "0.10", Sales_Revenue: "880.00", Postal_Code_Copy: "10001" },
-      { rowNum: 29, Order_ID: "ORD-911", Order_Date: "2026-03-20", Customer_Postal_Code: "75001", Discount_Rate: "0.00", Sales_Revenue: "3,100.00", Postal_Code_Copy: "75001" },
-      { rowNum: 30, Order_ID: "ORD-930", Order_Date: "2026-03-29", Customer_Postal_Code: "94107", Discount_Rate: "0.00", Sales_Revenue: "1,980.00", Postal_Code_Copy: "94107" },
-    ]
-  } else {
-    const cols = columns.length > 0 ? columns : ["ID", "Category", "Metric", "Date"]
-    for (let i = 1; i <= 32; i++) {
-      if (i === 12 && sampleRows.length >= 2) {
-        // Exact duplicate of Row 2
-        sampleRows.push({ ...sampleRows[1], rowNum: 12 })
-        continue
-      }
-      const rowObj: TableRow = { rowNum: i }
-      cols.forEach((c) => {
-        if (i % 3 === 0 && (c.toLowerCase().includes("reason") || c.toLowerCase().includes("tag") || c.toLowerCase().includes("code") || c.toLowerCase().includes("postal"))) {
-          rowObj[c] = null
-        } else if (i % 4 === 0 && (c.toLowerCase().includes("date") || c.toLowerCase().includes("time"))) {
-          rowObj[c] = "15/03/2026"
-        } else if (i % 5 === 0 && (c.toLowerCase().includes("price") || c.toLowerCase().includes("charge") || c.toLowerCase().includes("rate"))) {
-          rowObj[c] = "9 usd"
-        } else {
-          rowObj[c] = `${c.slice(0, 3).toUpperCase()}-${100 + i}`
-        }
-      })
-      sampleRows.push(rowObj)
-    }
+export function getSampleRows(
+  datasetName: string = "",
+  columns: string[] = [],
+  report?: ValidationReport
+): TableRow[] {
+  if (report?.previewRows && report.previewRows.length > 0) {
+    return report.previewRows.map((r, i) => ({
+      ...r,
+      rowNum: r.rowNum ?? i + 1,
+    }))
   }
-
-  // Ensure any column defined in columns has a default non-undefined value if missing from mock
-  if (columns.length > 0) {
-    sampleRows.forEach((r, idx) => {
-      columns.forEach((c) => {
-        if (r[c] === undefined) {
-          r[c] = `Record_${idx + 1}`
-        }
-      })
-    })
-  }
-
-  return sampleRows
+  return []
 }
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
 // ==============================================================================
 
 /**
@@ -407,23 +304,25 @@ export function DatasetErrorInspectorContent({
 
   // Extract all columns
   const allColumns: string[] = useMemo(() => {
+    if (report?.previewColumns && report.previewColumns.length > 0) {
+      return report.previewColumns
+    }
     if (datasetMeta?.columns && datasetMeta.columns.length > 0) {
       return datasetMeta.columns.map((c: any) => (typeof c === "string" ? c : c.name)) as string[]
     }
-    const sample = getSampleRows(activeDatasetName)
-    if (sample.length > 0) {
-      return Object.keys(sample[0]).filter((k) => k !== "rowNum")
+    if (report?.previewRows && report.previewRows.length > 0) {
+      return Object.keys(report.previewRows[0]).filter((k) => k !== "rowNum")
     }
-    return ["Column1", "Column2", "Column3", "Column4", "Column5"]
-  }, [datasetMeta, activeDatasetName])
+    return []
+  }, [datasetMeta, report])
 
   // Get raw sample dataset rows with cleaning applied if dataset is cleaned
   const rawRows = useMemo(() => {
-    let rows = getSampleRows(activeDatasetName, allColumns)
+    let rows = getSampleRows(activeDatasetName, allColumns, report)
 
     if (report?.isCleaned) {
       const summary = report.cleaningSummary
-      const removedIndices = summary?.removedDuplicateRowIndices || [14, 29, 22, 12]
+      const removedIndices = summary?.removedDuplicateRowIndices || []
       const fills = summary?.missingFillValues || {}
 
       // 1. Filter out duplicate rows that were purged
@@ -441,21 +340,9 @@ export function DatasetErrorInspectorContent({
           if (isMissing) {
             const fillType = fills[col] || "mode"
             if (fillType === "mean") {
-              row[col] = col.toLowerCase().includes("charge")
-                ? "84.50"
-                : col.toLowerCase().includes("subscriber")
-                ? "980"
-                : col.toLowerCase().includes("revenue") || col.toLowerCase().includes("sales")
-                ? "1,850.00"
-                : "0.10"
+              row[col] = "0"
             } else if (fillType === "mode") {
-              row[col] = col.toLowerCase().includes("reason")
-                ? "High Pricing"
-                : col.toLowerCase().includes("postal")
-                ? "94103"
-                : col.toLowerCase().includes("plan")
-                ? "Pro Annual"
-                : "Active"
+              row[col] = "Standard"
             } else if (fillType === "null") {
               row[col] = "null"
             } else if (fillType === "NaN") {

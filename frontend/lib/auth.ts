@@ -14,39 +14,30 @@ export interface UserProfile {
   role?: "admin" | "user";
 }
 
-// ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// ==============================================================================
-const DEFAULT_PROFILE: UserProfile = {
-  displayName: "Shahad Saif",
-  username: "shahad_saif",
-  email: "shahad.saif@example.com",
+
+const EMPTY_PROFILE: UserProfile = {
+  displayName: "",
+  username: "",
+  email: "",
   role: "user",
 };
 
-export const ADMIN_PROFILE: UserProfile = {
-  displayName: "System Administrator",
-  username: "admin",
-  email: "admin@datanarrator.ai",
-  role: "admin",
-};
-
 export function getStoredUserProfile(): UserProfile {
-  if (typeof window === "undefined") return DEFAULT_PROFILE;
+  if (typeof window === "undefined") return EMPTY_PROFILE;
   try {
     const raw = localStorage.getItem(STORAGE_KEY_USER_PROFILE);
-    if (!raw) return DEFAULT_PROFILE;
+    if (!raw) return EMPTY_PROFILE;
     const parsed = JSON.parse(raw);
-    const username = parsed.username || DEFAULT_PROFILE.username;
+    const username = parsed.username || "";
     const isAdminUser = username.toLowerCase() === "admin" || parsed.role === "admin";
     return {
-      displayName: parsed.displayName || (isAdminUser ? ADMIN_PROFILE.displayName : DEFAULT_PROFILE.displayName),
+      displayName: parsed.displayName || parsed.display_name || username || "User",
       username,
-      email: parsed.email || (isAdminUser ? ADMIN_PROFILE.email : DEFAULT_PROFILE.email),
+      email: parsed.email || "",
       role: isAdminUser ? "admin" : (parsed.role || "user"),
     };
   } catch (e) {
-    return DEFAULT_PROFILE;
+    return EMPTY_PROFILE;
   }
 }
 
@@ -61,9 +52,7 @@ export function saveStoredUserProfile(profile: Partial<UserProfile>): void {
     // ignore storage error
   }
 }
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
-// ==============================================================================
+
 
 export function getIsLoggedIn(): boolean {
   if (typeof window === "undefined") return false;
@@ -152,10 +141,7 @@ export async function registerWithBackend(data: {
   return profile;
 }
 
-// ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// Mock Account Deletion Request Store (uses localStorage instead of database tables)
-// ==============================================================================
+
 export const STORAGE_KEY_DELETION_REQUESTS = "datanarrator_account_deletion_requests";
 export const EVENT_DELETION_REQUESTS_CHANGED = "datanarrator_deletion_requests_changed";
 
@@ -308,9 +294,7 @@ export function userDeleteAccount(profile: UserProfile): void {
   });
   logout();
 }
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
-// ==============================================================================
+
 
 export function login(): void {
   setLoggedIn(true);
@@ -318,7 +302,7 @@ export function login(): void {
 
 export function useAuth() {
   const [isLoggedIn, setIsLoggedInState] = useState<boolean>(false);
-  const [profile, setProfileState] = useState<UserProfile>(DEFAULT_PROFILE);
+  const [profile, setProfileState] = useState<UserProfile>(EMPTY_PROFILE);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   useEffect(() => {

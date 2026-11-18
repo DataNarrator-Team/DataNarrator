@@ -36,10 +36,6 @@ export function AdminDeletionRequests() {
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  // ==============================================================================
-  // 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-  // In real backend, requests will be fetched and mutated via API endpoints (e.g. GET/POST /api/admin/deletion-requests)
-  // ==============================================================================
   const syncRequests = () => {
     setRequests(getAccountDeletionRequests());
   };
@@ -65,9 +61,6 @@ export function AdminDeletionRequests() {
     syncRequests();
     showToast(`Account for "${req.userDisplayName}" restored. User can log in again.`, "info");
   };
-  // ==============================================================================
-  // 🔴 END DEMO / SIMULATION CODE
-  // ==============================================================================
 
   const filteredRequests = requests.filter((r) => {
     const matchesSearch =

@@ -33,7 +33,7 @@ import { ColumnRecommendationStep } from "@/components/column-recommendation-ste
 import { AnalysisType } from "@/components/analysis-type"
 import { resolveDynamicChartRecommendation } from "@/components/chart-selection-step"
 import { StoryDashboard } from "@/components/story-dashboard"
-import { DATASET_REGISTRY, DatasetMeta, ColumnDefinition } from "@/lib/dataset-models"
+import { DatasetMeta, ColumnDefinition } from "@/lib/dataset-models"
 import { datasetApi, analysisApi, ANALYSIS_TYPE_MAP } from "@/lib/api"
 import {
   buildDatasetMetaFromBackend,
@@ -90,6 +90,32 @@ function revalidateDatasetAfterCleaning(
   }
 }
 
+/**
+ * Extracts backend column keys for date columns that have a format standardization decision.
+ */
+function extractDateColumnsForStandardization(
+  decisions: CleaningDecisions,
+  report?: ValidationReport
+): string[] {
+  const dateColumns: string[] = []
+  const formatErrors = report?.formatErrors || []
+
+  formatErrors.forEach((f) => {
+    const isSelected = Boolean(decisions.selectedFormats?.[f.columnName])
+    const isDateCol =
+      f.columnName.toLowerCase().includes("date") ||
+      f.columnName.toLowerCase().includes("time") ||
+      f.detectedFormats?.some((fmt) => fmt.id === "iso" || fmt.id === "eu" || fmt.id === "us")
+
+    if (isSelected && isDateCol) {
+      const backendKey = (f as any).backendKey || f.columnName
+      dateColumns.push(backendKey)
+    }
+  })
+
+  return dateColumns
+}
+
 const ALLOWED_EXTS = [".csv", ".xlsx", ".xls"]
 
 function getFileExtension(name: string) {
@@ -107,198 +133,6 @@ function formatBytes(bytes: number) {
   const i = Math.floor(Math.log(bytes) / Math.log(1024))
   return `${parseFloat((bytes / Math.pow(1024, i)).toFixed(1))} ${sizes[i]}`
 }
-
-// ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// Simulated dataset quality report generation & column metadata resolution
-// When integrated with backend, this logic will be provided by backend validation API
-// ==============================================================================
-function createReport(name: string): ValidationReport {
-  if (name.includes("Global_Sales")) {
-    return {
-      missingValues: [
-        { columnName: "Customer_Postal_Code", count: 42, dataType: "text", defaultFill: "mode" },
-        { columnName: "Discount_Rate", count: 18, dataType: "numeric", defaultFill: "mean" },
-      ],
-      formatErrors: [
-        {
-          columnName: "Order_Date",
-          count: 7,
-          detail: "Mixed date notations detected in transaction rows",
-          detectedFormats: [
-            { id: "iso", label: "YYYY-MM-DD", example: "2026-03-15", frequency: "82% rows" },
-            { id: "eu", label: "DD/MM/YYYY", example: "15/03/2026", frequency: "14% rows" },
-            { id: "us", label: "MM/DD/YYYY", example: "03/15/2026", frequency: "4% rows" },
-          ],
-        },
-      ],
-      duplicateRows: [
-        {
-          id: "dup-row-18",
-          rowIndex: 18,
-          duplicateOfIndex: 4,
-          matchType: "exact",
-          matchRate: "100%",
-          rowData: {
-            Order_ID: "ORD-9481",
-            Customer_Postal_Code: "94103",
-            Product_Category: "Technology",
-            Discount_Rate: "0.15",
-          },
-          reason: "Exact duplicate transaction row matching Row #4",
-        },
-      ],
-
-    }
-  }
-
-  if (name.includes("Customer_Retention")) {
-    return {
-      missingValues: [
-        {
-          columnName: "Churn_Reason",
-          count: 124,
-          dataType: "text",
-          defaultFill: "mode",
-          percentage: 35,
-          isExceededLimit: true,
-          limitThreshold: 20,
-        },
-        {
-          columnName: "Active_Subscribers",
-          count: 8,
-          dataType: "numeric",
-          defaultFill: "mean",
-          percentage: 2,
-          isExceededLimit: false,
-          limitThreshold: 20,
-        },
-      ],
-      formatErrors: [
-        {
-          columnName: "Monthly_Charges",
-          count: 12,
-          detail: "Currency symbols ($) mixed with pure numeric values",
-          detectedFormats: [
-            { id: "float", label: "Pure Numeric Float (124.50)", example: "124.50", frequency: "88% rows" },
-            { id: "currency", label: "Currency Prefixed ($124.50)", example: "$124.50", frequency: "12% rows" },
-          ],
-        },
-      ],
-      duplicateRows: [
-        {
-          id: "dup-row-22",
-          rowIndex: 22,
-          duplicateOfIndex: 5,
-          matchType: "exact",
-          matchRate: "100%",
-          rowData: {
-            User_ID: "USR-1022",
-            Plan: "Premium",
-            Monthly_Charges: "$124.50",
-            Cohort_Month: "2026-03",
-          },
-          reason: "Exact duplicate record with identical values to Row #5",
-        },
-      ],
-
-    }
-  }
-
-  if (name.includes("Marketing_Campaign")) {
-    return {
-      missingValues: [],
-      formatErrors: [],
-      duplicateRows: [],
-      isCleaned: true,
-    }
-  }
-
-  return {
-    missingValues: [
-      { columnName: "Metric_Value", count: 15, dataType: "numeric", defaultFill: "mean" },
-      { columnName: "Category_Tag", count: 6, dataType: "text", defaultFill: "mode" },
-    ],
-    formatErrors: [
-      {
-        columnName: "Date_Stamp",
-        count: 3,
-        detail: "Mixed date formats detected across uploaded rows",
-        detectedFormats: [
-          { id: "iso", label: "YYYY-MM-DD", example: "2026-05-18", frequency: "85% rows" },
-          { id: "slashed", label: "DD/MM/YYYY", example: "18/05/2026", frequency: "15% rows" },
-        ],
-      },
-    ],
-    duplicateRows: [
-      {
-        id: "dup-row-14",
-        rowIndex: 14,
-        duplicateOfIndex: 3,
-        matchType: "exact",
-        matchRate: "100%",
-        rowData: {
-          Record_ID: "REC-4019",
-          Category_Tag: "Standard",
-          Metric_Value: "182.4",
-        },
-        reason: "Exact duplicate entry identical to Row #3",
-      },
-    ],
-
-  }
-}
-
-// Helper to find or construct dataset metadata
-function resolveDatasetMeta(file: any, customCols?: string[]): DatasetMeta {
-  if (file.name.includes("Global_Sales")) {
-    return { ...DATASET_REGISTRY.global_sales }
-  }
-  if (file.name.includes("Customer_Retention")) {
-    return { ...DATASET_REGISTRY.customer_retention }
-  }
-  if (file.name.includes("Marketing_Campaign")) {
-    return { ...DATASET_REGISTRY.marketing_roi }
-  }
-
-  // Fallback for custom user uploaded files
-  let columns: ColumnDefinition[] = []
-
-  if (customCols && customCols.length > 0) {
-    columns = customCols.slice(0, 8).map((colName, idx) => ({
-      name: colName.trim().replace(/^["']|["']$/g, ""),
-      isAiPick: idx < 4,
-      reason: idx === 0 ? "Detected primary chronological dimension" : idx === 1 ? "Discovered categorical segment" : "Analyzed continuous numeric metric",
-      dataType: idx === 0 ? "date" : idx === 1 ? "category" : "numeric",
-    }))
-  } else {
-    columns = [
-      { name: "Period_Date", isAiPick: true, reason: "Inferred timeline field", dataType: "date" },
-      { name: "Segment_Category", isAiPick: true, reason: "Categorical classification", dataType: "category" },
-      { name: "Value_Metric", isAiPick: true, reason: "Primary numeric performance metric", dataType: "numeric" },
-      { name: "Volume_Count", isAiPick: true, reason: "Observed volume quantity", dataType: "numeric" },
-      { name: "Reference_ID", isAiPick: false, reason: "Unique row identifier", dataType: "identifier" },
-      { name: "Record_ID_Copy", isAiPick: false, reason: "Duplicate record header (requires renaming)", dataType: "identifier" },
-      { name: "Alt_Record_ID", isAiPick: false, reason: "Overlapping reference ID (requires merge)", dataType: "identifier" },
-    ]
-  }
-
-  return {
-    id: "custom_" + Date.now(),
-    name: file.name,
-    size: file.size || "1.2 MB",
-    type: file.type || "CSV",
-    rowCount: file.rowCount || 1240,
-    colCount: columns.length,
-    desc: `User uploaded dataset: ${file.name}`,
-    recommendedAnalysisId: "trend",
-    analysisReason: `AI detected ${columns[0]?.name || "Period_Date"} and ${columns[2]?.name || "Value_Metric"} as key indicators.`,
-    columns,
-  }
-}
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
-// ==============================================================================
 
 // ==========================================
 // 2. View Components
@@ -742,48 +576,7 @@ function SuccessCard({
   )
 }
 
-// Sample Datasets Section
-function SampleDatasetsSection({ onSelect }: { onSelect: (sample: any) => void }) {
-  const SAMPLES = [
-    DATASET_REGISTRY.global_sales,
-    DATASET_REGISTRY.customer_retention,
-    DATASET_REGISTRY.marketing_roi,
-  ]
 
-  return (
-    <div className="mt-8">
-      <div className="mb-3 flex items-center justify-between px-1">
-        <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">Or test with sample datasets</span>
-        <span className="flex items-center gap-1 text-xs text-slate-400 dark:text-zinc-500"><HelpCircle className="size-3.5" /> 1-Click Load</span>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-3">
-        {SAMPLES.map((sample) => (
-          <button
-            key={sample.name}
-            type="button"
-            onClick={() => onSelect(sample)}
-            className="group relative flex flex-col items-start rounded-2xl border border-slate-200/80 dark:border-zinc-700 bg-white/80 dark:bg-[#252831] p-4 text-left shadow-sm backdrop-blur-sm transition hover:border-[#4a7ff7]/50 hover:bg-white dark:hover:bg-[#2c303a] hover:shadow-md cursor-pointer overflow-hidden"
-          >
-            {sample.id === "marketing_roi" && (
-              <span className="absolute top-3 right-3 rounded-full bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-300/80 dark:border-emerald-600/50 text-[10px] font-bold px-2 py-0.5 flex items-center gap-1 shadow-2xs">
-                <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
-                <span>Clean</span>
-              </span>
-            )}
-            <div className="mb-2 flex w-full items-center justify-between">
-              <span className="flex size-7 items-center justify-center rounded-lg bg-[#4a7ff7]/10 text-[#4a7ff7] group-hover:bg-[#4a7ff7] group-hover:text-white">
-                <FileSpreadsheet className="size-4" />
-              </span>
-              <span className={`rounded-full bg-slate-100 dark:bg-zinc-800 px-2 py-0.5 text-[10px] font-semibold text-slate-500 dark:text-zinc-400 ${sample.id === "marketing_roi" ? "mr-16" : ""}`}>{sample.type}</span>
-            </div>
-            <h3 className="line-clamp-1 text-xs font-semibold text-slate-800 dark:text-zinc-200 group-hover:text-[#4a7ff7] dark:group-hover:text-[#60a5fa]">{sample.name}</h3>
-            <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-slate-500 dark:text-zinc-400">{sample.desc}</p>
-          </button>
-        ))}
-      </div>
-    </div>
-  )
-}
 
 // ==========================================
 // 3. Main Container Component (UploadWorkspace)
@@ -830,39 +623,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     }
   }, [])
 
-  // ==============================================================================
-  // 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-  // Simulated upload progress timer & local file validation
-  // When connected to backend, file will be uploaded via FormData / multipart upload API
-  // ==============================================================================
-  function startUploadSimulation(file: any, customCols?: string[]) {
-    setUploadNotice(null)
-    setSelectedFile(file)
-    setUploadStatus("uploading")
-    setUploadProgress(0)
 
-    const resolved = resolveDatasetMeta(file, customCols)
-    setActiveDataset(resolved)
-
-    if (timerRef.current) clearInterval(timerRef.current)
-
-    let progress = 0
-    timerRef.current = setInterval(() => {
-      progress += Math.floor(Math.random() * 15) + 12
-      if (progress >= 100) {
-        setUploadProgress(100)
-        setUploadStatus("complete")
-        setValidationReport(createReport(file.name))
-        setIsValidationOpen(true)
-        if (timerRef.current) clearInterval(timerRef.current)
-      } else {
-        setUploadProgress(progress)
-      }
-    }, 160)
-  }
-  // ==============================================================================
-  // 🔴 END DEMO / SIMULATION CODE
-  // ==============================================================================
 
   // ==============================================================================
   // Backend upload: POST /dataset/test-upload (quality report) + POST /dataset/upload
@@ -916,6 +677,18 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           )
         })
         .catch(() => {})
+
+      // AI Quick Examples (Gemini)
+      datasetApi
+        .quickExamples(saved.dataset_id)
+        .then((ex: any) => {
+          if (ex?.quick_examples && Array.isArray(ex.quick_examples)) {
+            setActiveDataset((prev) =>
+              prev && prev.backendId === saved.dataset_id ? { ...prev, goalBundles: ex.quick_examples } : prev
+            )
+          }
+        })
+        .catch(() => {})
     } catch (err: any) {
       if (timerRef.current) clearInterval(timerRef.current)
       setUploadStatus("idle")
@@ -967,6 +740,16 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             message: err?.message || "The cleaning rules could not be applied on the server.",
           })
           return
+        }
+      }
+
+      // Persist date format standardization on the backend for real uploads
+      const dateCols = extractDateColumnsForStandardization(decisions, validationReport)
+      if (dateCols.length > 0) {
+        try {
+          await datasetApi.standardizeDates(activeDataset.backendId, dateCols)
+        } catch (err: any) {
+          console.warn("Date standardization error or warning:", err)
         }
       }
     }
@@ -1179,8 +962,6 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
                 <span className="flex items-center gap-1.5"><ShieldCheck className="size-3.5 text-emerald-500" /> Zero external data sharing</span>
               </div>
             </div>
-
-            <SampleDatasetsSection onSelect={startUploadSimulation} />
           </div>
         )}
 

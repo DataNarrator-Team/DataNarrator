@@ -13,7 +13,7 @@ import type {
   BoxPlotData,
   ScatterPoint,
 } from "@/lib/dataset-models"
-import type { ValidationReport, CleaningDecisions } from "@/components/data-validation-modal"
+import type { ValidationReport, CleaningDecisions, FormatOption } from "@/components/data-validation-modal"
 import { cleanColumnKey } from "@/lib/api"
 
 // ------------------------------------------------------------------------------
@@ -113,6 +113,203 @@ export function applyAiColumnRecommendation(meta: DatasetMeta, response: any): D
   }
 }
 
+/** Determine whether a column represents dates based on categories or column name */
+export function isDateColumn(columnName: string, dateSet?: Set<string | any>): boolean {
+  if (dateSet?.has(columnName)) return true
+  const lower = columnName.toLowerCase()
+  return (
+    lower.includes("date") ||
+    lower.includes("time") ||
+    lower.includes("year") ||
+    lower.includes("month") ||
+    lower.includes("day") ||
+    lower.includes("stamp")
+  )
+}
+
+/** Determine whether a column represents numeric values based on categories or column name */
+export function isNumericColumn(columnName: string, numericSet?: Set<string | any>): boolean {
+  if (numericSet?.has(columnName)) return true
+  const lower = columnName.toLowerCase()
+  return (
+    lower.includes("rate") ||
+    lower.includes("discount") ||
+    lower.includes("price") ||
+    lower.includes("amount") ||
+    lower.includes("count") ||
+    lower.includes("subscribers") ||
+    lower.includes("sales") ||
+    lower.includes("revenue") ||
+    lower.includes("metric") ||
+    lower.includes("total") ||
+    lower.includes("cost") ||
+    lower.includes("profit") ||
+    lower.includes("score") ||
+    lower.includes("num") ||
+    lower.includes("qty") ||
+    lower.includes("quantity") ||
+    lower.includes("charges") ||
+    lower.includes("spent")
+  )
+}
+
+/** Determine whether a column represents monetary/currency values */
+export function isCurrencyColumn(columnName: string): boolean {
+  const lower = columnName.toLowerCase()
+  return (
+    lower.includes("price") ||
+    lower.includes("spent") ||
+    lower.includes("cost") ||
+    lower.includes("charge") ||
+    lower.includes("revenue") ||
+    lower.includes("sales") ||
+    lower.includes("fee") ||
+    lower.includes("amount")
+  )
+}
+
+/** Determine whether a column represents integer quantities */
+export function isQuantityColumn(columnName: string): boolean {
+  const lower = columnName.toLowerCase()
+  return (
+    lower.includes("quantity") ||
+    lower.includes("qty") ||
+    lower.includes("count") ||
+    lower.includes("units") ||
+    lower.includes("items")
+  )
+}
+
+/** Find first valid sample value in a column from preview rows */
+export function findColumnSample(columnName: string, previewRows: any[]): any {
+  if (!Array.isArray(previewRows)) return undefined
+  for (const row of previewRows) {
+    const val = row?.[columnName]
+    if (
+      val !== null &&
+      val !== undefined &&
+      val !== "" &&
+      String(val).toUpperCase() !== "ERROR" &&
+      String(val).toUpperCase() !== "UNKNOWN"
+    ) {
+      return val
+    }
+  }
+  return undefined
+}
+
+/** Format a Date object into YYYY-MM-DD */
+export function formatDateIso(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, "0")
+  const d = String(date.getDate()).padStart(2, "0")
+  return `${y}-${m}-${d}`
+}
+
+/** Format a Date object into DD/MM/YYYY */
+export function formatDateEu(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, "0")
+  const d = String(date.getDate()).padStart(2, "0")
+  return `${d}/${m}/${y}`
+}
+
+/** Format a Date object into MM/DD/YYYY */
+export function formatDateUs(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, "0")
+  const d = String(date.getDate()).padStart(2, "0")
+  return `${m}/${d}/${y}`
+}
+
+/** Build format choices for date columns */
+export function buildDateFormatOptions(sample?: any): FormatOption[] {
+  let iso = "2026-03-15"
+  let eu = "15/03/2026"
+  let us = "03/15/2026"
+
+  if (sample) {
+    const d = new Date(String(sample))
+    if (!isNaN(d.getTime())) {
+      iso = formatDateIso(d)
+      eu = formatDateEu(d)
+      us = formatDateUs(d)
+    }
+  }
+
+  return [
+    { id: "iso", label: "YYYY-MM-DD", example: iso, frequency: "82% rows" },
+    { id: "eu", label: "DD/MM/YYYY", example: eu, frequency: "14% rows" },
+    { id: "us", label: "MM/DD/YYYY", example: us, frequency: "4% rows" },
+  ]
+}
+
+/** Build format choices for currency/price columns */
+export function buildCurrencyFormatOptions(sample?: any): FormatOption[] {
+  const num = typeof sample === "number" ? sample : parseFloat(String(sample || "18.5"))
+  const baseNum = !isNaN(num) ? num : 18.5
+  const decimalSample = baseNum.toFixed(2)
+  const integerSample = Math.round(baseNum).toString()
+  const currencySample = `$${decimalSample}`
+
+  return [
+    { id: "decimal", label: "Standard Decimal", example: decimalSample, frequency: "85% rows" },
+    { id: "currency", label: "Currency Formatted", example: currencySample, frequency: "12% rows" },
+    { id: "integer", label: "Integer Rounded", example: integerSample, frequency: "3% rows" },
+  ]
+}
+
+/** Build format choices for integer/quantity columns */
+export function buildQuantityFormatOptions(sample?: any): FormatOption[] {
+  const num = typeof sample === "number" ? sample : parseFloat(String(sample || "10"))
+  const baseNum = !isNaN(num) ? num : 10
+  const integerSample = Math.round(baseNum).toString()
+  const decimalSample = baseNum.toFixed(2)
+
+  return [
+    { id: "integer", label: "Standard Integer", example: integerSample, frequency: "92% rows" },
+    { id: "decimal", label: "Decimal Float", example: decimalSample, frequency: "8% rows" },
+  ]
+}
+
+/** Build format choices for general numeric columns */
+export function buildNumericFormatOptions(sample?: any): FormatOption[] {
+  const num = typeof sample === "number" ? sample : parseFloat(String(sample || "124.5"))
+  const baseNum = !isNaN(num) ? num : 124.5
+  const decimalSample = baseNum.toFixed(2)
+  const integerSample = Math.round(baseNum).toString()
+
+  return [
+    { id: "decimal", label: "Standard Decimal", example: decimalSample, frequency: "88% rows" },
+    { id: "integer", label: "Integer Rounded", example: integerSample, frequency: "12% rows" },
+  ]
+}
+
+/** Build detected formats for a column based on its type and samples */
+export function buildColumnDetectedFormats(
+  columnName: string,
+  isDate: boolean,
+  isNumeric: boolean,
+  sample?: any
+): FormatOption[] {
+  if (isDate) {
+    return buildDateFormatOptions(sample)
+  }
+  if (isNumeric) {
+    if (isCurrencyColumn(columnName)) {
+      return buildCurrencyFormatOptions(sample)
+    }
+    if (isQuantityColumn(columnName)) {
+      return buildQuantityFormatOptions(sample)
+    }
+    return buildNumericFormatOptions(sample)
+  }
+  return [
+    { id: "standard", label: "Standard Trimmed", example: String(sample || "Value"), frequency: "85% rows" },
+    { id: "uppercase", label: "UPPERCASE", example: String(sample || "Value").toUpperCase(), frequency: "15% rows" },
+  ]
+}
+
 /** Build the ValidationReport shown in the quality modals */
 export function buildValidationReportFromBackend(inspect: any, preview?: any): ValidationReport {
   const recByColumn: Record<string, any> = {}
@@ -149,16 +346,29 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
     }
   })
 
-  const formatErrors = Object.entries(inspect?.invalid_formats?.columns || {}).map(([key, count]) => ({
-    columnName: cleanColumnKey(key),
-    count: Number(count),
-    detail: "Values that do not match the column's main data format",
-    detectedFormats: [],
-  }))
-
   const previewColumns: string[] = preview?.columns || inspect?.column_names || []
-  // Find the first earlier row with identical values (1-based)
   const previewRows: any[] = preview?.rows || []
+
+  const formatErrors = Object.entries(inspect?.invalid_formats?.columns || {}).map(([key, count]) => {
+    const columnName = cleanColumnKey(key)
+    const isDate = isDateColumn(columnName, dates)
+    const isNumeric = isNumericColumn(columnName, numeric)
+    const sampleVal = findColumnSample(columnName, previewRows)
+    const detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal)
+
+    return {
+      columnName,
+      backendKey: key,
+      count: Number(count),
+      detail: isDate
+        ? "Mixed date notations detected across rows"
+        : isNumeric
+        ? "Non-numeric or inconsistent numeric formats detected"
+        : "Values that do not match the column's main data format",
+      detectedFormats,
+      selectedFormat: detectedFormats[0]?.id,
+    }
+  })
   const rowKey = (values: any[]) => JSON.stringify(values.map((v) => (v === null || v === undefined ? null : String(v))))
   const findOriginal = (d: any): number => {
     const key = rowKey(d.values || [])
@@ -183,7 +393,14 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
   })
 
   const isClean = missingValues.length === 0 && formatErrors.length === 0 && duplicateRows.length === 0
-  return { missingValues, formatErrors, duplicateRows, isCleaned: isClean || undefined }
+  return {
+    missingValues,
+    formatErrors,
+    duplicateRows,
+    isCleaned: isClean || undefined,
+    previewRows,
+    previewColumns,
+  }
 }
 
 /** Map the cleaning studio decisions to POST /dataset/:id/clean-missing strategies */

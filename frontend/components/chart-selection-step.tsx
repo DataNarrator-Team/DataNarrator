@@ -29,13 +29,6 @@ export interface AllowedChartOption {
   bestFor: string
 }
 
-// ==============================================================================
-// 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-// Matrix of allowed chart options and dynamic rule-based chart recommendation heuristics.
-// In production: Backend AI recommendation endpoint will evaluate data distribution and volume
-// and return `recommendedChartId` alongside analytical justification `aiReason`.
-// ==============================================================================
-
 // Allowed visualization options categorized by analytical approach
 const ALLOWED_CHARTS_BY_ANALYSIS: Record<string, AllowedChartOption[]> = {
   trend: [
@@ -312,9 +305,6 @@ export function resolveDynamicChartRecommendation(
       }
   }
 }
-// ==============================================================================
-// 🔴 END DEMO / SIMULATION CODE
-// ==============================================================================
 
 // 2. Step Header Component
 function StepHeader({

@@ -267,8 +267,8 @@ function FAQModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => void })
       a: "Yes. Generated dashboards and narrative summaries can be customized, downloaded as publication-ready PDFs, or shared with teammates.",
     },
     {
-      q: "How can I try DataNarrator right now?",
-      a: "You can sign in using our demo credentials (admin / 123456) in the login card to experience the full workspace immediately.",
+      q: "How can I get started with DataNarrator?",
+      a: "You can sign up for a new account or sign in with your credentials to start uploading datasets and generating stories immediately.",
     },
   ];
 

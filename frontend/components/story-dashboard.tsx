@@ -38,7 +38,7 @@ import {
   BoxPlotData,
   ScatterPoint,
 } from "@/lib/dataset-models"
-import { getDemoQuickGoals, QuickGoalExample } from "@/components/column-recommendation-step"
+import { QuickGoalExample } from "@/components/column-recommendation-step"
 import { analysisApi, ANALYSIS_TYPE_MAP, ApiError } from "@/lib/api"
 import { applyAnalysisResultToStory, mergeVisualization, CHART_ID_TO_VISUALIZATION } from "@/lib/backend-mappers"
 import {
@@ -61,14 +61,7 @@ function mapGoalToAnalysisType(goalLabel: string): "trend" | "comparison" | "des
 
 // Generate synthesized synergy message between two goals
 function getSynergySummary(datasetName: string | undefined, goalA: QuickGoalExample, goalB: QuickGoalExample): string {
-  if (datasetName?.includes("Customer_Retention")) {
-    return "Cross-analysis reveals that subscriber churn peaking in Month 3 directly correlates with the Starter subscription tier, whereas Enterprise retention maintains high stability throughout the cohort lifecycle."
-  }
-  if (datasetName?.includes("Marketing_Campaign")) {
-    return "Correlating ad channel spend with deals growth indicates that scaling Google Ads yields 3.75x ROAS with diminishing returns after August, suggesting a high-intent focus for Q4."
-  }
-  // Global Sales Default
-  return "Correlating monthly sales growth with category performance demonstrates that August's revenue surge ($198,400) was predominantly accelerated by high-margin Technology hardware and seasonal back-to-school demand."
+  return `Cross-analysis of "${goalA.label}" alongside "${goalB.label}" demonstrates clear analytical correlation across validated records.`
 }
 
 // 1. Top Navigation Bar
@@ -2099,7 +2092,13 @@ export function StoryDashboard({
       }
     : null
 
-  const quickGoals = getDemoQuickGoals(datasetMeta?.name)
+  const quickGoals: QuickGoalExample[] = Array.isArray(datasetMeta?.goalBundles)
+    ? (datasetMeta.goalBundles as any).map((g: any) => ({
+        label: g.label || g.title || "Goal",
+        hint: g.hint || g.question || "",
+        columns: g.columns || g.targetColumns || [],
+      }))
+    : []
   // Detect active goals matching confirmed columns
   const activeGoals = quickGoals.filter(
     (g) => g.columns.length > 0 && g.columns.every((c) => confirmedColumns.includes(c))
