@@ -82,6 +82,13 @@ export interface ValidationReport {
   cleaningSummary?: CleaningDecisions
   previewRows?: any[]
   previewColumns?: string[]
+  booleanColumns?: string[]
+  columnCategories?: {
+    numerical?: string[]
+    categorical?: string[]
+    datetime?: string[]
+    boolean?: string[]
+  }
 }
 
 export interface CleaningDecisions {

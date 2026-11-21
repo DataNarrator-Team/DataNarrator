@@ -226,54 +226,61 @@ MISSING_VALUES = {
     "n/a",
     "nan",
     "-",
-    "--"
+    "--",
+    "unknown",
+    "error"
 }
 
-# حساب العدد الإجمالي للخانات المفقودة في Dataset
-def count_missing_values(dataframe):
+            missing_columns[column_key] = int(missing_count)
 
-    missing_count = dataframe.isnull().sum().sum()
-
-    return int(missing_count)
+def is_missing_value(value):
+    """
+    تحقق مما إذا كانت القيمة تمثل قيمة مفقودة:
+    - pd.isna (None, np.nan, pd.NA)
+    - أو نص مطابق لأي قيمة في MISSING_VALUES مع تجاهل المسافات البادئة والختامية وحالة الأحرف.
+    """
+    if pd.isna(value):
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in MISSING_VALUES
+    return False
 
 # حساب القيم المفقودة في كل عمود بشكل مستقل
 def get_missing_values_by_column(dataframe):
-
+    """
+    حساب القيم المفقودة في كل عمود بشكل مستقل مع دعم الأعمدة المكررة والتحقق من MISSING_VALUES.
+    """
     missing_columns = {}
 
     # فحص الأعمدة حسب مواقعها لدعم الأسماء المكررة
     for position, column in enumerate(dataframe.columns):
-
         column_data = dataframe.iloc[:, position]
-
-        # حساب عدد القيم المفقودة
-        missing_count = int(column_data.isnull().sum())
+        missing_count = sum(1 for val in column_data if is_missing_value(val))
 
         # الاحتفاظ بالأعمدة التي تحتوي على قيم مفقودة
         if missing_count > 0:
-
             column_key = f"{column} (column {position + 1})"
-            missing_columns[column_key] = missing_count
-
     return missing_columns
+
+# حساب العدد الإجمالي للخانات المفقودة في Dataset
+def count_missing_values(dataframe):
+    """
+    حساب العدد الإجمالي للخانات المفقودة في Dataset بما يشمل جميع مؤشرات MISSING_VALUES.
+    """
+    missing_columns = get_missing_values_by_column(dataframe)
+    return int(sum(missing_columns.values()))
 
 # توحيد القيم التي تمثل Missing Values
 def normalize_missing_values(dataframe):
-
+    """
+    توحيد جميع مؤشرات القيم المفقودة في Dataset إلى pd.NA دون تعديل البيانات الأصلية.
+    """
     cleaned_dataframe = dataframe.copy()
 
     # المرور على الأعمدة حسب مواقعها لدعم الأسماء المكررة
     for position in range(len(cleaned_dataframe.columns)):
-
         column_data = cleaned_dataframe.iloc[:, position]
-
-        missing_mask = column_data.apply(
-            lambda value: (
-                isinstance(value, str)
-                and value.strip().lower() in MISSING_VALUES
-            )
-        )
-
+        missing_mask = column_data.apply(is_missing_value)
         cleaned_dataframe.iloc[:, position] = column_data.mask(
             missing_mask,
             pd.NA
@@ -283,33 +290,10 @@ def normalize_missing_values(dataframe):
 
 # اكتشاف القيم المفقودة، بما في ذلك الأعمدة التي تتكرر أسماؤها
 def detect_missing_values(dataframe):
-
-    missing_by_column = {}
-
-    # فحص كل عمود باستخدام موقعه
-    for position, column in enumerate(dataframe.columns):
-
-        column_data = dataframe.iloc[:, position]
-        missing_count = 0
-
-        for value in column_data:
-
-            if pd.isna(value):
-                missing_count += 1
-
-            elif (
-                isinstance(value, str)
-                and value.strip().lower() in MISSING_VALUES
-            ):
-                missing_count += 1
-
-        if missing_count > 0:
-            # إضافة رقم العمود للتمييز بين الأعمدة المتكررة
-            key = f"{column} (column {position + 1})"
-
-            missing_by_column[key] = int(missing_count)
-
-    # حساب إجمالي القيم المفقودة في جميع الأعمدة
+    """
+    اكتشاف القيم المفقودة، بما في ذلك الأعمدة التي تتكرر أسماؤها وجميع مؤشرات MISSING_VALUES.
+    """
+    missing_by_column = get_missing_values_by_column(dataframe)
     total_missing = sum(missing_by_column.values())
 
     return {
@@ -364,6 +348,69 @@ def calculate_missing_percentage(dataframe):
     }
 
 # الحصول على نوع البيانات لكل عمود
+# القيم النصية المقبولة كـ Boolean
+VALID_BOOLEAN_STRINGS = {"true", "false"}
+
+def is_valid_boolean_value(value):
+    """
+    التحقق مما إذا كانت القيمة تمثل قيمة منطقية صالحة (Boolean):
+    - نوع bool أو np.bool_
+    - أو نص مطابق لـ "true" أو "false" بغض النظر عن حالة الأحرف والمسافات.
+    ملاحظة: لا يشمل 0 و 1 أو yes و no.
+    """
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in VALID_BOOLEAN_STRINGS
+    return False
+
+def calculate_boolean_confidence(column_data):
+    """
+    حساب نسبة الثقة في كون العمود Boolean:
+    (عدد القيم المنطقية الصالحة / إجمالي القيم غير المفقودة) * 100
+    مع استبعاد القيم المفقودة وتجنب الأدلة غير الكافية.
+    """
+    missing_mask = column_data.apply(is_missing_value)
+    non_missing_values = column_data[~missing_mask]
+
+    total_non_missing = len(non_missing_values)
+    if total_non_missing < 2:
+        return 0.0
+
+    valid_boolean_count = sum(1 for val in non_missing_values if is_valid_boolean_value(val))
+
+    # تجنب التصنيف بناءً على أدلة غير كافية (مثل قيمة واحدة صالحة فقط)
+    if valid_boolean_count < 2:
+        return 0.0
+
+    return (valid_boolean_count / total_non_missing) * 100.0
+
+def is_boolean_column(column_data, threshold=90.0):
+    """
+    التحقق مما إذا كان العمود يمثل عمود Boolean وفقاً لخطوات الفحص:
+    الخطوة 1: فحص نوع البيانات الأصلي (إذا كان bool مصنف مسبقاً).
+    الخطوة 2 و 3: فحص القيم وحساب نسبة الثقة واستبعاد القيم المفقودة.
+    """
+    # الخطوة 1: التحقق من نوع البيانات الأصلي
+    if pd.api.types.is_bool_dtype(column_data):
+        return True
+
+    # الخطوة 2 و 3: حساب نسبة الثقة
+    confidence = calculate_boolean_confidence(column_data)
+    return confidence >= threshold
+
+def detect_boolean_columns(dataframe, threshold=90.0):
+    """
+    اكتشاف جميع أعمدة Boolean في الـ Dataset مع دعم الأسماء المكررة.
+    """
+    boolean_columns = []
+    for position, column in enumerate(dataframe.columns):
+        column_data = dataframe.iloc[:, position]
+        if is_boolean_column(column_data, threshold=threshold):
+            column_key = f"{column} (column {position + 1})"
+            boolean_columns.append(column_key)
+    return boolean_columns
+
 def get_column_data_types(dataframe):
 
     column_data_types = {}
@@ -374,7 +421,10 @@ def get_column_data_types(dataframe):
         column_key = f"{column} (column {position + 1})"
         column_data = dataframe.iloc[:, position]
 
-        column_data_types[column_key] = str(column_data.dtype)
+        if is_boolean_column(column_data):
+            column_data_types[column_key] = "bool"
+        else:
+            column_data_types[column_key] = str(column_data.dtype)
 
     return column_data_types
 
@@ -399,7 +449,8 @@ def detect_datetime_columns(dataframe):
         # فحص الأعمدة النصية
         if column_data.dtype == "object":
 
-            non_missing_values = column_data.dropna()
+            missing_mask = column_data.apply(is_missing_value)
+            non_missing_values = column_data[~missing_mask]
 
             if non_missing_values.empty:
                 continue
@@ -602,10 +653,15 @@ def classify_columns(dataframe):
 
     numerical_columns = []
     categorical_columns = []
+    boolean_columns = []
 
     # الحصول على أعمدة التاريخ بأسمائها المميزة
     datetime_columns = detect_datetime_columns(dataframe)
     datetime_set = set(datetime_columns)
+
+    # الحصول على أعمدة Boolean بأسمائها المميزة
+    boolean_columns_detected = detect_boolean_columns(dataframe)
+    boolean_set = set(boolean_columns_detected)
 
     # فحص كل عمود حسب موقعه
     for position, column in enumerate(dataframe.columns):
@@ -613,22 +669,27 @@ def classify_columns(dataframe):
         column_key = f"{column} (column {position + 1})"
         column_data = dataframe.iloc[:, position]
 
-        # استبعاد أعمدة التاريخ
-        if column_key in datetime_set:
+        # 1. تصنيف أعمدة Boolean أولاً (قبل الرقمية والنصية)
+        if column_key in boolean_set:
+            boolean_columns.append(column_key)
+
+        # 2. استبعاد أعمدة التاريخ
+        elif column_key in datetime_set:
             continue
 
-        # تصنيف الأعمدة الرقمية
+        # 3. تصنيف الأعمدة الرقمية
         elif pd.api.types.is_numeric_dtype(column_data):
             numerical_columns.append(column_key)
 
-        # تصنيف الأعمدة النصية
+        # 4. تصنيف الأعمدة النصية
         elif pd.api.types.is_string_dtype(column_data) or column_data.dtype == "object":
             categorical_columns.append(column_key)
 
     return {
         "numerical": numerical_columns,
         "categorical": categorical_columns,
-        "datetime": datetime_columns
+        "datetime": datetime_columns,
+        "boolean": boolean_columns
     }
 
 
@@ -649,6 +710,10 @@ def recommend_missing_value_strategy(dataframe):
         if column in column_categories["numerical"]:
             strategy = "mean"
             options = ["mean", "mode", "leave_missing"]
+
+        elif column in column_categories.get("boolean", []):
+            strategy = "mode"
+            options = ["mode", "leave_missing"]
 
         elif column in column_categories["categorical"]:
             strategy = "mode"
@@ -739,11 +804,21 @@ def detect_invalid_column_formats(dataframe):
 
         column_data = dataframe.iloc[:, position]
 
-        # Exclude missing values
-        non_missing_values = column_data.dropna()
+        # Exclude all missing values (including values in MISSING_VALUES)
+        missing_mask = column_data.apply(is_missing_value)
+        non_missing_values = column_data[~missing_mask]
 
         # Ignore columns that are completely empty
         if non_missing_values.empty:
+            continue
+
+        # 1. Check if column is a Boolean column
+        if is_boolean_column(column_data):
+            # Values that are not valid booleans are format errors
+            invalid_count = sum(1 for val in non_missing_values if not is_valid_boolean_value(val))
+            if invalid_count > 0:
+                key = f"{column} (column {position + 1})"
+                invalid_by_column[key] = int(invalid_count)
             continue
 
         # Try converting values to numbers

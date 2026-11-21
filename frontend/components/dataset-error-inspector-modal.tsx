@@ -91,29 +91,222 @@ export function getColumnMinWidth(colName: string): string {
   return "min-w-[110px]"
 }
 
-export function checkCellError(colName: string, val: any) {
-  const strVal = val === null || val === undefined ? "" : String(val).trim().toLowerCase()
-  const isMissing =
-    val === null ||
-    val === undefined ||
-    strVal === "" ||
-    strVal === "null" ||
-    strVal === "none" ||
-    strVal === "nan" ||
-    strVal === "nat" ||
-    (strVal === "n/a" && !colName.toLowerCase().includes("status"))
+/** Predefined missing value indicators consistent with backend MISSING_VALUES */
+export const MISSING_VALUE_INDICATORS = new Set([
+  "",
+  "null",
+  "none",
+  "na",
+  "n/a",
+  "nan",
+  "nat",
+  "-",
+  "--",
+  "unknown",
+  "error",
+])
 
-  const isFormatError =
-    typeof val === "string" &&
-    !isMissing &&
-    (val.startsWith("$") ||
-      val.toLowerCase().includes("usd") ||
-      (val.includes("/") && colName.toLowerCase().includes("date")))
+/** Checks if a cell value represents an empty or missing value */
+export function isMissingCellValue(val: any, colName?: string): boolean {
+  if (val === null || val === undefined) return true
+  const strVal = String(val).trim().toLowerCase()
+  if (MISSING_VALUE_INDICATORS.has(strVal)) {
+    if (strVal === "n/a" && colName?.toLowerCase().includes("status")) {
+      return false
+    }
+    return true
+  }
+  return false
+}
+
+/** Checks if a cell value is an explicit corruption or error string token */
+export function isCorruptedOrErrorToken(val: any): boolean {
+  if (val === null || val === undefined) return false
+  const str = String(val).trim().toLowerCase()
+  return (
+    str === "#value!" ||
+    str === "#ref!" ||
+    str === "#num!" ||
+    str === "??" ||
+    str === "???"
+  )
+}
+
+/** Determines whether a value represents a valid boolean */
+export function isBooleanCellValue(val: any): boolean {
+  if (typeof val === "boolean") return true
+  if (val === null || val === undefined) return false
+  const str = String(val).trim().toLowerCase()
+  return str === "true" || str === "false"
+}
+
+/** Determines whether a column represents a boolean field */
+export function isBooleanColumn(
+  colName: string,
+  report?: ValidationReport,
+  sampleRows?: any[]
+): boolean {
+  const cleanName = colName.trim().toLowerCase()
+
+  // 1. Check report booleanColumns or columnCategories
+  if (report?.booleanColumns) {
+    return report.booleanColumns.some((c) => c.trim().toLowerCase() === cleanName)
+  }
+  if (report?.columnCategories?.boolean) {
+    return report.columnCategories.boolean.some(
+      (c) => c.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase() === cleanName
+    )
+  }
+
+  // 2. Fallback only if report is completely absent: check up to 50 sample rows
+  const rowsToCheck = sampleRows || report?.previewRows
+  if (rowsToCheck && rowsToCheck.length > 0) {
+    const sample = rowsToCheck.slice(0, 50)
+    const nonMissingVals: any[] = []
+    for (const r of sample) {
+      const val = r?.[colName]
+      if (!isMissingCellValue(val, colName)) {
+        nonMissingVals.push(val)
+      }
+    }
+    if (nonMissingVals.length >= 2) {
+      const validCount = nonMissingVals.filter(isBooleanCellValue).length
+      if (validCount >= 2 && (validCount / nonMissingVals.length) >= 0.9) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
+/** Determines whether a column represents a date or time field */
+export function isDateColumnName(colName: string, report?: ValidationReport, sampleRows?: any[]): boolean {
+  if (isBooleanColumn(colName, report, sampleRows)) {
+    return false
+  }
+  const lower = colName.toLowerCase()
+  if (
+    lower.includes("date") ||
+    lower.includes("time") ||
+    lower.includes("year") ||
+    lower.includes("month") ||
+    lower.includes("day") ||
+    lower.includes("stamp")
+  ) {
+    return true
+  }
+  const matchInReport = report?.missingValues?.find((m) => m.columnName === colName)
+  return matchInReport?.dataType === "date"
+}
+
+/** Determines whether a column represents a numeric field */
+export function isNumericColumnName(colName: string, report?: ValidationReport, sampleRows?: any[]): boolean {
+  if (isBooleanColumn(colName, report, sampleRows)) {
+    return false
+  }
+  const lower = colName.toLowerCase()
+  if (
+    lower.includes("price") ||
+    lower.includes("spent") ||
+    lower.includes("rate") ||
+    lower.includes("discount") ||
+    lower.includes("amount") ||
+    lower.includes("count") ||
+    lower.includes("subscribers") ||
+    lower.includes("sales") ||
+    lower.includes("revenue") ||
+    lower.includes("metric") ||
+    lower.includes("total") ||
+    lower.includes("cost") ||
+    lower.includes("profit") ||
+    lower.includes("score") ||
+    lower.includes("num") ||
+    lower.includes("qty") ||
+    lower.includes("quantity") ||
+    lower.includes("charges")
+  ) {
+    return true
+  }
+  const matchInReport = report?.missingValues?.find((m) => m.columnName === colName)
+  return matchInReport?.dataType === "numeric"
+}
+
+/** Checks if a value in a boolean column is invalid */
+export function isFormatErrorInBooleanCell(val: any): boolean {
+  if (typeof val === "boolean") return false
+  if (val === null || val === undefined) return false
+  const strVal = String(val).trim().toLowerCase()
+  if (strVal === "true" || strVal === "false") return false
+  return true
+}
+
+/** Checks if a value in a numeric column is invalid or formatted incorrectly */
+export function isFormatErrorInNumericCell(val: any): boolean {
+  if (typeof val === "number") return false
+  const strVal = String(val).trim()
+  if (strVal.startsWith("$") || strVal.toLowerCase().includes("usd")) return true
+  const cleaned = strVal.replace(/[$,\s]/g, "")
+  if (cleaned === "") return false
+  return isNaN(Number(cleaned))
+}
+
+/** Checks if a value in a date column is invalid or formatted inconsistently */
+export function isFormatErrorInDateCell(val: any): boolean {
+  const strVal = String(val).trim()
+  if (strVal.includes("/")) return true
+  const dateObj = new Date(strVal)
+  return isNaN(dateObj.getTime())
+}
+
+/** Determines whether a cell value contains a format error */
+export function isCellFormatError(colName: string, val: any, report?: ValidationReport, sampleRows?: any[]): boolean {
+  if (isMissingCellValue(val, colName)) {
+    return false
+  }
+
+  // 1. Explicit error tokens (e.g. ERROR, UNKNOWN)
+  if (isCorruptedOrErrorToken(val)) {
+    return true
+  }
+
+  // 2. Boolean column checks (BEFORE date or numeric)
+  if (isBooleanColumn(colName, report, sampleRows)) {
+    return isFormatErrorInBooleanCell(val)
+  }
+
+  // 3. Date column checks
+  if (isDateColumnName(colName, report, sampleRows)) {
+    return isFormatErrorInDateCell(val)
+  }
+
+  // 4. Numeric column checks
+  if (isNumericColumnName(colName, report, sampleRows)) {
+    return isFormatErrorInNumericCell(val)
+  }
+
+  // 5. Columns explicitly flagged with format errors in report
+  const isFlaggedCol = report?.formatErrors?.some((f) => f.columnName === colName)
+  if (isFlaggedCol && typeof val === "string") {
+    if (val.startsWith("$") || val.toLowerCase().includes("usd") || val.includes("/")) {
+      return true
+    }
+    if (isNaN(Number(val.trim()))) {
+      return true
+    }
+  }
+
+  return false
+}
+
+export function checkCellError(colName: string, val: any, report?: ValidationReport, sampleRows?: any[]) {
+  const isMissing = isMissingCellValue(val, colName)
+  const isFormat = isCellFormatError(colName, val, report, sampleRows)
 
   return {
     isMissing,
-    isFormatError,
-    hasError: isMissing || isFormatError,
+    isFormatError: isFormat,
+    hasError: isMissing || isFormat,
   }
 }
 
@@ -127,7 +320,7 @@ export function getRowIssues(row: TableRow, allColumns: string[], report?: Valid
 
   allColumns.forEach((col) => {
     const val = row[col]
-    const { isMissing, isFormatError } = checkCellError(col, val)
+    const { isMissing, isFormatError } = checkCellError(col, val, report)
     if (isMissing) missingCols.push(col)
     if (isFormatError) formatCols.push(col)
   })
@@ -335,7 +528,7 @@ export function DatasetErrorInspectorContent({
         const row = { ...r }
         allColumns.forEach((col) => {
           const val = row[col]
-          const { isMissing, isFormatError } = checkCellError(col, val)
+          const { isMissing, isFormatError } = checkCellError(col, val, report)
 
           if (isMissing) {
             const fillType = fills[col] || "mode"
@@ -355,7 +548,15 @@ export function DatasetErrorInspectorContent({
           }
 
           if (isFormatError && typeof val === "string") {
-            if (val.includes("/")) {
+            if (isCorruptedOrErrorToken(val)) {
+              if (isNumericColumnName(col, report)) {
+                row[col] = "0.00"
+              } else if (isDateColumnName(col, report)) {
+                row[col] = "2024-01-01"
+              } else {
+                row[col] = "Standard"
+              }
+            } else if (val.includes("/")) {
               const parts = val.split("/")
               if (parts.length === 3) {
                 row[col] = `${parts[2]}-${parts[1].padStart(2, "0")}-${parts[0].padStart(2, "0")}`
@@ -364,6 +565,8 @@ export function DatasetErrorInspectorContent({
               row[col] = val.replace("$", "")
             } else if (val.toLowerCase().includes("usd")) {
               row[col] = val.replace(/usd/i, "").trim() + ".00"
+            } else if (isBooleanColumn(col, report)) {
+              row[col] = "True"
             }
           }
         })
@@ -380,15 +583,15 @@ export function DatasetErrorInspectorContent({
   // Compute issue counts for top tabs
   const missingRowsCount = useMemo(() => {
     return rawRows.filter((r) =>
-      allColumns.some((col) => checkCellError(col, r[col]).isMissing)
+      allColumns.some((col) => checkCellError(col, r[col], report).isMissing)
     ).length
-  }, [rawRows, allColumns])
+  }, [rawRows, allColumns, report])
 
   const formatRowsCount = useMemo(() => {
     return rawRows.filter((r) =>
-      allColumns.some((col) => checkCellError(col, r[col]).isFormatError)
+      allColumns.some((col) => checkCellError(col, r[col], report).isFormatError)
     ).length
-  }, [rawRows, allColumns])
+  }, [rawRows, allColumns, report])
 
   const duplicateRowsCount = useMemo(() => {
     return report?.duplicateRows?.length || 0
@@ -409,15 +612,15 @@ export function DatasetErrorInspectorContent({
 
       if (viewMode === "missing") {
         if (activeIssue?.column) {
-          shouldInclude = checkCellError(activeIssue.column, row[activeIssue.column]).isMissing
+          shouldInclude = checkCellError(activeIssue.column, row[activeIssue.column], report).isMissing
         } else {
-          shouldInclude = displayedColumns.some((col) => checkCellError(col, row[col]).isMissing)
+          shouldInclude = displayedColumns.some((col) => checkCellError(col, row[col], report).isMissing)
         }
       } else if (viewMode === "format") {
         if (activeIssue?.column) {
-          shouldInclude = checkCellError(activeIssue.column, row[activeIssue.column]).isFormatError
+          shouldInclude = checkCellError(activeIssue.column, row[activeIssue.column], report).isFormatError
         } else {
-          shouldInclude = displayedColumns.some((col) => checkCellError(col, row[col]).isFormatError)
+          shouldInclude = displayedColumns.some((col) => checkCellError(col, row[col], report).isFormatError)
         }
       } else if (viewMode === "duplicates") {
         // Show the duplicate copy row and its original row for direct comparison
@@ -440,8 +643,32 @@ export function DatasetErrorInspectorContent({
     return matchedRows
   }, [rawRows, allColumns, displayedColumns, report, viewMode, activeIssue])
 
-  // All matching rows are rendered continuously (no pagination slicing)
+  // All matching rows count
   const totalRows = filteredRows.length
+
+  // Progressive continuous scroll to render seamlessly without blocking UI on large datasets (10,000+ rows)
+  const [visibleLimit, setVisibleLimit] = useState<number>(100)
+
+  useEffect(() => {
+    setVisibleLimit(100)
+  }, [viewMode])
+
+  useEffect(() => {
+    if (activeIssue && typeof activeIssue.targetRowIndex === "number") {
+      setVisibleLimit((prev) => Math.max(prev, activeIssue.targetRowIndex + 50))
+    }
+  }, [activeIssue])
+
+  const handleTableScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
+    if (scrollTop + clientHeight >= scrollHeight - 300) {
+      setVisibleLimit((prev) => Math.min(prev + 100, filteredRows.length))
+    }
+  }
+
+  const visibleRows = useMemo(() => {
+    return filteredRows.slice(0, visibleLimit)
+  }, [filteredRows, visibleLimit])
 
   // View dataset handler
   const handleViewDataset = (
@@ -454,7 +681,7 @@ export function DatasetErrorInspectorContent({
 
     const targetIdx = filteredRows.findIndex((r) => {
       const val = r[column]
-      const { isMissing, isFormatError } = checkCellError(column, val)
+      const { isMissing, isFormatError } = checkCellError(column, val, report)
       if (type === "missing") return isMissing
       if (type === "format") return isFormatError
       if (type === "duplicates") return true
@@ -700,7 +927,7 @@ export function DatasetErrorInspectorContent({
             </p>
           </div>
         ) : (
-          <div ref={horizontalScrollRef} className="w-full overflow-auto max-h-[58vh] rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1a1c22] shadow-xs">
+          <div ref={horizontalScrollRef} onScroll={handleTableScroll} className="w-full overflow-auto max-h-[58vh] rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1a1c22] shadow-xs">
             <table className="min-w-full text-left text-xs border-collapse font-sans table-auto">
               <thead className="sticky top-0 z-20 bg-slate-100 dark:bg-[#252831] shadow-2xs">
                 <tr className="border-b border-slate-200 dark:border-zinc-700">
@@ -749,9 +976,9 @@ export function DatasetErrorInspectorContent({
                 </tr>
               </thead>
 
-              {/* Body: Continuous scroll rows */}
+              {/* Body: Continuous scroll rows with progressive rendering */}
               <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                {filteredRows.map((row) => {
+                {visibleRows.map((row) => {
                   const isRowTarget =
                     activeIssue !== null &&
                     (activeIssue.targetRowIndex === row.rowNum - 1 || activeIssue.targetRowIndex === row.rowNum)
@@ -786,7 +1013,7 @@ export function DatasetErrorInspectorContent({
                       {/* Cells */}
                       {displayedColumns.map((col: string) => {
                         const rawVal = row[col]
-                        const { isMissing: isRawMissing, isFormatError } = checkCellError(col, rawVal)
+                        const { isMissing: isRawMissing, isFormatError } = checkCellError(col, rawVal, report)
                         const customVal = customFills[`cell_${row.rowNum}_${col}`]
                         const hasCustomFill = isRawMissing && customVal !== undefined && customVal !== ""
                         const val = hasCustomFill ? customVal : rawVal
@@ -850,7 +1077,7 @@ export function DatasetErrorInspectorContent({
         <div className="text-xs font-semibold text-slate-600 dark:text-zinc-400 flex items-center gap-2">
           <span className="inline-flex items-center gap-1.5 text-slate-800 dark:text-zinc-200">
             <span className="size-2 rounded-full bg-emerald-500" />
-            Showing all <strong>{filteredRows.length}</strong> rows
+            Showing <strong>{visibleRows.length.toLocaleString()}</strong> of <strong>{filteredRows.length.toLocaleString()}</strong> rows
           </span>
           <span className="text-slate-300 dark:text-zinc-700">&bull;</span>
           <span className="rounded bg-slate-200/80 dark:bg-zinc-800 px-2 py-0.5 text-[11px] font-bold text-slate-700 dark:text-zinc-300">

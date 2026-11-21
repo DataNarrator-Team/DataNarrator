@@ -26,6 +26,7 @@ function categoryOf(inspect: any, column: string): ColumnDefinition["dataType"] 
   const cats = inspect?.column_categories || {}
   const has = (list: string[] | undefined) => (list || []).some((k) => cleanColumnKey(k) === column)
   if (has(cats.datetime)) return "date"
+  if (has(cats.boolean)) return "category"
   if (has(cats.numerical)) return ID_LIKE.test(column) ? "identifier" : "numeric"
   if (ID_LIKE.test(column)) return "identifier"
   return "category"
@@ -290,8 +291,16 @@ export function buildColumnDetectedFormats(
   columnName: string,
   isDate: boolean,
   isNumeric: boolean,
-  sample?: any
+  sample?: any,
+  isBool?: boolean
 ): FormatOption[] {
+  if (isBool) {
+    return [
+      { id: "titlecase", label: "True / False", example: "True", frequency: "Standard boolean" },
+      { id: "lowercase", label: "true / false", example: "true", frequency: "Lowercase boolean" },
+      { id: "uppercase", label: "TRUE / FALSE", example: "TRUE", frequency: "Uppercase boolean" },
+    ]
+  }
   if (isDate) {
     return buildDateFormatOptions(sample)
   }
@@ -325,6 +334,7 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
 
   const numeric = new Set((inspect?.column_categories?.numerical || []).map(cleanColumnKey))
   const dates = new Set((inspect?.column_categories?.datetime || []).map(cleanColumnKey))
+  const booleans = new Set((inspect?.column_categories?.boolean || []).map(cleanColumnKey))
 
   const missingValues = Object.entries(inspect?.missing_values_by_column || {}).map(([key, count]) => {
     const columnName = cleanColumnKey(key)
@@ -353,8 +363,9 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
     const columnName = cleanColumnKey(key)
     const isDate = isDateColumn(columnName, dates)
     const isNumeric = isNumericColumn(columnName, numeric)
+    const isBool = booleans.has(columnName)
     const sampleVal = findColumnSample(columnName, previewRows)
-    const detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal)
+    const detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal, isBool)
 
     return {
       columnName,
@@ -364,6 +375,8 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
         ? "Mixed date notations detected across rows"
         : isNumeric
         ? "Non-numeric or inconsistent numeric formats detected"
+        : isBool
+        ? "Invalid boolean values detected (expected True/False)"
         : "Values that do not match the column's main data format",
       detectedFormats,
       selectedFormat: detectedFormats[0]?.id,
@@ -393,13 +406,16 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
   })
 
   const isClean = missingValues.length === 0 && formatErrors.length === 0 && duplicateRows.length === 0
+
   return {
     missingValues,
     formatErrors,
     duplicateRows,
-    isCleaned: isClean || undefined,
+    isCleaned: isClean,
     previewRows,
     previewColumns,
+    booleanColumns: Array.from(booleans) as string[],
+    columnCategories: inspect?.column_categories,
   }
 }
 
