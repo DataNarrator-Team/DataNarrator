@@ -115,7 +115,8 @@ export function applyAiColumnRecommendation(meta: DatasetMeta, response: any): D
 }
 
 /** Determine whether a column represents dates based on categories or column name */
-export function isDateColumn(columnName: string, dateSet?: Set<string | any>): boolean {
+export function isDateColumn(columnName: string, dateSet?: Set<string | any>, booleanSet?: Set<string | any>): boolean {
+  if (booleanSet?.has(columnName)) return false
   if (dateSet?.has(columnName)) return true
   const lower = columnName.toLowerCase()
   return (
@@ -128,13 +129,69 @@ export function isDateColumn(columnName: string, dateSet?: Set<string | any>): b
   )
 }
 
+/** Determine whether a column represents an identifier (phone, ID, mobile, etc.) */
+export function isIdentifierColumn(
+  columnName: string,
+  identifierSet?: Set<string | any>,
+  sampleRows?: any[]
+): boolean {
+  const clean = cleanColumnKey(columnName).toLowerCase().trim()
+  if (identifierSet?.has(clean)) return true
+
+  const tokens = clean.split(/[_\s\-]+/)
+  if (tokens.includes("id") || clean.endsWith("_id") || clean.startsWith("id_") || clean === "id") {
+    return true
+  }
+  if (
+    clean.includes("phone") ||
+    clean.includes("mobile") ||
+    clean.includes("telephone") ||
+    clean.includes("national_id") ||
+    clean.includes("passport") ||
+    clean.includes("postal") ||
+    clean.includes("zip") ||
+    clean.includes("ssn") ||
+    clean.includes("iqama")
+  ) {
+    return true
+  }
+
+  // Check 9+ digits in sample values
+  if (sampleRows && sampleRows.length > 0) {
+    let nonMissing = 0
+    let longDigits = 0
+    let hasNegOrDec = false
+    for (const r of sampleRows.slice(0, 50)) {
+      const v = r?.[clean] ?? r?.[columnName]
+      if (v !== null && v !== undefined && String(v).trim() !== "") {
+        nonMissing++
+        const s = String(v).trim()
+        if (s.startsWith("-") || /\.\d*[1-9]/.test(s)) {
+          hasNegOrDec = true
+          break
+        }
+        const digits = s.replace(/\D/g, "")
+        if (digits.length >= 9) {
+          longDigits++
+        }
+      }
+    }
+    if (!hasNegOrDec && nonMissing >= 2 && longDigits / nonMissing >= 0.6) {
+      return true
+    }
+  }
+
+  return false
+}
+
 /** Determine whether a column represents numeric values based on categories or column name */
-export function isNumericColumn(columnName: string, numericSet?: Set<string | any>): boolean {
+export function isNumericColumn(columnName: string, numericSet?: Set<string | any>, booleanSet?: Set<string | any>): boolean {
+  if (booleanSet?.has(columnName)) return false
+  if (isIdentifierColumn(columnName)) return false
   if (numericSet?.has(columnName)) return true
   const lower = columnName.toLowerCase()
   return (
     lower.includes("rate") ||
-    lower.includes("discount") ||
     lower.includes("price") ||
     lower.includes("amount") ||
     lower.includes("count") ||
@@ -273,17 +330,59 @@ export function buildQuantityFormatOptions(sample?: any): FormatOption[] {
   ]
 }
 
-/** Build format choices for general numeric columns */
-export function buildNumericFormatOptions(sample?: any): FormatOption[] {
-  const num = typeof sample === "number" ? sample : parseFloat(String(sample || "124.5"))
-  const baseNum = !isNaN(num) ? num : 124.5
-  const decimalSample = baseNum.toFixed(2)
-  const integerSample = Math.round(baseNum).toString()
+const WORD_NUMBERS: Record<string, number> = {
+  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+  ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
+  seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50,
+  sixty: 60, seventy: 70, eighty: 80, ninety: 90, hundred: 100, thousand: 1000,
+}
 
-  return [
-    { id: "decimal", label: "Standard Decimal", example: decimalSample, frequency: "88% rows" },
-    { id: "integer", label: "Integer Rounded", example: integerSample, frequency: "12% rows" },
-  ]
+export function parseWordToNumber(text: string): number | null {
+  if (!text || typeof text !== "string") return null
+  const cleaned = text.trim().toLowerCase().replace(/-/g, " ")
+  const words = cleaned.split(/\s+/)
+  let total = 0
+  let current = 0
+  let matched = false
+
+  for (const w of words) {
+    if (WORD_NUMBERS[w] !== undefined) {
+      if (w === "hundred") {
+        current = (current || 1) * 100
+      } else if (w === "thousand") {
+        total += (current || 1) * 1000
+        current = 0
+      } else {
+        current += WORD_NUMBERS[w]
+      }
+      matched = true
+    } else if (w === "and") {
+      continue
+    } else {
+      return null
+    }
+  }
+
+  return matched ? total + current : null
+}
+
+export function findCurrencyOrSeparatorSample(values: any[]): { original: string; cleaned: string } | null {
+  if (!Array.isArray(values)) return null
+  for (const v of values) {
+    if (v === null || v === undefined) continue
+    const s = String(v).trim()
+    if (!s) continue
+    if (/[\$€£¥₹]/.test(s) || /^\d{1,3}(,\d{3})+(\.\d+)?$/.test(s) || /^\d+,\d{2}$/.test(s)) {
+      let cleaned = s.replace(/[\$€£¥₹\s]/g, "")
+      if (/^\d+,\d{2}$/.test(cleaned)) {
+        cleaned = cleaned.replace(",", ".")
+      } else {
+        cleaned = cleaned.replace(/,/g, "")
+      }
+      return { original: s, cleaned }
+    }
+  }
+  return null
 }
 
 /** Build detected formats for a column based on its type and samples */
@@ -292,7 +391,9 @@ export function buildColumnDetectedFormats(
   isDate: boolean,
   isNumeric: boolean,
   sample?: any,
-  isBool?: boolean
+  isBool?: boolean,
+  columnValues: any[] = [],
+  isIdentifier?: boolean
 ): FormatOption[] {
   if (isBool) {
     return [
@@ -304,14 +405,142 @@ export function buildColumnDetectedFormats(
   if (isDate) {
     return buildDateFormatOptions(sample)
   }
+  if (isIdentifier) {
+    const options: FormatOption[] = []
+    const digitLengths = new Set<number>()
+    let sampleVal = ""
+    for (const v of columnValues) {
+      if (v === null || v === undefined) continue
+      const s = String(v).trim()
+      const d = s.replace(/\D/g, "")
+      if (d.length >= 7) {
+        digitLengths.add(d.length)
+        if (!sampleVal) sampleVal = s
+      }
+    }
+
+    const isPhone = columnName.toLowerCase().includes("phone") || columnName.toLowerCase().includes("mobile") ||
+      Array.from(digitLengths).some((l) => l === 9 || l === 10 || l === 12)
+
+    if (isPhone) {
+      const sample9 = columnValues.find((v) => String(v).replace(/\D/g, "").length === 9)
+      const sample12 = columnValues.find((v) => String(v).replace(/\D/g, "").length === 12)
+
+      const s9 = sample9 ? String(sample9).replace(/\D/g, "") : "555876720"
+      const s12 = sample12 ? String(sample12).replace(/\D/g, "") : "966530776478"
+
+      options.push({
+        id: "phone_intl",
+        label: "Standard Phone (International)",
+        example: `${s9} → 966${s9}`,
+        frequency: "Add country code (966)",
+      })
+      options.push({
+        id: "phone_local",
+        label: "Standard Phone (Local Format)",
+        example: `${s12} → 0${s12.startsWith("966") ? s12.slice(3) : s12}`,
+        frequency: "Local 05... format",
+      })
+      options.push({
+        id: "standard_id",
+        label: "Standard Text (Preserve As-Is)",
+        example: String(sampleVal || sample12 || s9),
+        frequency: "Keep original values",
+      })
+    } else {
+      const sampleLeadingZero = columnValues.find((v) => String(v).startsWith("0"))
+      options.push({
+        id: "standard_id",
+        label: "Standard Identifier (Preserve)",
+        example: String(sampleLeadingZero || sampleVal || sample || "1001"),
+        frequency: "Preserve zeros & string format",
+      })
+    }
+
+    return options
+  }
   if (isNumeric) {
-    if (isCurrencyColumn(columnName)) {
-      return buildCurrencyFormatOptions(sample)
+    const options: FormatOption[] = []
+
+    // 1. Check for word-number issues ONLY in THIS column
+    let wordSample: { original: string; num: number } | null = null
+    for (const v of columnValues) {
+      if (v === null || v === undefined) continue
+      const parsed = parseWordToNumber(String(v))
+      if (parsed !== null) {
+        wordSample = { original: String(v).trim(), num: parsed }
+        break
+      }
     }
-    if (isQuantityColumn(columnName)) {
-      return buildQuantityFormatOptions(sample)
+
+    if (wordSample) {
+      options.push({
+        id: "convert_words",
+        label: "Convert Words to Numbers",
+        example: `${wordSample.original} → ${wordSample.num}`,
+        frequency: "Smart numeric conversion",
+      })
     }
-    return buildNumericFormatOptions(sample)
+
+    // 2. Check for currency or separator issues ONLY in THIS column
+    const currSample = findCurrencyOrSeparatorSample(columnValues)
+    if (currSample) {
+      options.push({
+        id: "clean_currency",
+        label: "Clean Currency & Separators",
+        example: `${currSample.original} → ${currSample.cleaned}`,
+        frequency: "Clean symbols & separators",
+      })
+    }
+
+    // 3. Appropriate numeric standardization options
+    let baseNum = 32
+    for (const v of columnValues) {
+      if (v === null || v === undefined) continue
+      const cleanedStr = String(v).replace(/[\$€£¥₹\s]/g, "").replace(",", ".")
+      const n = parseFloat(cleanedStr)
+      if (!isNaN(n) && n > 0) {
+        baseNum = n
+        break
+      }
+    }
+    const intSample = Math.round(baseNum).toString()
+    const decSample = baseNum.toFixed(2)
+
+    const hasDecimals = columnValues.some((v) => {
+      const s = String(v || "")
+      return s.includes(".") || /,\d{2}$/.test(s)
+    })
+
+    if (hasDecimals) {
+      options.push({
+        id: "decimal",
+        label: "Standard Decimal",
+        example: decSample,
+        frequency: "Majority format",
+      })
+      options.push({
+        id: "integer",
+        label: "Standard Integer",
+        example: intSample,
+        frequency: "Integer rounded",
+      })
+    } else {
+      options.push({
+        id: "integer",
+        label: "Standard Integer",
+        example: intSample,
+        frequency: "Majority format",
+      })
+      options.push({
+        id: "decimal",
+        label: "Standard Decimal",
+        example: decSample,
+        frequency: "Decimal float",
+      })
+    }
+
+    return options
   }
   return [
     { id: "standard", label: "Standard Trimmed", example: String(sample || "Value"), frequency: "85% rows" },
@@ -335,10 +564,18 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
   const numeric = new Set((inspect?.column_categories?.numerical || []).map(cleanColumnKey))
   const dates = new Set((inspect?.column_categories?.datetime || []).map(cleanColumnKey))
   const booleans = new Set((inspect?.column_categories?.boolean || []).map(cleanColumnKey))
+  const identifiers = new Set((inspect?.column_categories?.identifier || []).map(cleanColumnKey))
 
   const missingValues = Object.entries(inspect?.missing_values_by_column || {}).map(([key, count]) => {
     const columnName = cleanColumnKey(key)
-    const dataType: "text" | "numeric" | "date" = numeric.has(columnName) ? "numeric" : dates.has(columnName) ? "date" : "text"
+    const isId = identifiers.has(columnName)
+    const dataType: "text" | "numeric" | "date" | "identifier" = isId
+      ? "identifier"
+      : numeric.has(columnName)
+      ? "numeric"
+      : dates.has(columnName)
+      ? "date"
+      : "text"
     const percentage = percentages[columnName] !== undefined
       ? Math.round(percentages[columnName])
       : inspect?.rows ? Math.round((Number(count) / Number(inspect.rows)) * 100) : undefined
@@ -347,7 +584,9 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       backendKey: key, // e.g. "Revenue (column 4)" as expected by /clean-missing
       count: Number(count),
       dataType,
-      defaultFill: recByColumn[columnName]?.recommended_strategy === "leave_missing"
+      defaultFill: isId
+        ? ""
+        : recByColumn[columnName]?.recommended_strategy === "leave_missing"
         ? (dataType === "numeric" ? "NaN" : dataType === "date" ? "NaT" : "null")
         : recByColumn[columnName]?.recommended_strategy || (dataType === "numeric" ? "mean" : "mode"),
       percentage,
@@ -361,23 +600,28 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
 
   const formatErrors = Object.entries(inspect?.invalid_formats?.columns || {}).map(([key, count]) => {
     const columnName = cleanColumnKey(key)
-    const isDate = isDateColumn(columnName, dates)
-    const isNumeric = isNumericColumn(columnName, numeric)
     const isBool = booleans.has(columnName)
+    const isDate = !isBool && isDateColumn(columnName, dates, booleans)
+    const isId = !isBool && !isDate && (identifiers.has(columnName) || isIdentifierColumn(columnName, identifiers, previewRows))
+    const isNumeric = !isBool && !isDate && !isId && isNumericColumn(columnName, numeric, booleans)
+    const columnValues = previewRows.map((r) => r?.[columnName]).filter((v) => v !== null && v !== undefined && v !== "")
     const sampleVal = findColumnSample(columnName, previewRows)
-    const detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal, isBool)
+    const detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal, isBool, columnValues, isId)
 
     return {
       columnName,
       backendKey: key,
       count: Number(count),
-      detail: isDate
-        ? "Mixed date notations detected across rows"
+      columnType: isId ? "Identifier" : isDate ? "Date" : isNumeric ? "Numeric" : isBool ? "Boolean" : "Text",
+      detail: isId
+        ? "Inconsistent identifier digit lengths or formatting patterns detected"
+        : isDate
+        ? "Mixed date notations or inconsistent separators detected across rows"
         : isNumeric
-        ? "Non-numeric or inconsistent numeric formats detected"
+        ? "Non-numeric values, currency symbols, or inconsistent numeric formats detected"
         : isBool
         ? "Invalid boolean values detected (expected True/False)"
-        : "Values that do not match the column's main data format",
+        : "Values that do not match the column's expected data format",
       detectedFormats,
       selectedFormat: detectedFormats[0]?.id,
     }
@@ -419,18 +663,37 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
   }
 }
 
-/** Map the cleaning studio decisions to POST /dataset/:id/clean-missing strategies */
-export function mapCleaningToStrategies(decisions: CleaningDecisions, report?: ValidationReport): Record<string, string> {
+/** Map the cleaning studio decisions to POST /dataset/:id/clean-missing strategies and custom values */
+export function mapCleaningToStrategies(decisions: CleaningDecisions, report?: ValidationReport): {
+  strategies: Record<string, string>
+  custom_values: Record<string, string>
+} {
   const strategies: Record<string, string> = {}
+  const custom_values: Record<string, string> = {}
+
   ;(report?.missingValues || []).forEach((m) => {
     if (decisions.excludedColumns?.includes(m.columnName)) return
-    const choice = decisions.missingFillValues?.[m.columnName] || m.defaultFill
+    const choice = decisions.missingFillValues?.[m.columnName] ?? m.defaultFill
     const key = (m as any).backendKey || m.columnName
-    if (choice === "mean" && m.dataType === "numeric") strategies[key] = "mean"
-    else if (choice === "mode") strategies[key] = "mode"
-    else strategies[key] = "leave_missing"
+
+    if (choice === "mean" && m.dataType === "numeric") {
+      strategies[key] = "mean"
+    } else if (choice === "median" && m.dataType === "numeric") {
+      strategies[key] = "median"
+    } else if (choice === "mode" && m.dataType !== "identifier") {
+      strategies[key] = "mode"
+    } else if (choice === "leave_missing" || choice === "__EXCLUDE__") {
+      strategies[key] = "leave_missing"
+    } else if (choice !== undefined && choice !== null && String(choice).trim() !== "") {
+      // Separate strategy string ("constant") and custom replacement value
+      strategies[key] = "constant"
+      custom_values[key] = String(choice).trim()
+    } else {
+      strategies[key] = "leave_missing"
+    }
   })
-  return strategies
+
+  return { strategies, custom_values }
 }
 
 /** Map backend analysis types back to the frontend analysis ids */

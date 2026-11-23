@@ -1,5 +1,6 @@
 import os
 import json
+import concurrent.futures
 
 from click import prompt
 import pandas as pd
@@ -13,7 +14,8 @@ from services.visualization_service import (
 from services.dataset_service import (
     detect_datetime_columns,
     normalize_missing_values,
-    read_saved_dataset
+    read_saved_dataset,
+    infer_column_data_type
 )
 
 # Load Gemini API key from .env file
@@ -363,7 +365,7 @@ Use exactly this structure:
 {{
     "quick_examples": [
         {{
-            "label": "📈 Sales Trends",
+            "label": " Sales Trends",
             "hint": "Explore how sales change over time.",
             "columns": ["Order Date", "Sales"]
         }}
@@ -373,12 +375,11 @@ Use exactly this structure:
 
     return prompt
 
-# Send Quick Examples request to Gemini
-def get_ai_quick_examples(prompt):
+# Send Quick Examples request to Gemini with timeout
+def get_ai_quick_examples(prompt, timeout=5.0):
 
-    try:
-
-        response = client.models.generate_content(
+    def _call_gemini():
+        return client.models.generate_content(
             model="gemini-3.6-flash",
             contents=prompt,
             config={
@@ -387,21 +388,29 @@ def get_ai_quick_examples(prompt):
             }
         )
 
-        if not response or not response.text:
+    try:
+        # Run Gemini request with a timeout (default 5 seconds)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(_call_gemini)
+            response = future.result(timeout=timeout)
 
+        if not response or not response.text:
             return None, "Gemini returned an empty response"
 
         return response.text, None
 
-    except Exception as error:
+    except concurrent.futures.TimeoutError:
+        print(f"[AI Quick Examples] Gemini request timed out after {timeout} seconds.")
+        return None, "Gemini request timed out"
 
+    except Exception as error:
         error_message = str(error)
+        print(f"[AI Quick Examples] Gemini request failed: {error_message}")
 
         if (
             "429" in error_message
             or "RESOURCE_EXHAUSTED" in error_message
         ):
-
             return (
                 None,
                 "Gemini quota has been exceeded. "
@@ -412,7 +421,6 @@ def get_ai_quick_examples(prompt):
             "503" in error_message
             or "UNAVAILABLE" in error_message
         ):
-
             return (
                 None,
                 "Gemini service is temporarily unavailable. "
@@ -497,37 +505,202 @@ def validate_ai_quick_examples(result, available_columns):
     return True, None
 
 
-# Generate and validate Quick Examples
+# Rule-Based Fallback: Generate up to 3 Quick Examples dynamically from dataset columns
+def generate_fallback_quick_examples(file_path=None, dataframe=None):
+    """
+    Generate up to 3 valid rule-based Quick Examples based on column types and available data.
+    Acts as a reliable fallback when the AI service fails, times out, or returns empty.
+    
+    Simple rules:
+    - Numeric + Datetime: Trends Over Time (e.g. Sales Trends Over Time)
+    - Numeric + Categorical: Comparison (e.g. Compare Sales by Category)
+    - Single Numeric: Distribution (e.g. Distribution of Age)
+    - 2+ Numeric: Correlation / Relationship (e.g. Age vs Total Spend)
+    - Categorical: Frequency Distribution (e.g. Distribution of Status)
+    - Identifier: Summary Overview (e.g. Overview of Customer ID)
+    """
+    if dataframe is None:
+        if not file_path:
+            return []
+        dataframe = read_saved_dataset(file_path)
+        if dataframe is None:
+            return []
+        dataframe = normalize_missing_values(dataframe)
+
+    numeric_cols = []
+    datetime_cols = []
+    categorical_cols = []
+    identifier_cols = []
+
+    for position, col in enumerate(dataframe.columns):
+        col_str = str(col)
+        col_data = dataframe.iloc[:, position]
+        inferred = infer_column_data_type(col_data, column_name=col_str)
+
+        if inferred == "numeric":
+            numeric_cols.append(col_str)
+        elif inferred == "datetime":
+            datetime_cols.append(col_str)
+        elif inferred == "identifier":
+            identifier_cols.append(col_str)
+        elif inferred in ["text", "categorical", "boolean"]:
+            categorical_cols.append(col_str)
+
+    examples = []
+    used_combinations = set()
+
+    def add_example(label, hint, cols):
+        if len(examples) >= 3:
+            return
+        sorted_cols = tuple(sorted(cols))
+        if sorted_cols in used_combinations:
+            return
+        if not cols or any(c not in dataframe.columns for c in cols):
+            return
+        used_combinations.add(sorted_cols)
+        examples.append({
+            "label": label,
+            "hint": hint,
+            "columns": list(cols)
+        })
+
+    # Rule 1: Numeric + Date -> Trend over time
+    if numeric_cols and datetime_cols:
+        metric_col = next(
+            (c for c in reversed(numeric_cols) if any(k in c.lower() for k in ["spend", "revenue", "sales", "price", "amount", "total"])),
+            numeric_cols[-1]
+        )
+        date_col = datetime_cols[0]
+        m_clean = metric_col.replace("_", " ").title()
+        add_example(
+            label=f" {m_clean} Trends Over Time",
+            hint=f"Explore how {m_clean} changes over time.",
+            cols=[metric_col, date_col]
+        )
+
+    # Rule 2: Numeric + Categorical -> Compare values across categories
+    if numeric_cols and categorical_cols:
+        num = numeric_cols[-1]
+        cat = categorical_cols[0]
+        num_clean = num.replace("_", " ").title()
+        cat_clean = cat.replace("_", " ").title()
+        add_example(
+            label=f" Compare {num_clean} by {cat_clean}",
+            hint=f"Compare {num_clean} across different {cat_clean} groups.",
+            cols=[num, cat]
+        )
+
+    # Rule 3: Single Numeric -> Distribution
+    if numeric_cols and len(examples) < 3:
+        unused_nums = [c for c in numeric_cols if (c,) not in used_combinations]
+        chosen_num = unused_nums[0] if unused_nums else numeric_cols[0]
+        n_clean = chosen_num.replace("_", " ").title()
+        add_example(
+            label=f" Distribution of {n_clean}",
+            hint=f"Analyze the distribution and spread of {n_clean}.",
+            cols=[chosen_num]
+        )
+
+    # Rule 4: 2+ Numeric -> Relationship / Correlation
+    if len(numeric_cols) >= 2 and len(examples) < 3:
+        num1, num2 = numeric_cols[0], numeric_cols[1]
+        n1_clean = num1.replace("_", " ").title()
+        n2_clean = num2.replace("_", " ").title()
+        add_example(
+            label=f" {n1_clean} vs {n2_clean}",
+            hint=f"Analyze the relationship between {n1_clean} and {n2_clean}.",
+            cols=[num1, num2]
+        )
+
+    # Rule 5: Categorical -> Frequency / Distribution
+    if categorical_cols and len(examples) < 3:
+        unused_cats = [c for c in categorical_cols if (c,) not in used_combinations]
+        chosen_cat = unused_cats[0] if unused_cats else categorical_cols[0]
+        c_clean = chosen_cat.replace("_", " ").title()
+        add_example(
+            label=f" Distribution of {c_clean}",
+            hint=f"Explore the frequency and breakdown of {c_clean}.",
+            cols=[chosen_cat]
+        )
+
+    # Rule 6: Additional numeric distribution if space remains
+    if len(examples) < 3 and len(numeric_cols) > 1:
+        for num in numeric_cols:
+            if len(examples) >= 3:
+                break
+            n_clean = num.replace("_", " ").title()
+            add_example(
+                label=f" Distribution of {n_clean}",
+                hint=f"Analyze the distribution and spread of {n_clean}.",
+                cols=[num]
+            )
+
+    # Rule 7: Additional categorical breakdown if space remains
+    if len(examples) < 3 and len(categorical_cols) > 1:
+        for cat in categorical_cols:
+            if len(examples) >= 3:
+                break
+            c_clean = cat.replace("_", " ").title()
+            add_example(
+                label=f" Breakdown of {c_clean}",
+                hint=f"Explore the breakdown of {c_clean}.",
+                cols=[cat]
+            )
+
+    # Rule 8: If only Identifier columns exist, provide simple descriptive overview
+    if len(examples) < 3 and not numeric_cols and not categorical_cols and identifier_cols:
+        for id_col in identifier_cols:
+            if len(examples) >= 3:
+                break
+            id_clean = id_col.replace("_", " ").title()
+            add_example(
+                label=f" Overview of {id_clean}",
+                hint=f"Review unique records and count of {id_clean}.",
+                cols=[id_col]
+            )
+
+    return examples
+
+
+# Generate Quick Examples with AI and automatic Rule-Based Fallback
 def generate_ai_quick_examples(file_path):
+    """
+    Generate Quick Examples for a dataset.
+    Attempts to use Gemini AI first. If AI fails, times out, or returns unusable examples,
+    automatically activates the rule-based fallback so the section is never empty.
+    """
+    try:
+        context = get_quick_examples_context(file_path)
+        available_columns = [
+            column["name"]
+            for column in context["columns"]
+        ]
+        prompt = build_quick_examples_prompt(context)
+        response_text, error = get_ai_quick_examples(prompt, timeout=5.0)
 
-    context = get_quick_examples_context(file_path)
+        if not error and response_text:
+            result, parse_error = parse_ai_quick_examples(response_text)
+            if not parse_error and result:
+                is_valid, val_error = validate_ai_quick_examples(
+                    result,
+                    available_columns
+                )
+                if is_valid:
+                    # AI succeeded with valid examples
+                    return result["quick_examples"], None
+                else:
+                    print(f"[Quick Examples] AI validation error: {val_error}. Activating fallback.")
+            else:
+                print(f"[Quick Examples] AI JSON parse error: {parse_error}. Activating fallback.")
+        else:
+            print(f"[Quick Examples] AI generation error: {error}. Activating fallback.")
 
-    prompt = build_quick_examples_prompt(context)
+    except Exception as error:
+        print(f"[Quick Examples] Unexpected error in AI generation: {error}. Activating fallback.")
 
-    response_text, error = get_ai_quick_examples(prompt)
-
-    if error:
-        return None, error
-
-    result, error = parse_ai_quick_examples(response_text)
-
-    if error:
-        return None, error
-
-    available_columns = [
-        column["name"]
-        for column in context["columns"]
-    ]
-
-    is_valid, error = validate_ai_quick_examples(
-        result,
-        available_columns
-    )
-
-    if not is_valid:
-        return None, error
-
-    return result["quick_examples"], None
+    # Rule-Based Fallback: Activated when AI fails, times out, or returns invalid data
+    fallback_examples = generate_fallback_quick_examples(file_path=file_path)
+    return fallback_examples, None
 
 # دمج الأعمدة من الأمثلة المختارة بدون تكرار
 def merge_selected_quick_example_columns(quick_examples, selected_indices):

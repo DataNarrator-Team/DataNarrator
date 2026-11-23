@@ -335,6 +335,88 @@ function NavigationActionButtons({
 // 7. Main Container Component (ColumnRecommendationStep)
 // ==============================================================================
 
+/** Rule-based fallback for generating quick goals if backend bundles are not yet available */
+function generateClientFallbackGoals(columns: ColumnDefinition[]): QuickGoalExample[] {
+  const numeric = columns.filter((c) => c.dataType === "numeric").map((c) => c.name)
+  const datetime = columns.filter((c) => c.dataType === "date").map((c) => c.name)
+  const categorical = columns.filter((c) => c.dataType === "category").map((c) => c.name)
+  const identifier = columns.filter((c) => c.dataType === "identifier").map((c) => c.name)
+
+  const goals: QuickGoalExample[] = []
+
+  // Rule 1: Numeric + Datetime -> Trend Over Time
+  if (numeric.length > 0 && datetime.length > 0) {
+    const num = numeric[numeric.length - 1]
+    const date = datetime[0]
+    const numClean = num.replace(/_/g, " ")
+    goals.push({
+      label: `📈 ${numClean} Trends`,
+      hint: `Explore how ${numClean} changes over time.`,
+      columns: [num, date],
+    })
+  }
+
+  // Rule 2: Numeric + Categorical -> Compare values
+  if (numeric.length > 0 && categorical.length > 0) {
+    const num = numeric[numeric.length - 1]
+    const cat = categorical[0]
+    const numClean = num.replace(/_/g, " ")
+    const catClean = cat.replace(/_/g, " ")
+    goals.push({
+      label: `📊 Compare ${numClean} by ${catClean}`,
+      hint: `Compare ${numClean} across different ${catClean} groups.`,
+      columns: [num, cat],
+    })
+  }
+
+  // Rule 3: Single Numeric -> Distribution
+  if (numeric.length > 0 && goals.length < 3) {
+    const num = numeric[0]
+    const numClean = num.replace(/_/g, " ")
+    goals.push({
+      label: `📉 Distribution of ${numClean}`,
+      hint: `Analyze the distribution and spread of ${numClean}.`,
+      columns: [num],
+    })
+  }
+
+  // Rule 4: 2+ Numeric -> Relationship
+  if (numeric.length >= 2 && goals.length < 3) {
+    const n1 = numeric[0].replace(/_/g, " ")
+    const n2 = numeric[1].replace(/_/g, " ")
+    goals.push({
+      label: `🔄 ${n1} vs ${n2}`,
+      hint: `Analyze the relationship between ${n1} and ${n2}.`,
+      columns: [numeric[0], numeric[1]],
+    })
+  }
+
+  // Rule 5: Categorical -> Frequency
+  if (categorical.length > 0 && goals.length < 3) {
+    const cat = categorical[0]
+    const catClean = cat.replace(/_/g, " ")
+    goals.push({
+      label: `📋 Distribution of ${catClean}`,
+      hint: `Explore categories in ${catClean}.`,
+      columns: [cat],
+    })
+  }
+
+  // Rule 6: Identifiers
+  if (goals.length === 0 && identifier.length > 0) {
+    for (const idCol of identifier.slice(0, 2)) {
+      const idClean = idCol.replace(/_/g, " ")
+      goals.push({
+        label: `🔍 Overview of ${idClean}`,
+        hint: `Review unique records for ${idClean}.`,
+        columns: [idCol],
+      })
+    }
+  }
+
+  return goals
+}
+
 export function ColumnRecommendationStep({
   columns = [],
   goalBundles,
@@ -349,7 +431,23 @@ export function ColumnRecommendationStep({
   onNext: (chosenCols: string[]) => void
 }) {
   const activeColumns = columns || []
-  const quickGoals: QuickGoalExample[] = Array.isArray(goalBundles) ? goalBundles : []
+  
+  // Stable Quick Goals: AI / Backend bundles with automatic rule fallback
+  const [displayedGoals, setDisplayedGoals] = useState<QuickGoalExample[]>(() => {
+    if (Array.isArray(goalBundles) && goalBundles.length > 0) {
+      return goalBundles
+    }
+    return generateClientFallbackGoals(activeColumns)
+  })
+
+  // Prevent unexpected UI changes: once displayed, keep goals stable while user interacts
+  useEffect(() => {
+    if (Array.isArray(goalBundles) && goalBundles.length > 0) {
+      setDisplayedGoals((prev) => (prev.length === 0 ? goalBundles : prev))
+    }
+  }, [goalBundles])
+
+  const quickGoals = displayedGoals
   const recommendedColumns = extractRecommendedColumnNames(activeColumns)
 
   const [selectedColumns, setSelectedColumns] = useState<string[]>(recommendedColumns)

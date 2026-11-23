@@ -24,6 +24,9 @@ from services.dataset_service import (
     detect_invalid_dates,
     apply_date_corrections,
     standardize_date_formats,
+    standardize_numeric_formats,
+    standardize_identifier_formats,
+    remove_duplicate_rows,
     detect_invalid_emails,
     classify_columns,
     recommend_missing_value_strategy,
@@ -39,7 +42,8 @@ from services.ai_service import (
     get_dataset_context,
     build_column_recommendation_prompt,
     get_validated_ai_column_recommendation,
-    generate_ai_quick_examples
+    generate_ai_quick_examples,
+    generate_fallback_quick_examples
 )
 
 dataset_bp = Blueprint("dataset", __name__)
@@ -456,6 +460,78 @@ def standardize_dates(dataset_id):
 
         return {"error": str(error)}, 500
 
+# توحيد تنسيقات التواريخ والأرقام والكلمات الرقمية وحفظ البيانات
+@dataset_bp.route(
+    "/dataset/<int:dataset_id>/standardize-formats",
+    methods=["POST"]
+)
+@jwt_required()
+def standardize_formats(dataset_id):
+
+    user_id = int(get_jwt_identity())
+    dataset = get_dataset_for_user(dataset_id, user_id)
+
+    if not dataset:
+        return {"error": "Dataset not found."}, 404
+
+    new_file_path = None
+
+    try:
+        dataframe = read_saved_dataset(dataset.file_path)
+
+        if dataframe is None:
+            return {"error": "Unable to read dataset."}, 400
+
+        data = request.get_json() or {}
+        date_columns = data.get("date_columns", [])
+        numeric_columns = data.get("numeric_columns", [])
+        identifier_columns = data.get("identifier_columns", [])
+        format_decisions = data.get("format_decisions", {})
+
+        cleaned_data = dataframe.copy()
+
+        # 1. توحيد تنسيقات التواريخ
+        if date_columns:
+            cleaned_data = standardize_date_formats(cleaned_data, date_columns, format_decisions)
+
+        # 2. توحيد تنسيقات الأرقام وتحويل الكلمات الرقمية (مثل twenty-eight إلى 28)
+        if numeric_columns:
+            cleaned_data = standardize_numeric_formats(cleaned_data, numeric_columns, format_decisions)
+
+        # 3. توحيد تنسيقات الأعمدة المعرفة (Identifiers مثل أرقام الهواتف أو الهويات)
+        if identifier_columns:
+            cleaned_data = standardize_identifier_formats(cleaned_data, identifier_columns, format_decisions)
+
+        # حفظ البيانات في ملف جديد
+        file_extension = os.path.splitext(dataset.file_path)[1]
+        new_file_path = os.path.join(
+            os.path.dirname(dataset.file_path),
+            f"{uuid.uuid4()}{file_extension}"
+        )
+
+        save_cleaned_dataset(cleaned_data, new_file_path)
+
+        # تحديث مسار الملف في قاعدة البيانات
+        old_file_path = dataset.file_path
+        dataset.file_path = new_file_path
+        db.session.commit()
+
+        if os.path.exists(old_file_path):
+            os.remove(old_file_path)
+
+        return {
+            "dataset_id": dataset_id,
+            "message": "Formats standardized successfully."
+        }, 200
+
+    except Exception as error:
+        db.session.rollback()
+
+        if new_file_path and os.path.exists(new_file_path):
+            os.remove(new_file_path)
+
+        return {"error": str(error)}, 500
+
 # تعديل القيم الرقمية المخالفة وحفظ البيانات
 @dataset_bp.route(
     "/dataset/<int:dataset_id>/correct-numeric-range",
@@ -547,6 +623,7 @@ def clean_missing_values(dataset_id):
         return {"error": "Request body must be JSON."}, 400
 
     strategies = request_data.get("strategies")
+    custom_values = request_data.get("custom_values", {})
 
     if not isinstance(strategies, dict):
         return {"error": "strategies must be an object."}, 400
@@ -562,7 +639,8 @@ def clean_missing_values(dataset_id):
         # تطبيق استراتيجيات معالجة القيم المفقودة
         cleaned_dataframe = apply_missing_value_strategies(
             dataframe,
-            strategies
+            strategies,
+            custom_values=custom_values
         )
 
         # الحصول على مسار الملف القديم وامتداده
@@ -777,16 +855,21 @@ def get_dataset_quick_examples(dataset_id):
             dataset.file_path
         )
 
-        if error:
-            return {"error": error}, 400
+        if not quick_examples:
+            quick_examples = generate_fallback_quick_examples(file_path=dataset.file_path)
 
         return {
             "dataset_id": dataset.id,
-            "quick_examples": quick_examples
+            "quick_examples": quick_examples or []
         }, 200
 
     except Exception as error:
-        return {"error": str(error)}, 500
+        print(f"[Quick Examples Route] Error: {error}. Activating rule-based fallback.")
+        fallback = generate_fallback_quick_examples(file_path=dataset.file_path)
+        return {
+            "dataset_id": dataset.id,
+            "quick_examples": fallback or []
+        }, 200
 
 # استقبال الأعمدة التي اختارها المستخدم والتحقق منها
 @dataset_bp.route(
@@ -892,3 +975,56 @@ def detect_dataset_duplicate_rows(dataset_id):
 
     except Exception as e:
         return {"error": str(e)}, 500
+
+# حذف الصفوف المكررة من Dataset وحفظ التغييرات
+@dataset_bp.route("/dataset/<int:dataset_id>/purge-duplicates", methods=["POST"])
+@jwt_required()
+def purge_dataset_duplicates(dataset_id):
+
+    user_id = int(get_jwt_identity())
+    dataset = get_dataset_for_user(dataset_id, user_id)
+
+    if not dataset:
+        return {"error": "Dataset not found."}, 404
+
+    new_file_path = None
+
+    try:
+        dataframe = read_saved_dataset(dataset.file_path)
+
+        if dataframe is None:
+            return {"error": "Unable to read dataset."}, 400
+
+        data = request.get_json() or {}
+        duplicate_rows = data.get("duplicate_rows", [])
+
+        # حذف الصفوف المكررة
+        cleaned_data = remove_duplicate_rows(dataframe, duplicate_rows)
+
+        file_extension = os.path.splitext(dataset.file_path)[1]
+        new_file_path = os.path.join(
+            os.path.dirname(dataset.file_path),
+            f"{uuid.uuid4()}{file_extension}"
+        )
+
+        save_cleaned_dataset(cleaned_data, new_file_path)
+
+        old_file_path = dataset.file_path
+        dataset.file_path = new_file_path
+        db.session.commit()
+
+        if os.path.exists(old_file_path):
+            os.remove(old_file_path)
+
+        return {
+            "dataset_id": dataset_id,
+            "message": "Duplicate rows purged successfully."
+        }, 200
+
+    except Exception as error:
+        db.session.rollback()
+
+        if new_file_path and os.path.exists(new_file_path):
+            os.remove(new_file_path)
+
+        return {"error": str(error)}, 500

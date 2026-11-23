@@ -185,32 +185,103 @@ export function isDateColumnName(colName: string, report?: ValidationReport, sam
   if (isBooleanColumn(colName, report, sampleRows)) {
     return false
   }
+  const cleanName = colName.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase()
+  if (report?.columnCategories?.datetime) {
+    if (
+      report.columnCategories.datetime.some(
+        (c) => c.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase() === cleanName
+      )
+    ) {
+      return true
+    }
+  }
+  const matchInReport = report?.missingValues?.find((m) => m.columnName.toLowerCase() === cleanName)
+  if (matchInReport?.dataType === "date") return true
+
   const lower = colName.toLowerCase()
-  if (
+  return (
     lower.includes("date") ||
     lower.includes("time") ||
     lower.includes("year") ||
     lower.includes("month") ||
     lower.includes("day") ||
     lower.includes("stamp")
-  ) {
-    return true
+  )
+}
+
+/** Determines whether a column represents an identifier field (phone, id, passport, etc.) */
+export function isIdentifierColumnName(colName: string, report?: ValidationReport, sampleRows?: any[]): boolean {
+  if (isBooleanColumn(colName, report, sampleRows)) {
+    return false
   }
-  const matchInReport = report?.missingValues?.find((m) => m.columnName === colName)
-  return matchInReport?.dataType === "date"
+  const cleanName = colName.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase()
+  if (report?.columnCategories?.identifier) {
+    if (
+      report.columnCategories.identifier.some(
+        (c) => c.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase() === cleanName
+      )
+    ) {
+      return true
+    }
+  }
+  const matchInReport = report?.formatErrors?.find((f) => f.columnName.toLowerCase() === cleanName)
+  if (matchInReport?.columnType === "Identifier") return true
+
+  // Check identifier keywords
+  const lower = colName.toLowerCase()
+  const idTerms = [
+    "phone", "mobile", "telephone", "tel", "cellphone",
+    "national_id", "nationalid", "identity", "iqama", "ssn",
+    "passport", "postal_code", "zip_code", "zipcode",
+    "customer_id", "employee_id", "user_id", "account_id"
+  ]
+  return idTerms.some((term) => lower.includes(term))
 }
 
 /** Determines whether a column represents a numeric field */
 export function isNumericColumnName(colName: string, report?: ValidationReport, sampleRows?: any[]): boolean {
-  if (isBooleanColumn(colName, report, sampleRows)) {
+  if (isBooleanColumn(colName, report, sampleRows) || isIdentifierColumnName(colName, report, sampleRows)) {
     return false
   }
+  const cleanName = colName.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase()
+  if (report?.columnCategories?.numerical) {
+    if (
+      report.columnCategories.numerical.some(
+        (c) => c.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase() === cleanName
+      )
+    ) {
+      return true
+    }
+  }
+  const matchInReport = report?.missingValues?.find((m) => m.columnName.toLowerCase() === cleanName)
+  if (matchInReport?.dataType === "numeric") return true
+
+  // Dynamic value-based detection: check sample rows
+  const rowsToCheck = sampleRows || report?.previewRows
+  if (rowsToCheck && rowsToCheck.length > 0) {
+    let nonMissingCount = 0
+    let numericCount = 0
+    for (const r of rowsToCheck.slice(0, 50)) {
+      const v = r?.[colName]
+      if (v !== null && v !== undefined && String(v).trim() !== "" && !isMissingCellValue(v, colName)) {
+        nonMissingCount++
+        const str = String(v).trim()
+        if (/^-?\d+(\.\d+)?$/.test(str) || !isNaN(Number(str.replace(/[$,]/g, "")))) {
+          numericCount++
+        }
+      }
+    }
+    if (nonMissingCount >= 2 && numericCount / nonMissingCount >= 0.5) {
+      return true
+    }
+  }
+
   const lower = colName.toLowerCase()
-  if (
+  return (
+    lower.includes("age") ||
     lower.includes("price") ||
     lower.includes("spent") ||
     lower.includes("rate") ||
-    lower.includes("discount") ||
     lower.includes("amount") ||
     lower.includes("count") ||
     lower.includes("subscribers") ||
@@ -225,11 +296,7 @@ export function isNumericColumnName(colName: string, report?: ValidationReport, 
     lower.includes("qty") ||
     lower.includes("quantity") ||
     lower.includes("charges")
-  ) {
-    return true
-  }
-  const matchInReport = report?.missingValues?.find((m) => m.columnName === colName)
-  return matchInReport?.dataType === "numeric"
+  )
 }
 
 /** Checks if a value in a boolean column is invalid */
@@ -244,19 +311,58 @@ export function isFormatErrorInBooleanCell(val: any): boolean {
 /** Checks if a value in a numeric column is invalid or formatted incorrectly */
 export function isFormatErrorInNumericCell(val: any): boolean {
   if (typeof val === "number") return false
+  if (val === null || val === undefined) return false
   const strVal = String(val).trim()
-  if (strVal.startsWith("$") || strVal.toLowerCase().includes("usd")) return true
-  const cleaned = strVal.replace(/[$,\s]/g, "")
-  if (cleaned === "") return false
-  return isNaN(Number(cleaned))
+  if (strVal === "") return false
+
+  // Standard clean integer, float, or negative number (e.g. "42", "-50.00", "1000000")
+  if (/^-?\d+(\.\d+)?$/.test(strVal)) {
+    return false
+  }
+
+  // Currency symbols, currency words, thousand commas, or letters are format errors
+  return true
 }
 
 /** Checks if a value in a date column is invalid or formatted inconsistently */
 export function isFormatErrorInDateCell(val: any): boolean {
+  if (val === null || val === undefined) return false
   const strVal = String(val).trim()
+  if (strVal === "") return false
+
+  // Inconsistent separator check (e.g. slashes when dominant is ISO dashes)
   if (strVal.includes("/")) return true
-  const dateObj = new Date(strVal)
-  return isNaN(dateObj.getTime())
+
+  // Strict check for dominant standard ISO YYYY-MM-DD components
+  const mYear = strVal.match(/^(\d{4})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])$/)
+  if (mYear) {
+    const y = parseInt(mYear[1], 10)
+    const m = parseInt(mYear[2], 10)
+    const d = parseInt(mYear[3], 10)
+    const dateObj = new Date(y, m - 1, d)
+    // Verify valid date without overflow (e.g. Feb 30)
+    if (dateObj.getFullYear() !== y || dateObj.getMonth() !== m - 1 || dateObj.getDate() !== d) {
+      return true
+    }
+    return false
+  }
+
+  // Any non-standard date notation (e.g. DD-MM-YYYY) or invalid date (e.g. 2026-14-01) is a format error
+  return true
+}
+
+/** Checks if a value in an identifier column (phone, id) contains format errors */
+export function isFormatErrorInIdentifierCell(val: any): boolean {
+  if (val === null || val === undefined) return false
+  const strVal = String(val).trim()
+  if (strVal === "") return false
+
+  // Format error if it contains letters, symbols (except leading +), or non-digit chars
+  const cleanDigits = strVal.startsWith("+") ? strVal.substring(1) : strVal
+  if (!/^\d+$/.test(cleanDigits)) {
+    return true
+  }
+  return false
 }
 
 /** Determines whether a cell value contains a format error */
@@ -265,7 +371,7 @@ export function isCellFormatError(colName: string, val: any, report?: Validation
     return false
   }
 
-  // 1. Explicit error tokens (e.g. ERROR, UNKNOWN)
+  // 1. Explicit error tokens (e.g. #VALUE!, #REF!)
   if (isCorruptedOrErrorToken(val)) {
     return true
   }
@@ -275,23 +381,26 @@ export function isCellFormatError(colName: string, val: any, report?: Validation
     return isFormatErrorInBooleanCell(val)
   }
 
-  // 3. Date column checks
+  // 3. Identifier column checks (BEFORE numeric to prevent classifying phones as numbers)
+  if (isIdentifierColumnName(colName, report, sampleRows)) {
+    return isFormatErrorInIdentifierCell(val)
+  }
+
+  // 4. Date column checks
   if (isDateColumnName(colName, report, sampleRows)) {
     return isFormatErrorInDateCell(val)
   }
 
-  // 4. Numeric column checks
+  // 5. Numeric column checks
   if (isNumericColumnName(colName, report, sampleRows)) {
     return isFormatErrorInNumericCell(val)
   }
 
   // 5. Columns explicitly flagged with format errors in report
-  const isFlaggedCol = report?.formatErrors?.some((f) => f.columnName === colName)
-  if (isFlaggedCol && typeof val === "string") {
+  const cleanName = colName.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase()
+  const flaggedIssue = report?.formatErrors?.find((f) => f.columnName.toLowerCase() === cleanName)
+  if (flaggedIssue && typeof val === "string") {
     if (val.startsWith("$") || val.toLowerCase().includes("usd") || val.includes("/")) {
-      return true
-    }
-    if (isNaN(Number(val.trim()))) {
       return true
     }
   }
@@ -377,6 +486,7 @@ export function getCellStyling({
   isCellMissing,
   isCellFormatError,
   isDuplicateRow,
+  isCleaned = false,
 }: {
   rowNum: number
   columnName: string
@@ -386,7 +496,25 @@ export function getCellStyling({
   isCellMissing: boolean
   isCellFormatError: boolean
   isDuplicateRow: boolean
+  isCleaned?: boolean
 }) {
+  // If the dataset is already cleaned and standardized, render clean cells without error highlights
+  if (isCleaned) {
+    return {
+      tdClassName:
+        "bg-white dark:bg-[#1a1c23] text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800/40",
+      badge: (
+        <span>
+          {cellValue !== null && cellValue !== undefined && cellValue !== "" ? (
+            String(cellValue)
+          ) : (
+            <span className="text-slate-400 dark:text-zinc-500 italic">—</span>
+          )}
+        </span>
+      ),
+    }
+  }
+
   const isTargetCell =
     activeIssue !== null &&
     activeIssue.column === columnName &&
@@ -518,8 +646,8 @@ export function DatasetErrorInspectorContent({
       const removedIndices = summary?.removedDuplicateRowIndices || []
       const fills = summary?.missingFillValues || {}
 
-      // 1. Filter out duplicate rows that were purged
-      if (removedIndices.length > 0) {
+      // 1. Filter out duplicate rows that were purged if rows still contain them
+      if (removedIndices.length > 0 && (!datasetMeta?.rowCount || rows.length > datasetMeta.rowCount)) {
         rows = rows.filter((r) => !removedIndices.includes(r.rowNum))
       }
 
@@ -531,7 +659,8 @@ export function DatasetErrorInspectorContent({
           const { isMissing, isFormatError } = checkCellError(col, val, report)
 
           if (isMissing) {
-            const fillType = fills[col] || "mode"
+           
+            const fillType = fills[col] || (isIdentifierColumnName(col, report) ? "" : "mode")
             if (fillType === "mean") {
               row[col] = "0"
             } else if (fillType === "mode") {
@@ -542,7 +671,7 @@ export function DatasetErrorInspectorContent({
               row[col] = "NaN"
             } else if (fillType === "NaT") {
               row[col] = "NaT"
-            } else {
+            } else if (fillType && String(fillType).trim() !== "") {
               row[col] = fillType
             }
           }
@@ -996,14 +1125,14 @@ export function DatasetErrorInspectorContent({
                       className={`transition-colors ${
                         isRowTarget
                           ? "ring-2 ring-blue-500/60 z-10 relative bg-blue-50/70 dark:bg-blue-950/40"
-                          : (viewMode === "duplicates" || viewMode === "all") && isDuplicatePair
+                          : !report?.isCleaned && (viewMode === "duplicates" || viewMode === "all") && isDuplicatePair
                           ? "bg-rose-50/50 dark:bg-rose-950/25"
                           : "hover:bg-slate-50/60 dark:hover:bg-zinc-800/40"
                       }`}
                     >
                       {/* Row number column */}
                       <td className={`sticky left-0 z-10 py-2 px-2.5 text-center select-none font-mono text-[11px] font-bold border-r w-12 min-w-[48px] max-w-[48px] shrink-0 ${
-                        (viewMode === "duplicates" || viewMode === "all") && isDuplicatePair
+                        !report?.isCleaned && (viewMode === "duplicates" || viewMode === "all") && isDuplicatePair
                           ? "bg-rose-100/90 dark:bg-rose-950/80 text-rose-900 dark:text-rose-200 border-rose-300 dark:border-rose-800"
                           : "bg-slate-100/95 dark:bg-[#20222a]/95 text-slate-500 dark:text-zinc-400 border-slate-200/80 dark:border-zinc-800"
                       }`}>
@@ -1032,6 +1161,7 @@ export function DatasetErrorInspectorContent({
                           isCellMissing: isMissing,
                           isCellFormatError: isFormatError,
                           isDuplicateRow: isDuplicatePair,
+                          isCleaned: Boolean(report?.isCleaned),
                         })
 
                         return (

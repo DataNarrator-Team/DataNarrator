@@ -198,12 +198,28 @@ export const datasetApi = {
   quickExamples: (id: number) => apiRequest(`/dataset/${id}/quick-examples`),
   selectColumns: (id: number, selected_columns: string[]) =>
     apiRequest(`/dataset/${id}/select-columns`, { method: "POST", body: { selected_columns } }),
-  cleanMissing: (id: number, strategies: Record<string, string>) =>
-    apiRequest(`/dataset/${id}/clean-missing`, { method: "POST", body: { strategies } }),
+  cleanMissing: (
+    id: number,
+    payload: { strategies: Record<string, string>; custom_values?: Record<string, string> } | Record<string, any>
+  ) => {
+    const body = "strategies" in payload ? payload : { strategies: payload };
+    return apiRequest(`/dataset/${id}/clean-missing`, { method: "POST", body });
+  },
   standardizeDates: (id: number, dateColumns: string[]) =>
     apiRequest(`/dataset/${id}/standardize-dates`, { method: "POST", body: { date_columns: dateColumns } }),
+  standardizeFormats: (
+    id: number,
+    payload: {
+      date_columns?: string[];
+      numeric_columns?: string[];
+      identifier_columns?: string[];
+      format_decisions?: Record<string, any>;
+    }
+  ) => apiRequest(`/dataset/${id}/standardize-formats`, { method: "POST", body: payload }),
   detectDuplicateRows: (id: number) =>
     apiRequest(`/dataset/${id}/detect-duplicate-rows`, { method: "POST", body: {} }),
+  purgeDuplicates: (id: number, duplicate_rows?: number[]) =>
+    apiRequest(`/dataset/${id}/purge-duplicates`, { method: "POST", body: { duplicate_rows } }),
 };
 
 // ------------------------------------------------------------------------------

@@ -41,7 +41,7 @@ import {
 export interface MissingValueItem {
   columnName: string
   count: number
-  dataType?: "text" | "numeric" | "date"
+  dataType?: "text" | "numeric" | "date" | "identifier"
   defaultFill?: string
   percentage?: number
   isExceededLimit?: boolean
@@ -60,6 +60,7 @@ export interface FormatErrorItem {
   backendKey?: string
   count: number
   detail?: string
+  columnType?: string
   detectedFormats: FormatOption[]
   selectedFormat?: string
 }
@@ -88,15 +89,20 @@ export interface ValidationReport {
     categorical?: string[]
     datetime?: string[]
     boolean?: string[]
+    identifier?: string[]
   }
 }
 
 export interface CleaningDecisions {
   missingFillValues: Record<string, string>
-  selectedFormats: Record<string, string>
+  selectedFormats: Record<string, string | string[]>
   removedDuplicateRowIndices?: number[]
   duplicateRowsAction?: "remove_duplicates" | "keep_all"
   excludedColumns?: string[]
+}
+
+export function isConversionOption(id: string): boolean {
+  return id === "convert_words" || id === "clean_currency" || id === "clean_separators"
 }
 
 export interface PresetOption {
@@ -105,9 +111,18 @@ export interface PresetOption {
   tooltip: string
 }
 
-export function getColumnType(item: MissingValueItem): "text" | "numeric" | "date" {
+export function getColumnType(item: MissingValueItem): "text" | "numeric" | "date" | "identifier" {
   if (item.dataType) return item.dataType
   const name = item.columnName.toLowerCase()
+  const idTerms = [
+    "phone", "mobile", "telephone", "tel", "cellphone",
+    "national_id", "nationalid", "identity", "iqama", "ssn",
+    "passport", "postal_code", "zip_code", "zipcode",
+    "customer_id", "employee_id", "user_id", "account_id"
+  ]
+  if (idTerms.some((term) => name.includes(term))) {
+    return "identifier"
+  }
   if (
     name.includes("date") ||
     name.includes("time") ||
@@ -142,7 +157,7 @@ export function getColumnType(item: MissingValueItem): "text" | "numeric" | "dat
   return "text"
 }
 
-export const PRESETS_BY_TYPE: Record<"text" | "numeric" | "date", PresetOption[]> = {
+export const PRESETS_BY_TYPE: Record<"text" | "numeric" | "date" | "identifier", PresetOption[]> = {
   text: [
     { value: "mode", label: "mode", tooltip: "Fill missing values with Mode (Most Frequent Value for text/categorical columns)" },
     { value: "null", label: "null", tooltip: "Normalize to standardized null marker" },
@@ -161,9 +176,20 @@ export const PRESETS_BY_TYPE: Record<"text" | "numeric" | "date", PresetOption[]
     { value: "null", label: "null", tooltip: "Standard null internal marker" },
     { value: "None", label: "None", tooltip: "General None placeholder" },
   ],
+  identifier: [
+    { value: "null", label: "null", tooltip: "Standard null internal marker" },
+    { value: "None", label: "None", tooltip: "General None marker" },
+    { value: "N/A", label: "N/A", tooltip: "Not Available marker" },
+  ],
 }
 
-export function getDefaultFillForType(type: "text" | "numeric" | "date", defaultFill?: string): string {
+export function getDefaultFillForType(type: "text" | "numeric" | "date" | "identifier", defaultFill?: string): string {
+  if (type === "identifier") {
+    if (defaultFill && defaultFill !== "mode" && defaultFill !== "mean") {
+      return defaultFill
+    }
+    return ""
+  }
   if (defaultFill) {
     const lower = defaultFill.toLowerCase()
     if (lower === "mean") return "mean"
@@ -640,7 +666,7 @@ export function DataCleaningModal({
   datasetMeta?: any
 }) {
   const [missingFillValues, setMissingFillValues] = useState<Record<string, string>>({})
-  const [selectedFormats, setSelectedFormats] = useState<Record<string, string>>({})
+  const [selectedFormats, setSelectedFormats] = useState<Record<string, string[]>>({})
   const [removedDuplicateRowIndices, setRemovedDuplicateRowIndices] = useState<number[]>([])
   const [duplicateRowsAction, setDuplicateRowsAction] = useState<"remove_duplicates" | "keep_all">("remove_duplicates")
   const [missingThreshold, setMissingThreshold] = useState<number>(20)
@@ -656,17 +682,30 @@ export function DataCleaningModal({
     if (!report) return
 
     const initialFills: Record<string, string> = {}
+    const initialCustomCols: Record<string, boolean> = {}
     report.missingValues?.forEach((item) => {
       const type = getColumnType(item)
-      initialFills[item.columnName] = getDefaultFillForType(type, item.defaultFill)
+      if (type === "identifier") {
+        initialFills[item.columnName] = item.defaultFill && item.defaultFill !== "mode" && item.defaultFill !== "mean" ? item.defaultFill : ""
+        initialCustomCols[item.columnName] = true
+      } else {
+        initialFills[item.columnName] = getDefaultFillForType(type, item.defaultFill)
+      }
     })
     setMissingFillValues(initialFills)
+    setCustomModeCols(initialCustomCols)
 
-    const initialFormats: Record<string, string> = {}
+    const initialFormats: Record<string, string[]> = {}
     report.formatErrors?.forEach((item) => {
       const formats = resolveFormatOptionsForColumn(item)
       if (formats && formats.length > 0) {
-        initialFormats[item.columnName] = item.selectedFormat || formats[0].id
+        const conversionOpt = formats.find((f) => isConversionOption(f.id))
+        const standardOpt = formats.find((f) => !isConversionOption(f.id))
+        const selected: string[] = []
+        if (conversionOpt) selected.push(conversionOpt.id)
+        if (standardOpt) selected.push(standardOpt.id)
+        if (selected.length === 0 && formats[0]) selected.push(formats[0].id)
+        initialFormats[item.columnName] = selected
       }
     })
     setSelectedFormats(initialFormats)
@@ -718,6 +757,38 @@ export function DataCleaningModal({
       }
     })
     setMissingFillValues(updated)
+  }
+
+  const handleToggleFormat = (columnName: string, formatId: string, formats: FormatOption[]) => {
+    setSelectedFormats((prev) => {
+      const current = prev[columnName] || []
+      const isConv = isConversionOption(formatId)
+
+      if (isConv) {
+        // Case A: Toggle conversion option on/off
+        if (current.includes(formatId)) {
+          return {
+            ...prev,
+            [columnName]: current.filter((id) => id !== formatId),
+          }
+        } else {
+          const existingStandards = current.filter((id) => !isConversionOption(id))
+          const defaultStandard = formats.find((f) => !isConversionOption(f.id))?.id
+          const newStandards = existingStandards.length > 0 ? existingStandards : (defaultStandard ? [defaultStandard] : [])
+          return {
+            ...prev,
+            [columnName]: [formatId, ...newStandards],
+          }
+        }
+      } else {
+        // Case B / Standardization: mutually exclusive with other standardization options
+        const activeConversions = current.filter((id) => isConversionOption(id))
+        return {
+          ...prev,
+          [columnName]: [...activeConversions, formatId],
+        }
+      }
+    })
   }
 
   const handleApplyClean = () => {
@@ -916,13 +987,13 @@ export function DataCleaningModal({
                                   <Edit3 className="size-3 text-[#4a7ff7]" />
                                   <input
                                     type="text"
-                                    placeholder="Type value..."
+                                    placeholder={colType === "identifier" ? "" : "Type value..."}
                                     value={currentVal ?? ""}
-                                    autoFocus
+                                    autoFocus={false}
                                     onChange={(e) =>
                                       setMissingFillValues((prev) => ({ ...prev, [item.columnName]: e.target.value }))
                                     }
-                                    className="bg-transparent font-mono text-xs text-slate-800 dark:text-zinc-100 outline-none w-24 sm:w-28"
+                                    className="bg-transparent font-mono text-xs text-slate-800 dark:text-zinc-100 outline-none w-28 sm:w-32"
                                   />
                                   <button
                                     type="button"
@@ -955,7 +1026,7 @@ export function DataCleaningModal({
                                           ? "bg-[#4a7ff7] text-white shadow-xs"
                                           : "border border-dashed border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800/60 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 hover:border-[#4a7ff7]"
                                       }`}
-                                      title="Enter a custom placeholder value"
+                                      title={colType === "identifier" ? "Enter custom placeholder or data" : "Enter a custom placeholder value"}
                                     >
                                       {isCustomVal ? (
                                         <>
@@ -965,7 +1036,7 @@ export function DataCleaningModal({
                                       ) : (
                                         <>
                                           <Plus className="size-3" />
-                                          <span>Custom Value</span>
+                                          <span>{colType === "identifier" ? "Custom Data" : "Custom Value"}</span>
                                         </>
                                       )}
                                     </button>
@@ -1002,8 +1073,7 @@ export function DataCleaningModal({
                     <div className="space-y-3">
                       {report?.formatErrors?.map((item) => {
                         const formats = resolveFormatOptionsForColumn(item)
-                        const activeFormatId = selectedFormats[item.columnName] ?? (item.selectedFormat || formats[0]?.id)
-                        const activeFormat = formats.find((f) => f.id === activeFormatId) || formats[0]
+                        const activeSelections = selectedFormats[item.columnName] || []
 
                         return (
                           <div
@@ -1038,13 +1108,15 @@ export function DataCleaningModal({
                             {/* Selectable Target Formats */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                               {formats.map((format) => {
-                                const isSelected = activeFormatId === format.id
+                                const isSelected = Array.isArray(activeSelections)
+                                  ? activeSelections.includes(format.id)
+                                  : activeSelections === format.id
 
                                 return (
                                   <button
                                     key={format.id}
                                     type="button"
-                                    onClick={() => setSelectedFormats((prev) => ({ ...prev, [item.columnName]: format.id }))}
+                                    onClick={() => handleToggleFormat(item.columnName, format.id, formats)}
                                     className={`flex flex-col items-start p-3 rounded-xl border text-left cursor-pointer transition-all ${
                                       isSelected
                                         ? "border-[#4a7ff7] bg-blue-50/90 dark:bg-[#4a7ff7]/15 ring-2 ring-[#4a7ff7]/60 shadow-xs"
@@ -1135,6 +1207,10 @@ export function DataCleaningModal({
                       )}
                     </div>
 
+                    <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                      Duplicate rows are selected for deletion by default. You can choose to keep any specific row.
+                    </p>
+
                     {/* Simple list: just show the duplicate row and the option to delete it */}
                     <div className="space-y-2">
                       {report?.duplicateRows?.map((rowItem) => {
@@ -1159,25 +1235,42 @@ export function DataCleaningModal({
                               </span>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRemovedDuplicateRowIndices((prev) =>
-                                  prev.includes(rowItem.rowIndex)
-                                    ? prev.filter((idx) => idx !== rowItem.rowIndex)
-                                    : [...prev, rowItem.rowIndex]
-                                )
-                                setDuplicateRowsAction("remove_duplicates")
-                              }}
-                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                                isSelectedForRemoval
-                                  ? "bg-rose-600 text-white hover:bg-rose-700 shadow-2xs"
-                                  : "border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-300"
-                              }`}
-                            >
-                              <Trash2 className="size-3.5" />
-                              <span>{isSelectedForRemoval ? "Delete Row" : "Keep Row"}</span>
-                            </button>
+                            <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-100 dark:bg-zinc-800 p-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!isSelectedForRemoval) {
+                                    setRemovedDuplicateRowIndices((prev) => [...prev, rowItem.rowIndex])
+                                    setDuplicateRowsAction("remove_duplicates")
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                                  isSelectedForRemoval
+                                    ? "bg-rose-600 text-white shadow-2xs"
+                                    : "text-slate-500 dark:text-zinc-400 hover:text-rose-600"
+                                }`}
+                              >
+                                <Trash2 className="size-3" />
+                                <span>Delete</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isSelectedForRemoval) {
+                                    setRemovedDuplicateRowIndices((prev) =>
+                                      prev.filter((idx) => idx !== rowItem.rowIndex)
+                                    )
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                                  !isSelectedForRemoval
+                                    ? "bg-slate-700 text-white shadow-2xs"
+                                    : "text-slate-500 dark:text-zinc-400 hover:text-slate-700 dark:hover:text-zinc-200"
+                                }`}
+                              >
+                                <span>Keep</span>
+                              </button>
+                            </div>
                           </div>
                         )
                       })}

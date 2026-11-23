@@ -34,7 +34,7 @@ import { AnalysisType } from "@/components/analysis-type"
 import { resolveDynamicChartRecommendation } from "@/components/chart-selection-step"
 import { StoryDashboard } from "@/components/story-dashboard"
 import { DatasetMeta, ColumnDefinition } from "@/lib/dataset-models"
-import { datasetApi, analysisApi, ANALYSIS_TYPE_MAP } from "@/lib/api"
+import { datasetApi, analysisApi, ANALYSIS_TYPE_MAP, cleanColumnKey } from "@/lib/api"
 import {
   buildDatasetMetaFromBackend,
   buildValidationReportFromBackend,
@@ -78,13 +78,27 @@ function applyCleaningDecisionsToColumns(
  */
 function revalidateDatasetAfterCleaning(
   prevReport: ValidationReport,
-  decisions: CleaningDecisions
+  decisions: CleaningDecisions,
+  freshPreview?: any
 ): ValidationReport {
+  let cleanedRows = freshPreview?.rows
+  if (!cleanedRows && prevReport?.previewRows) {
+    const removedIndices = decisions.removedDuplicateRowIndices || []
+    if (removedIndices.length > 0) {
+      cleanedRows = prevReport.previewRows.filter(
+        (r: any, i: number) => !removedIndices.includes(r.rowNum ?? i + 1)
+      )
+    } else {
+      cleanedRows = prevReport.previewRows
+    }
+  }
+
   return {
     ...prevReport,
     missingValues: [],
     formatErrors: [],
     duplicateRows: [],
+    previewRows: cleanedRows || prevReport.previewRows,
     isCleaned: true,
     cleaningSummary: decisions,
   }
@@ -101,8 +115,10 @@ function extractDateColumnsForStandardization(
   const formatErrors = report?.formatErrors || []
 
   formatErrors.forEach((f) => {
-    const isSelected = Boolean(decisions.selectedFormats?.[f.columnName])
+    const sel = decisions.selectedFormats?.[f.columnName]
+    const isSelected = Array.isArray(sel) ? sel.length > 0 : Boolean(sel)
     const isDateCol =
+      f.columnType === "Date" ||
       f.columnName.toLowerCase().includes("date") ||
       f.columnName.toLowerCase().includes("time") ||
       f.detectedFormats?.some((fmt) => fmt.id === "iso" || fmt.id === "eu" || fmt.id === "us")
@@ -114,6 +130,67 @@ function extractDateColumnsForStandardization(
   })
 
   return dateColumns
+}
+
+/**
+ * Extracts backend column keys for numeric columns that have a format standardization decision.
+ */
+function extractNumericColumnsForStandardization(
+  decisions: CleaningDecisions,
+  report?: ValidationReport
+): string[] {
+  const numericColumns: string[] = []
+  const formatErrors = report?.formatErrors || []
+
+  formatErrors.forEach((f) => {
+    const sel = decisions.selectedFormats?.[f.columnName]
+    const isSelected = Array.isArray(sel) ? sel.length > 0 : Boolean(sel)
+    const isIdCol =
+      f.columnType === "Identifier" ||
+      report?.columnCategories?.identifier?.some((c) => cleanColumnKey(c) === f.columnName) ||
+      f.detectedFormats?.some((fmt) => fmt.id === "phone_intl" || fmt.id === "phone_local" || fmt.id === "standard_id")
+
+    if (isIdCol) return
+
+    const isNumCol =
+      f.columnType === "Numeric" ||
+      report?.columnCategories?.numerical?.some((c) => cleanColumnKey(c) === f.columnName) ||
+      f.detectedFormats?.some((fmt) => fmt.id === "convert_words" || fmt.id === "decimal" || fmt.id === "integer" || fmt.id === "currency" || fmt.id === "clean_currency")
+
+    if (isSelected && isNumCol) {
+      const backendKey = (f as any).backendKey || f.columnName
+      numericColumns.push(backendKey)
+    }
+  })
+
+  return numericColumns
+}
+
+/**
+ * Extracts backend column keys for identifier columns that have a format standardization decision.
+ */
+function extractIdentifierColumnsForStandardization(
+  decisions: CleaningDecisions,
+  report?: ValidationReport
+): string[] {
+  const identifierColumns: string[] = []
+  const formatErrors = report?.formatErrors || []
+
+  formatErrors.forEach((f) => {
+    const sel = decisions.selectedFormats?.[f.columnName]
+    const isSelected = Array.isArray(sel) ? sel.length > 0 : Boolean(sel)
+    const isIdCol =
+      f.columnType === "Identifier" ||
+      report?.columnCategories?.identifier?.some((c) => cleanColumnKey(c) === f.columnName) ||
+      f.detectedFormats?.some((fmt) => fmt.id === "phone_intl" || fmt.id === "phone_local" || fmt.id === "standard_id")
+
+    if (isSelected && isIdCol) {
+      const backendKey = (f as any).backendKey || f.columnName
+      identifierColumns.push(backendKey)
+    }
+  })
+
+  return identifierColumns
 }
 
 const ALLOWED_EXTS = [".csv", ".xlsx", ".xls"]
@@ -678,13 +755,19 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         })
         .catch(() => {})
 
-      // AI Quick Examples (Gemini)
+      // AI Quick Examples (Gemini with Rule-Based Fallback)
       datasetApi
         .quickExamples(saved.dataset_id)
         .then((ex: any) => {
-          if (ex?.quick_examples && Array.isArray(ex.quick_examples)) {
+          if (ex?.quick_examples && Array.isArray(ex.quick_examples) && ex.quick_examples.length > 0) {
             setActiveDataset((prev) =>
-              prev && prev.backendId === saved.dataset_id ? { ...prev, goalBundles: ex.quick_examples } : prev
+              prev && prev.backendId === saved.dataset_id
+                ? {
+                    ...prev,
+                    // Keep existing goalBundles if user is already interacting with them
+                    goalBundles: prev.goalBundles && prev.goalBundles.length > 0 ? prev.goalBundles : ex.quick_examples,
+                  }
+                : prev
             )
           }
         })
@@ -726,35 +809,94 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   async function handleApplyCleaningAndRecheck(decisions: CleaningDecisions) {
     if (!activeDataset) return
 
-    // Persist missing-value cleaning on the backend for real uploads
+    // Persist cleaning decisions on the backend in strict sequential order:
+    // 1. Format Cleaning → 2. Missing Values Cleaning → 3. Duplicate Rows Cleaning
     if (activeDataset.backendId) {
-      const strategies = mapCleaningToStrategies(decisions, validationReport)
-      if (Object.keys(strategies).length > 0) {
-        try {
-          await datasetApi.cleanMissing(activeDataset.backendId, strategies)
-        } catch (err: any) {
-          setIsCleaningOpen(false)
-          setModalState({
-            isOpen: true,
-            title: "Cleaning Failed",
-            message: err?.message || "The cleaning rules could not be applied on the server.",
-          })
-          return
-        }
-      }
+      try {
+        // Step 1: Format Cleaning (Dates, Numbers, Words to digits, Identifiers)
+        const dateCols = extractDateColumnsForStandardization(decisions, validationReport)
+        const numericCols = extractNumericColumnsForStandardization(decisions, validationReport)
+        const identifierCols = extractIdentifierColumnsForStandardization(decisions, validationReport)
 
-      // Persist date format standardization on the backend for real uploads
-      const dateCols = extractDateColumnsForStandardization(decisions, validationReport)
-      if (dateCols.length > 0) {
-        try {
-          await datasetApi.standardizeDates(activeDataset.backendId, dateCols)
-        } catch (err: any) {
-          console.warn("Date standardization error or warning:", err)
+        if (dateCols.length > 0 || numericCols.length > 0 || identifierCols.length > 0) {
+          await datasetApi.standardizeFormats(activeDataset.backendId, {
+            date_columns: dateCols,
+            numeric_columns: numericCols,
+            identifier_columns: identifierCols,
+            format_decisions: decisions.selectedFormats,
+          })
         }
+
+        // Step 2: Missing Values Cleaning
+        const missingPayload = mapCleaningToStrategies(decisions, validationReport)
+        if (Object.keys(missingPayload.strategies).length > 0) {
+          await datasetApi.cleanMissing(activeDataset.backendId, missingPayload)
+        }
+
+        // Step 3: Duplicate Rows Cleaning
+        if (
+          decisions.duplicateRowsAction === "remove_duplicates" &&
+          decisions.removedDuplicateRowIndices &&
+          decisions.removedDuplicateRowIndices.length > 0
+        ) {
+          await datasetApi.purgeDuplicates(activeDataset.backendId, decisions.removedDuplicateRowIndices)
+        }
+
+        // Step 4: Fetch fresh preview from backend to reflect actual saved data
+        const freshPreview = await datasetApi.preview(activeDataset.backendId).catch(() => null)
+
+        const newRowCount = freshPreview?.total_rows ?? freshPreview?.row_count ?? (
+          decisions.duplicateRowsAction === "remove_duplicates" && decisions.removedDuplicateRowIndices
+            ? Math.max(0, (activeDataset.rowCount || 0) - decisions.removedDuplicateRowIndices.length)
+            : activeDataset.rowCount
+        )
+
+        // a) Apply column modifications
+        const updatedColumns = applyCleaningDecisionsToColumns(
+          activeDataset.columns,
+          decisions,
+          validationReport
+        )
+
+        setActiveDataset({
+          ...activeDataset,
+          columns: updatedColumns,
+          colCount: updatedColumns.length,
+          rowCount: newRowCount,
+        })
+
+        setSelectedFile((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                rowCount: newRowCount,
+                colCount: updatedColumns.length,
+              }
+            : prev
+        )
+
+        // b) Re-validate dataset quality post-cleaning with actual server data
+        const cleanVerifiedReport = revalidateDatasetAfterCleaning(validationReport, decisions, freshPreview)
+        setValidationReport(cleanVerifiedReport)
+
+        setIsCleaningOpen(false)
+        setIsValidationOpen(false)
+        setUploadNotice(
+          "Data cleaning applied successfully: missing values unified, format types standardized, and duplicate rows resolved."
+        )
+        return
+      } catch (err: any) {
+        setIsCleaningOpen(false)
+        setModalState({
+          isOpen: true,
+          title: "Cleaning Failed",
+          message: err?.message || "The cleaning rules could not be applied on the server.",
+        })
+        return
       }
     }
 
-    // a) Apply column modifications
+    // Fallback if no backendId
     const updatedColumns = applyCleaningDecisionsToColumns(
       activeDataset.columns,
       decisions,
@@ -767,7 +909,6 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
       colCount: updatedColumns.length,
     })
 
-    // b) Re-validate dataset quality post-cleaning
     const cleanVerifiedReport = revalidateDatasetAfterCleaning(validationReport, decisions)
     setValidationReport(cleanVerifiedReport)
 
