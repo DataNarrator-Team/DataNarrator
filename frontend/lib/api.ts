@@ -48,10 +48,11 @@ type RequestOptions = {
   body?: any; // plain object (sent as JSON) or FormData
   auth?: boolean; // default true
   raw?: boolean; // return the Response (for file downloads)
+  signal?: AbortSignal;
 };
 
 export async function apiRequest<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = "GET", body, auth = true, raw = false } = options;
+  const { method = "GET", body, auth = true, raw = false, signal } = options;
   const headers: Record<string, string> = {};
 
   if (auth) {
@@ -69,8 +70,9 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, { method, headers, body: payload });
-  } catch (e) {
+    response = await fetch(`${API_BASE}${path}`, { method, headers, body: payload, signal });
+  } catch (e: any) {
+    if (e?.name === "AbortError") throw e;
     throw new ApiError("Cannot reach the DataNarrator server. Please make sure the backend is running.", 0, null);
   }
 
@@ -183,11 +185,15 @@ export const datasetApi = {
     form.append("file", file);
     return apiRequest("/dataset/test-upload", { method: "POST", body: form, auth: false });
   },
-  /** Saves the file for the logged in user and returns dataset_id. */
+  /** Saves the file for the logged in user, performs quality inspection, and returns dataset_id and quality report in a single request. */
   upload: (file: File) => {
     const form = new FormData();
     form.append("file", file);
-    return apiRequest<{ dataset_id: number; file_name: string }>("/dataset/upload", {
+    return apiRequest<{
+      dataset_id: number;
+      file_name: string;
+      [key: string]: any;
+    }>("/dataset/upload", {
       method: "POST",
       body: form,
     });
@@ -220,6 +226,23 @@ export const datasetApi = {
     apiRequest(`/dataset/${id}/detect-duplicate-rows`, { method: "POST", body: {} }),
   purgeDuplicates: (id: number, duplicate_rows?: number[]) =>
     apiRequest(`/dataset/${id}/purge-duplicates`, { method: "POST", body: { duplicate_rows } }),
+  applyCleaning: (
+    id: number,
+    payload: {
+      date_columns?: string[];
+      numeric_columns?: string[];
+      identifier_columns?: string[];
+      format_decisions?: Record<string, any>;
+      strategies?: Record<string, string>;
+      custom_values?: Record<string, string>;
+      duplicate_rows?: number[];
+      quality_report?: any;
+    }
+  ) =>
+    apiRequest<{ dataset_id: number; message: string; rows: number; columns: number; [key: string]: any }>(
+      `/dataset/${id}/apply-cleaning`,
+      { method: "POST", body: payload }
+    ),
 };
 
 // ------------------------------------------------------------------------------
@@ -242,12 +265,53 @@ export const analysisApi = {
       method: "POST",
       body: { dataset_id, selected_columns },
     }),
-  aiRecommend: (dataset_id: number, selected_columns: string[]) =>
-    apiRequest("/analysis/ai-recommend", { method: "POST", body: { dataset_id, selected_columns } }),
-  execute: (dataset_id: number, selected_columns: string[], analysis_type: string) =>
+  aiRecommend: (
+    dataset_id: number,
+    selected_columns: string[],
+    selected_goals?: Array<{ label: string; hint?: string; columns?: string[] }>
+  ) =>
+    apiRequest<{
+      dataset_id: number
+      selected_columns: string[]
+      recommended_analysis_type: string
+      backend_analysis_type: string
+      reason: string
+      compatible_analysis_types: string[]
+      recommendation_source: "AI" | "Rule-Based Fallback"
+    }>("/analysis/ai-recommend", {
+      method: "POST",
+      body: { dataset_id, selected_columns, selected_goals },
+    }),
+  execute: (
+    dataset_id: number,
+    selected_columns: string[],
+    analysis_type: string,
+    selected_goals?: any,
+    defer_insights?: boolean
+  ) =>
     apiRequest("/analysis/execute", {
       method: "POST",
-      body: { dataset_id, selected_columns, analysis_type },
+      body: { dataset_id, selected_columns, analysis_type, selected_goals, defer_insights },
+    }),
+  generateInsights: (
+    analysis_session_id: number,
+    result?: any,
+    charts?: any[],
+    selected_goals?: any,
+    signal?: AbortSignal
+  ) =>
+    apiRequest<{
+      analysis_session_id: number;
+      explanation_source: string;
+      ai_explanation: string;
+      summary: string;
+      insights: any[];
+      recommended_action: string;
+      insights_pending?: boolean;
+    }>("/analysis/generate-insights", {
+      method: "POST",
+      body: { analysis_session_id, result, charts, selected_goals },
+      signal,
     }),
   visualization: (analysis_session_id: number, chart_id: number, visualization_type: string) =>
     apiRequest("/analysis/visualization", {

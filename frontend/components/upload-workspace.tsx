@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useRef, useEffect } from "react"
+import React, { useState, useRef, useEffect, useCallback } from "react"
 import { useRouter } from "next/navigation"
 import { useAuth } from "@/lib/auth"
 import {
@@ -48,6 +48,16 @@ import {
 // Following Single Responsibility Principle (each function handles one specific task)
 // ==============================================================================
 
+function reportTimingLog(label: string, durationMs?: number) {
+  if (typeof window !== "undefined") {
+    if (typeof durationMs === "number" && durationMs > 0) {
+      console.log(`[FRONTEND TIMING] ${label}: ${durationMs.toFixed(1)}ms (${(durationMs / 1000).toFixed(3)}s)`)
+    } else {
+      console.log(`[FRONTEND TIMING] ${label}`)
+    }
+  }
+}
+
 /**
  * Pure function responsible strictly for modifying column schema according to user decisions:
  * - Renames duplicate columns (Case 1: Same name, distinct contents)
@@ -79,17 +89,37 @@ function applyCleaningDecisionsToColumns(
 function revalidateDatasetAfterCleaning(
   prevReport: ValidationReport,
   decisions: CleaningDecisions,
-  freshPreview?: any
+  freshPreview?: any,
+  qualitySummary?: any
 ): ValidationReport {
   let cleanedRows = freshPreview?.rows
   if (!cleanedRows && prevReport?.previewRows) {
-    const removedIndices = decisions.removedDuplicateRowIndices || []
-    if (removedIndices.length > 0) {
-      cleanedRows = prevReport.previewRows.filter(
-        (r: any, i: number) => !removedIndices.includes(r.rowNum ?? i + 1)
-      )
-    } else {
-      cleanedRows = prevReport.previewRows
+    const removedIndices = new Set(decisions.removedDuplicateRowIndices || [])
+    const fills = decisions.missingFillValues || {}
+
+    cleanedRows = prevReport.previewRows
+      .filter((r: any, i: number) => !removedIndices.has(r.rowNum ?? i + 1))
+      .map((r: any, i: number) => {
+        const row = { ...r, rowNum: i + 1 }
+        Object.entries(fills).forEach(([col, fillVal]) => {
+          const v = row[col]
+          if (v === null || v === undefined || v === "" || String(v).trim() === "") {
+            row[col] = fillVal === "leave_missing" ? v : fillVal
+          }
+        })
+        return row
+      })
+  }
+
+  // If backend returned an updated quality summary, build the updated report from it
+  if (qualitySummary) {
+    const backendReport = buildValidationReportFromBackend(qualitySummary)
+    return {
+      ...backendReport,
+      previewRows: cleanedRows || prevReport.previewRows,
+      previewColumns: qualitySummary.column_names || prevReport.previewColumns,
+      isCleaned: true,
+      cleaningSummary: decisions,
     }
   }
 
@@ -338,11 +368,10 @@ function DropzoneView({
 // Upload progress bar card
 function ProgressCard({
   file,
-  progress,
   onCancel,
 }: {
   file: { name: string; size: string; type: string }
-  progress: number
+  progress?: number
   onCancel: () => void
 }) {
   return (
@@ -368,10 +397,12 @@ function ProgressCard({
             <span className="size-2 animate-ping rounded-full bg-[#4a7ff7]" />
             Uploading & parsing schema...
           </span>
-          <span className="font-mono text-slate-600 dark:text-zinc-400">{progress}%</span>
+          <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">Processing</span>
         </div>
-        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
-          <div className="h-full rounded-full bg-[#4a7ff7] transition-all duration-200" style={{ width: `${progress}%` }} />
+        <div className="relative h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
+          {/* Continuous GPU-accelerated CSS transform loading bar */}
+          <div className="absolute inset-y-0 w-1/2 rounded-full bg-[#4a7ff7] animate-progress-bar shadow-[0_0_8px_rgba(74,127,247,0.5)]" />
+          <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/25 dark:via-white/10 to-transparent animate-shimmer" />
         </div>
       </div>
 
@@ -672,8 +703,65 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   const [currentStep, setCurrentStep] = useState<number>(1)
   const [activeDataset, setActiveDataset] = useState<DatasetMeta | null>(null)
   const [confirmedColumns, setConfirmedColumns] = useState<string[]>([])
+  const [selectedGoals, setSelectedGoals] = useState<any[]>([])
   const [selectedAnalysisType, setSelectedAnalysisType] = useState<string>("")
   const [selectedChartType, setSelectedChartType] = useState<string>("")
+
+  // In-memory cache for AI recommendations to prevent redundant Gemini API calls and enable prefetching
+  const recommendationCacheRef = useRef<Map<string, Promise<any> | any>>(new Map())
+  const [cachedRecommendation, setCachedRecommendation] = useState<any | null>(null)
+  const [isRecommendationLoading, setIsRecommendationLoading] = useState<boolean>(false)
+  const prefetchDebounceRef = useRef<NodeJS.Timeout | null>(null)
+
+  function getRecommendationKey(datasetId: number, columns: string[], goals?: any[]): string {
+    const sortedCols = [...columns].sort().join(",")
+    const sortedGoals = (goals || []).map((g: any) => g.label).sort().join(",")
+    return `${datasetId}|${sortedCols}|${sortedGoals}`
+  }
+
+  const fetchOrReuseRecommendation = useCallback(
+    (datasetId: number, columns: string[], goals?: any[]) => {
+      if (!datasetId || !columns || columns.length === 0) return Promise.reject("Missing required parameters")
+
+      const key = getRecommendationKey(datasetId, columns, goals)
+      const existing = recommendationCacheRef.current.get(key)
+
+      if (existing) {
+        if (existing instanceof Promise) {
+          setIsRecommendationLoading(true)
+          return existing.then((res) => {
+            setCachedRecommendation(res)
+            setIsRecommendationLoading(false)
+            return res
+          })
+        }
+        // Already resolved in cache
+        setCachedRecommendation(existing)
+        setIsRecommendationLoading(false)
+        return Promise.resolve(existing)
+      }
+
+      setIsRecommendationLoading(true)
+      const tAiRecStart = performance.now()
+      const promise = analysisApi.aiRecommend(datasetId, columns, goals)
+        .then((data) => {
+          reportTimingLog("Concurrent AI Analysis Recommendation (Step 3)", performance.now() - tAiRecStart)
+          recommendationCacheRef.current.set(key, data)
+          setCachedRecommendation(data)
+          setIsRecommendationLoading(false)
+          return data
+        })
+        .catch((err) => {
+          reportTimingLog("Concurrent AI Analysis Recommendation Failed", performance.now() - tAiRecStart)
+          setIsRecommendationLoading(false)
+          throw err
+        })
+
+      recommendationCacheRef.current.set(key, promise)
+      return promise
+    },
+    []
+  )
 
   const [isDragging, setIsDragging] = useState(false)
   const [selectedFile, setSelectedFile] = useState<any>(null)
@@ -683,7 +771,9 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   const [modalState, setModalState] = useState({ isOpen: false, title: "", message: "" })
   const [isValidationOpen, setIsValidationOpen] = useState(false)
   const [isCleaningOpen, setIsCleaningOpen] = useState(false)
+  const [isApplyingCleaning, setIsApplyingCleaning] = useState(false)
   const [isCleanedViewerOpen, setIsCleanedViewerOpen] = useState(false)
+  const [isPreviewLoading, setIsPreviewLoading] = useState<boolean>(false)
   const [validationReport, setValidationReport] = useState<any>({ missingValues: [], formatErrors: [], duplicateRows: [] })
 
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -703,8 +793,8 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
 
   // ==============================================================================
-  // Backend upload: POST /dataset/test-upload (quality report) + POST /dataset/upload
-  // (persist for the user), then GET /dataset/:id/preview for duplicate rows.
+  // Backend upload: POST /dataset/upload (persists dataset and runs quality inspection in a single request),
+  // then GET /dataset/:id/preview asynchronously in the background.
   // ==============================================================================
   async function handleFileSelect(file: File | undefined) {
     if (!file) return
@@ -722,46 +812,82 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     setUploadNotice(null)
     setSelectedFile(fileInfo)
     setUploadStatus("uploading")
-    setUploadProgress(5)
-
-    // Progress indicator while the server processes the file
-    if (timerRef.current) clearInterval(timerRef.current)
-    timerRef.current = setInterval(() => {
-      setUploadProgress((p) => (p < 90 ? p + Math.floor(Math.random() * 8) + 3 : p))
-    }, 250)
 
     try {
-      const [inspect, saved] = await Promise.all([datasetApi.inspect(file), datasetApi.upload(file)])
-      const preview = await datasetApi.preview(saved.dataset_id).catch(() => null)
+      const uploadResult = await datasetApi.upload(file)
 
-      const meta = buildDatasetMetaFromBackend(fileInfo, inspect, saved.dataset_id)
-      const report = buildValidationReportFromBackend(inspect, preview)
+      const meta = buildDatasetMetaFromBackend(fileInfo, uploadResult, uploadResult.dataset_id)
+      const report = buildValidationReportFromBackend(uploadResult)
 
-      if (timerRef.current) clearInterval(timerRef.current)
       setSelectedFile({ ...fileInfo, rowCount: meta.rowCount, colCount: meta.colCount })
       setActiveDataset(meta)
-      setValidationReport(report)
-      setUploadProgress(100)
+      setValidationReport({
+        ...report,
+        previewRows: undefined,
+        isPreviewLoading: true,
+      })
+      setIsPreviewLoading(true)
       setUploadStatus("complete")
       setIsValidationOpen(true)
 
-      // AI column recommendation (Gemini) runs in the background
+      // Preview & duplicate row detection load asynchronously in the background
+      const tPrevStart = performance.now()
+      reportTimingLog("Concurrent Initial Preview - Request Dispatched to Backend", 0)
       datasetApi
-        .aiRecommendColumns(saved.dataset_id)
+        .preview(uploadResult.dataset_id)
+        .then((preview) => {
+          const tRoundTrip = performance.now() - tPrevStart
+          reportTimingLog("Concurrent Initial Preview (Round-trip received)", tRoundTrip)
+          const tMapStart = performance.now()
+          setIsPreviewLoading(false)
+          if (!preview) {
+            setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
+            return
+          }
+          setValidationReport((prev: any) => {
+            const updated = buildValidationReportFromBackend(uploadResult, preview)
+            reportTimingLog("Frontend Processing of Initial Preview & Duplicate Rows", performance.now() - tMapStart)
+            if (prev?.isCleaned) {
+              return {
+                ...updated,
+                isCleaned: prev.isCleaned,
+                cleaningSummary: prev.cleaningSummary,
+                isPreviewLoading: false,
+              }
+            }
+            return {
+              ...updated,
+              isPreviewLoading: false,
+            }
+          })
+        })
+        .catch((err) => {
+          reportTimingLog(`Concurrent Initial Preview FAILED after ${(performance.now() - tPrevStart).toFixed(1)}ms: ${err?.message}`)
+          setIsPreviewLoading(false)
+          setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
+        })
+
+      // AI column recommendation (Gemini) runs in the background
+      const tAiColsStart = performance.now()
+      datasetApi
+        .aiRecommendColumns(uploadResult.dataset_id)
         .then((rec) => {
+          reportTimingLog("Concurrent Background AI Column Recommendation (Frontend)", performance.now() - tAiColsStart)
           setActiveDataset((prev) =>
-            prev && prev.backendId === saved.dataset_id ? applyAiColumnRecommendation(prev, rec) : prev
+            prev && prev.backendId === uploadResult.dataset_id ? applyAiColumnRecommendation(prev, rec) : prev
           )
         })
         .catch(() => {})
 
       // AI Quick Examples (Gemini with Rule-Based Fallback)
+      const tQeStart = performance.now()
       datasetApi
-        .quickExamples(saved.dataset_id)
+        .quickExamples(uploadResult.dataset_id)
         .then((ex: any) => {
+          reportTimingLog("Concurrent Background AI Quick Examples (Frontend)", performance.now() - tQeStart)
           if (ex?.quick_examples && Array.isArray(ex.quick_examples) && ex.quick_examples.length > 0) {
             setActiveDataset((prev) =>
-              prev && prev.backendId === saved.dataset_id
+              prev && prev.backendId === uploadResult.dataset_id
                 ? {
                     ...prev,
                     // Keep existing goalBundles if user is already interacting with them
@@ -807,45 +933,47 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
    * b) Re-validate dataset and issue certified clean quality report
    */
   async function handleApplyCleaningAndRecheck(decisions: CleaningDecisions) {
-    if (!activeDataset) return
+    if (!activeDataset || isApplyingCleaning) return
 
-    // Persist cleaning decisions on the backend in strict sequential order:
-    // 1. Format Cleaning → 2. Missing Values Cleaning → 3. Duplicate Rows Cleaning
+    setIsApplyingCleaning(true)
+    const tFrontendPipelineStart = performance.now()
+    reportTimingLog("Apply Changes Pipeline - Triggered by user", 0)
+
+    // Persist all cleaning decisions in a single atomic backend request:
+    // Formats → Missing Values → Duplicate Rows
     if (activeDataset.backendId) {
       try {
-        // Step 1: Format Cleaning (Dates, Numbers, Words to digits, Identifiers)
+        // 1. Format Cleaning (Dates, Numbers, Words to digits, Identifiers)
         const dateCols = extractDateColumnsForStandardization(decisions, validationReport)
         const numericCols = extractNumericColumnsForStandardization(decisions, validationReport)
         const identifierCols = extractIdentifierColumnsForStandardization(decisions, validationReport)
 
-        if (dateCols.length > 0 || numericCols.length > 0 || identifierCols.length > 0) {
-          await datasetApi.standardizeFormats(activeDataset.backendId, {
-            date_columns: dateCols,
-            numeric_columns: numericCols,
-            identifier_columns: identifierCols,
-            format_decisions: decisions.selectedFormats,
-          })
-        }
-
-        // Step 2: Missing Values Cleaning
+        // 2. Missing Values Cleaning
         const missingPayload = mapCleaningToStrategies(decisions, validationReport)
-        if (Object.keys(missingPayload.strategies).length > 0) {
-          await datasetApi.cleanMissing(activeDataset.backendId, missingPayload)
-        }
 
-        // Step 3: Duplicate Rows Cleaning
-        if (
+        // 3. Duplicate Rows Cleaning
+        const duplicateRows =
           decisions.duplicateRowsAction === "remove_duplicates" &&
           decisions.removedDuplicateRowIndices &&
           decisions.removedDuplicateRowIndices.length > 0
-        ) {
-          await datasetApi.purgeDuplicates(activeDataset.backendId, decisions.removedDuplicateRowIndices)
-        }
+            ? decisions.removedDuplicateRowIndices
+            : []
 
-        // Step 4: Fetch fresh preview from backend to reflect actual saved data
-        const freshPreview = await datasetApi.preview(activeDataset.backendId).catch(() => null)
+        const tApplyReqStart = performance.now()
+        const cleaningResult = await datasetApi.applyCleaning(activeDataset.backendId, {
+          date_columns: dateCols,
+          numeric_columns: numericCols,
+          identifier_columns: identifierCols,
+          format_decisions: decisions.selectedFormats,
+          strategies: missingPayload.strategies,
+          custom_values: missingPayload.custom_values,
+          duplicate_rows: duplicateRows,
+          quality_report: validationReport,
+        })
+        const tApplyReqDuration = performance.now() - tApplyReqStart
+        reportTimingLog("Total frontend request duration (applyCleaning API round-trip)", tApplyReqDuration)
 
-        const newRowCount = freshPreview?.total_rows ?? freshPreview?.row_count ?? (
+        const newRowCount = cleaningResult?.rows ?? (
           decisions.duplicateRowsAction === "remove_duplicates" && decisions.removedDuplicateRowIndices
             ? Math.max(0, (activeDataset.rowCount || 0) - decisions.removedDuplicateRowIndices.length)
             : activeDataset.rowCount
@@ -857,6 +985,8 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           decisions,
           validationReport
         )
+
+        const datasetId = activeDataset.backendId
 
         setActiveDataset({
           ...activeDataset,
@@ -875,17 +1005,68 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             : prev
         )
 
-        // b) Re-validate dataset quality post-cleaning with actual server data
-        const cleanVerifiedReport = revalidateDatasetAfterCleaning(validationReport, decisions, freshPreview)
-        setValidationReport(cleanVerifiedReport)
+        // b) Re-validate dataset quality immediately using updated backend summary & non-stale rows
+        const cleanVerifiedReport = revalidateDatasetAfterCleaning(
+          validationReport,
+          decisions,
+          undefined,
+          cleaningResult
+        )
+        setIsPreviewLoading(true)
+        setValidationReport({
+          ...cleanVerifiedReport,
+          previewRows: undefined,
+          isPreviewLoading: true,
+        })
 
+        // Close cleaning modal immediately without blocking
+        setIsApplyingCleaning(false)
         setIsCleaningOpen(false)
         setIsValidationOpen(false)
         setUploadNotice(
           "Data cleaning applied successfully: missing values unified, format types standardized, and duplicate rows resolved."
         )
+
+        const tTotalPipeline = performance.now() - tFrontendPipelineStart
+        reportTimingLog("Total frontend Apply Changes Pipeline (including UI state update)", tTotalPipeline)
+
+        // Refresh the full dataset preview asynchronously in the background
+        const tBgPreviewStart = performance.now()
+        datasetApi
+          .preview(datasetId)
+          .then((freshPreview) => {
+            const tBgDuration = performance.now() - tBgPreviewStart
+            reportTimingLog("Concurrent Background Preview (Frontend round-trip)", tBgDuration)
+            setIsPreviewLoading(false)
+            if (!freshPreview?.rows) {
+              setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
+              return
+            }
+            setValidationReport((prev: any) => ({
+              ...prev,
+              previewRows: freshPreview.rows,
+              previewColumns: freshPreview.columns || prev.previewColumns,
+              duplicateRows: (freshPreview.duplicate_rows?.duplicate_rows || []).map((d: any) => ({
+                id: `dup-row-${d.row}`,
+                rowIndex: d.row,
+                matchType: "exact" as const,
+                matchRate: "100%",
+                rowData: {},
+                reason: `Row #${d.row} is a duplicate`,
+              })),
+              isPreviewLoading: false,
+            }))
+          })
+          .catch(() => {
+            const tBgDuration = performance.now() - tBgPreviewStart
+            reportTimingLog("Concurrent Background Preview Failed (Frontend)", tBgDuration)
+            setIsPreviewLoading(false)
+            setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
+          })
+
         return
       } catch (err: any) {
+        setIsApplyingCleaning(false)
         setIsCleaningOpen(false)
         setModalState({
           isOpen: true,
@@ -939,11 +1120,17 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
   function handleReset() {
     if (timerRef.current) clearInterval(timerRef.current)
+    if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
+    recommendationCacheRef.current.clear()
+    setCachedRecommendation(null)
+    setIsRecommendationLoading(false)
+    setIsPreviewLoading(false)
     setCurrentStep(1)
     setUploadStatus("idle")
     setSelectedFile(null)
     setActiveDataset(null)
     setConfirmedColumns([])
+    setSelectedGoals([])
     setSelectedAnalysisType("")
     setSelectedChartType("")
     setUploadProgress(0)
@@ -983,6 +1170,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         isOpen={isValidationOpen}
         report={validationReport}
         datasetMeta={activeDataset}
+        isPreviewLoading={isPreviewLoading}
         onClose={() => setIsValidationOpen(false)}
         onSkip={handleProceedDespiteIssues}
         onProceed={handleProceedToNextStep}
@@ -995,10 +1183,15 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         isOpen={isCleaningOpen}
         report={validationReport}
         datasetMeta={activeDataset}
-        onClose={() => setIsCleaningOpen(false)}
+        isApplying={isApplyingCleaning}
+        onClose={() => {
+          if (!isApplyingCleaning) setIsCleaningOpen(false)
+        }}
         onBack={() => {
-          setIsCleaningOpen(false)
-          setIsValidationOpen(true)
+          if (!isApplyingCleaning) {
+            setIsCleaningOpen(false)
+            setIsValidationOpen(true)
+          }
         }}
         onApplyCleaning={handleApplyCleaningAndRecheck}
       />
@@ -1011,6 +1204,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         report={validationReport}
         datasetMeta={activeDataset}
         allowCellEditing={false}
+        isLoading={Boolean(isPreviewLoading || validationReport?.isPreviewLoading)}
       />
 
       <WorkspaceHeader
@@ -1113,30 +1307,24 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             goalBundles={activeDataset?.goalBundles}
             datasetName={activeDataset?.name}
             onBack={() => setCurrentStep(1)}
-            onNext={async (chosenCols) => {
+            onSelectionChange={(chosenCols, activeGoals) => {
+              if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
+              const backendId = activeDataset?.backendId
+              if (!backendId || chosenCols.length === 0) return
+
+              // Debounce prefetch by 250ms so rapid clicking doesn't flood the API
+              prefetchDebounceRef.current = setTimeout(() => {
+                fetchOrReuseRecommendation(backendId, chosenCols, activeGoals).catch(() => {})
+              }, 250)
+            }}
+            onNext={async (chosenCols, chosenGoals) => {
+              if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
               const backendId = activeDataset?.backendId
               if (backendId) {
+                // Ensure prefetch is triggered or reused immediately upon clicking Next
+                fetchOrReuseRecommendation(backendId, chosenCols, chosenGoals).catch(() => {})
                 try {
                   await datasetApi.selectColumns(backendId, chosenCols)
-                  const rec = await analysisApi.recommend(backendId, chosenCols)
-                  const types = rec?.recommended_analysis_types || []
-                  const supported = new Set(types)
-                  // Prefer a trend view when a date column was chosen and descriptive is supported
-                  const hasDate = activeDataset?.columns.some((c) => chosenCols.includes(c.name) && c.dataType === "date")
-                  const recommendedId = hasDate && supported.has(ANALYSIS_TYPE_MAP.trend)
-                    ? "trend"
-                    : types.map(backendTypeToFrontendId).find(Boolean)
-                  if (recommendedId) {
-                    setActiveDataset((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            recommendedAnalysisId: recommendedId,
-                            analysisReason: `Server analysis supports: ${types.join(", ")}.`,
-                          }
-                        : prev
-                    )
-                  }
                 } catch (err: any) {
                   setModalState({
                     isOpen: true,
@@ -1146,6 +1334,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
                   return
                 }
               }
+              setSelectedGoals(chosenGoals || [])
               setConfirmedColumns(chosenCols)
               setCurrentStep(3)
             }}
@@ -1157,9 +1346,25 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           <AnalysisType
             datasetMeta={activeDataset}
             confirmedColumns={confirmedColumns}
+            selectedGoals={selectedGoals}
+            prefetchedRecommendation={cachedRecommendation}
+            isRecommendationLoading={isRecommendationLoading}
+            fetchRecommendation={fetchOrReuseRecommendation}
             onBack={() => setCurrentStep(2)}
-            onGenerate={(analysisTypeId) => {
+            onUpdateDatasetMeta={setActiveDataset}
+            onGenerate={(analysisTypeId, recommendationMeta) => {
               setSelectedAnalysisType(analysisTypeId)
+              if (recommendationMeta) {
+                setActiveDataset((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        recommendedAnalysisId: analysisTypeId,
+                        analysisReason: recommendationMeta.reason,
+                      }
+                    : prev
+                )
+              }
               // Dynamically apply recommended chart type
               const rec = resolveDynamicChartRecommendation(analysisTypeId, confirmedColumns, activeDataset)
               setSelectedChartType(rec.chartId)
@@ -1175,6 +1380,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             analysisTypeId={selectedAnalysisType}
             selectedChartId={selectedChartType}
             confirmedColumns={confirmedColumns}
+            selectedGoals={selectedGoals}
             onBack={() => setCurrentStep(3)}
             onNewProject={handleReset}
           />

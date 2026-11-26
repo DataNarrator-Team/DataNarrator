@@ -20,7 +20,7 @@ import { cleanColumnKey } from "@/lib/api"
 // Upload / validation
 // ------------------------------------------------------------------------------
 
-const ID_LIKE = /(^id$|_id$|^id_|\bid\b|uuid|code$|number$)/i
+const ID_LIKE = /(^id$|_id$|^id_|\bid\b|uuid|sku|barcode|serial|code$|_code$|_code_|\bcode\b|number$)/i
 
 function categoryOf(inspect: any, column: string): ColumnDefinition["dataType"] {
   const cats = inspect?.column_categories || {}
@@ -129,7 +129,7 @@ export function isDateColumn(columnName: string, dateSet?: Set<string | any>, bo
   )
 }
 
-/** Determine whether a column represents an identifier (phone, ID, mobile, etc.) */
+/** Determine whether a column represents an identifier (phone, ID, mobile, code, etc.) */
 export function isIdentifierColumn(
   columnName: string,
   identifierSet?: Set<string | any>,
@@ -138,8 +138,32 @@ export function isIdentifierColumn(
   const clean = cleanColumnKey(columnName).toLowerCase().trim()
   if (identifierSet?.has(clean)) return true
 
+  // Numeric measurements are not identifiers
+  const measureTerms = [
+    "salary", "salaries", "revenue", "spend", "spending", "price", "amount",
+    "cost", "budget", "balance", "profit", "fee", "fees", "rate", "total",
+    "discount", "margin", "income", "expense", "expenses", "tax", "wage",
+    "quantity", "qty", "count", "score", "age", "weight", "height", "volume",
+    "units", "hours", "days", "sales"
+  ]
   const tokens = clean.split(/[_\s\-]+/)
-  if (tokens.includes("id") || clean.endsWith("_id") || clean.startsWith("id_") || clean === "id") {
+  if (measureTerms.some((m) => tokens.includes(m) || clean === m)) {
+    return false
+  }
+
+  if (
+    tokens.includes("id") ||
+    tokens.includes("code") ||
+    tokens.includes("sku") ||
+    tokens.includes("uuid") ||
+    tokens.includes("barcode") ||
+    clean.endsWith("_id") ||
+    clean.startsWith("id_") ||
+    clean.endsWith("_code") ||
+    clean.startsWith("code_") ||
+    clean === "id" ||
+    clean === "code"
+  ) {
     return true
   }
   if (
@@ -151,7 +175,9 @@ export function isIdentifierColumn(
     clean.includes("postal") ||
     clean.includes("zip") ||
     clean.includes("ssn") ||
-    clean.includes("iqama")
+    clean.includes("iqama") ||
+    clean.includes("serial") ||
+    clean.includes("tracking")
   ) {
     return true
   }
@@ -614,7 +640,7 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       count: Number(count),
       columnType: isId ? "Identifier" : isDate ? "Date" : isNumeric ? "Numeric" : isBool ? "Boolean" : "Text",
       detail: isId
-        ? "Inconsistent identifier digit lengths or formatting patterns detected"
+        ? "Corrupted identifier values, invalid characters, or formatting errors detected"
         : isDate
         ? "Mixed date notations or inconsistent separators detected across rows"
         : isNumeric
@@ -626,14 +652,20 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       selectedFormat: detectedFormats[0]?.id,
     }
   })
-  const rowKey = (values: any[]) => JSON.stringify(values.map((v) => (v === null || v === undefined ? null : String(v))))
-  const findOriginal = (d: any): number => {
-    const key = rowKey(d.values || [])
-    const idx = previewRows.findIndex((r, i) => i < d.row - 1 && rowKey(previewColumns.map((c) => r?.[c])) === key)
-    return idx >= 0 ? idx + 1 : d.row
-  }
-  const duplicateRows = (preview?.duplicate_rows?.duplicate_rows || []).map((d: any) => {
-    const original = findOriginal(d)
+  const rawDupList = inspect?.duplicate_rows?.duplicate_rows || preview?.duplicate_rows?.duplicate_rows || []
+  const rowSeenMap = new Map<string, number>()
+  const duplicateRows = rawDupList.map((d: any) => {
+    let original = d.row
+    if (Array.isArray(d.values) && d.values.length > 0) {
+      const key = d.values.join("|__SEP__|")
+      const firstSeen = rowSeenMap.get(key)
+      if (firstSeen !== undefined) {
+        original = firstSeen
+      } else {
+        rowSeenMap.set(key, d.row)
+      }
+    }
+
     const rowData: Record<string, string> = {}
     ;(d.values || []).slice(0, 6).forEach((v: any, i: number) => {
       rowData[previewColumns[i] ?? `Column ${i + 1}`] = v === null || v === undefined ? "" : String(v)
@@ -645,7 +677,7 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       matchType: "exact" as const,
       matchRate: "100%",
       rowData,
-      reason: `Row #${d.row} is an exact duplicate of Row #${original}`,
+      reason: `Row #${d.row} is an exact duplicate${original !== d.row ? ` of Row #${original}` : ""}`,
     }
   })
 
@@ -869,6 +901,210 @@ function splitExplanation(text: string): { summary: string; bullets: string[] } 
   return { summary: lines[0] || text.slice(0, 300), bullets: lines.slice(1, 6) }
 }
 
+/** Build dynamic, calculated KPI indicator cards based on the actual analysis results */
+export function buildDynamicKpis(
+  result: any,
+  meta?: DatasetMeta | null
+): Array<{ label: string; value: string; badge: string; isWarm?: boolean }> {
+  const kpis: Array<{ label: string; value: string; badge: string; isWarm?: boolean }> = []
+  if (!result || typeof result !== "object") return kpis
+
+  const calc = result.result || {}
+  const numSummary = calc.numerical_summary || {}
+  const catSummary = calc.categorical_summary || {}
+  const comparison = calc.comparison || {}
+
+  // 1. Numerical indicators (Mean, Peak/Max)
+  Object.entries(numSummary).forEach(([col, stats]: [string, any]) => {
+    if (kpis.length >= 4) return
+    if (!stats || typeof stats !== "object") return
+
+    const mean = Number(stats.mean)
+    if (Number.isFinite(mean)) {
+      const isCurrency =
+        col.toLowerCase().includes("revenue") ||
+        col.toLowerCase().includes("sales") ||
+        col.toLowerCase().includes("price") ||
+        col.toLowerCase().includes("spend") ||
+        col.toLowerCase().includes("cost") ||
+        col.toLowerCase().includes("budget")
+      const valStr = isCurrency ? `$${fmt(mean)}` : fmt(mean)
+      kpis.push({
+        label: `Avg ${col}`,
+        value: valStr,
+        badge: "Average",
+        isWarm: false,
+      })
+    }
+
+    const max = Number(stats.maximum ?? stats.max)
+    if (Number.isFinite(max) && kpis.length < 4) {
+      const isCurrency =
+        col.toLowerCase().includes("revenue") ||
+        col.toLowerCase().includes("sales") ||
+        col.toLowerCase().includes("price") ||
+        col.toLowerCase().includes("spend") ||
+        col.toLowerCase().includes("cost") ||
+        col.toLowerCase().includes("budget")
+      const valStr = isCurrency ? `$${fmt(max)}` : fmt(max)
+      kpis.push({
+        label: `Peak ${col}`,
+        value: valStr,
+        badge: "Maximum",
+        isWarm: true,
+      })
+    }
+  })
+
+  // 2. Comparative indicators (Top performing group, Lowest group, Temporal trend)
+  if (kpis.length < 4 && calc.temporal_trend) {
+    const tt = calc.temporal_trend
+    if (tt.pct_change !== undefined) {
+      kpis.push({
+        label: "Timeline Trajectory",
+        value: `${tt.pct_change > 0 ? "+" : ""}${tt.pct_change}%`,
+        badge: tt.pct_change > 0 ? "Growth" : "Shift",
+        isWarm: tt.pct_change > 0,
+      })
+    }
+    if (kpis.length < 4 && tt.peak_period) {
+      kpis.push({
+        label: "Peak Period",
+        value: `${tt.peak_period} (${fmt(tt.peak_val)})`,
+        badge: "Peak Level",
+        isWarm: true,
+      })
+    }
+  } else if (kpis.length < 4 && calc.top_group) {
+    kpis.push({
+      label: `Top ${calc.grouping_column || "Group"}`,
+      value: `${calc.top_group.name} (${fmt(calc.top_group.mean)})`,
+      badge: "Leading",
+      isWarm: false,
+    })
+    if (kpis.length < 4 && calc.gap_percent !== undefined) {
+      kpis.push({
+        label: "Performance Gap",
+        value: `${calc.gap_percent}%`,
+        badge: "Top vs Bottom",
+        isWarm: true,
+      })
+    }
+  } else if (kpis.length < 4 && comparison) {
+    let validPairs: [string, number][] = []
+    if (Array.isArray(comparison)) {
+      const gCol = calc.grouping_column
+      validPairs = comparison
+        .filter((item: any) => item && typeof item === "object")
+        .map((item: any) => {
+          const cat = gCol ? item[gCol] : Object.keys(item).find((k) => k !== "mean")
+          return [String(cat ?? "Group"), Number(item.mean)] as [string, number]
+        })
+        .filter(([_, v]) => Number.isFinite(v))
+        .sort((a, b) => b[1] - a[1])
+    } else if (typeof comparison === "object") {
+      validPairs = (Object.entries(comparison) as [string, number][])
+        .filter(([_, v]) => typeof v === "number" && Number.isFinite(v))
+        .sort((a, b) => b[1] - a[1])
+    }
+
+    if (validPairs.length > 0) {
+      const [topGroup, topVal] = validPairs[0]
+      kpis.push({
+        label: "Top Group",
+        value: `${topGroup} (${fmt(topVal as number)})`,
+        badge: "Leading",
+        isWarm: false,
+      })
+
+      if (validPairs.length > 1 && kpis.length < 4) {
+        const [lowGroup, lowVal] = validPairs[validPairs.length - 1]
+        kpis.push({
+          label: "Baseline Group",
+          value: `${lowGroup} (${fmt(lowVal as number)})`,
+          badge: "Baseline",
+          isWarm: true,
+        })
+      }
+    }
+  }
+
+  // 3. Categorical distribution indicators (Dominant category, share %)
+  if (kpis.length < 4 && catSummary && typeof catSummary === "object") {
+    Object.entries(catSummary).forEach(([col, counts]: [string, any]) => {
+      if (kpis.length >= 4 || !counts || typeof counts !== "object") return
+      const pairs = Object.entries(counts)
+        .filter(([_, cnt]) => typeof cnt === "number")
+        .sort((a: any, b: any) => b[1] - a[1])
+
+      if (pairs.length > 0) {
+        const total = pairs.reduce((sum, [_, cnt]) => sum + (cnt as number), 0)
+        const [topCat, topCnt] = pairs[0]
+        const sharePct = total > 0 ? Math.round(((topCnt as number) / total) * 100) : 0
+        kpis.push({
+          label: `Top ${col}`,
+          value: String(topCat),
+          badge: `${sharePct}% Share`,
+          isWarm: false,
+        })
+
+        if (pairs.length > 1 && kpis.length < 4) {
+          const [secCat, secCnt] = pairs[1]
+          const secShare = total > 0 ? Math.round(((secCnt as number) / total) * 100) : 0
+          kpis.push({
+            label: `Runner-up ${col}`,
+            value: String(secCat),
+            badge: `${secShare}% Share`,
+            isWarm: true,
+          })
+        }
+      }
+    })
+  }
+
+  // 4. Correlation indicator
+  if (kpis.length < 4 && typeof calc.correlation === "number" && Number.isFinite(calc.correlation)) {
+    const r = calc.correlation
+    kpis.push({
+      label: "Correlation (r)",
+      value: `${r >= 0 ? "+" : ""}${r.toFixed(2)}`,
+      badge: Math.abs(r) >= 0.7 ? "Strong" : Math.abs(r) >= 0.3 ? "Moderate" : "Weak",
+      isWarm: r > 0,
+    })
+  }
+
+  // 5. Outlier indicator
+  if (kpis.length < 4 && typeof calc.outliers_count === "number" && calc.outliers_count > 0) {
+    kpis.push({
+      label: "Anomalies",
+      value: `${calc.outliers_count} Records`,
+      badge: "Detected",
+      isWarm: true,
+    })
+  }
+
+  // Fallback if no specific calculated stats were extractable
+  if (kpis.length === 0) {
+    kpis.push({
+      label: "Verified Records",
+      value: `${(meta?.rowCount || 0).toLocaleString()} Rows`,
+      badge: "Dataset",
+      isWarm: false,
+    })
+    const cols: string[] = result.selected_columns || []
+    if (cols.length > 0) {
+      kpis.push({
+        label: "Analyzed Dimensions",
+        value: cols.slice(0, 2).join(" & "),
+        badge: `${cols.length} cols`,
+        isWarm: true,
+      })
+    }
+  }
+
+  return kpis
+}
+
 /** Build the storyboard from POST /analysis/execute */
 export function applyAnalysisResultToStory(
   base: StoryBoardConfig,
@@ -883,22 +1119,35 @@ export function applyAnalysisResultToStory(
 
   const cols: string[] = result.selected_columns || []
   story.datasetTitle = meta?.name || story.datasetTitle
-  story.analysisTitle = `${String(result.analysis_type || "").replace(/^\w/, (c: string) => c.toUpperCase())} analysis of ${cols.join(", ")}`
-  story.metrics = [
-    { label: "Observed Records", value: `${(meta?.rowCount || 0).toLocaleString()} Rows`, badge: "Server", isWarm: false },
-    { label: "Selected Columns", value: cols.slice(0, 2).join(" & ") || "-", badge: `${cols.length} cols`, isWarm: true },
-    { label: "Charts Generated", value: String((result.charts || []).length), badge: "AI", isWarm: false },
-  ]
+  story.analysisTitle = `${String(result.analysis_type || "").replace(/^\w/, (c: string) => c.toUpperCase())} Analysis of ${cols.join(", ")}`
 
+  // Dynamic KPI calculation
+  story.metrics = buildDynamicKpis(result, meta)
+
+  // Dynamic explanations, insights, and action recommendations from backend
   const chartReasons = (result.charts || []).map((c: any) => c.purpose || c.reason).filter(Boolean)
-  if (typeof result.ai_explanation === "string" && result.ai_explanation.trim()) {
-    const { summary, bullets } = splitExplanation(result.ai_explanation)
-    story.chartExplanation = (result.charts?.[0]?.reason as string) || summary
-    story.takeawayMessage = summary
-    story.insights = bullets.length ? bullets : chartReasons.length ? chartReasons : story.insights
-  } else if (chartReasons.length) {
-    story.chartExplanation = result.charts[0].reason || story.chartExplanation
-    story.insights = chartReasons
-  }
+
+  const serverInsights = Array.isArray(result.insights) && result.insights.length > 0
+    ? result.insights
+    : typeof result.ai_explanation === "string" && result.ai_explanation.trim()
+    ? splitExplanation(result.ai_explanation).bullets
+    : chartReasons
+
+  story.insights = serverInsights.length ? serverInsights : story.insights
+  story.chartExplanation =
+    result.summary ||
+    (typeof result.ai_explanation === "string" ? splitExplanation(result.ai_explanation).summary : "") ||
+    (result.charts?.[0]?.reason as string) ||
+    story.chartExplanation
+  story.takeawayMessage =
+    result.summary ||
+    (typeof result.ai_explanation === "string" ? splitExplanation(result.ai_explanation).summary : "") ||
+    story.takeawayMessage
+  story.actionRecommendation =
+    result.recommended_action ||
+    story.actionRecommendation ||
+    "Review key trends across verified records to prioritize ongoing analytical follow-ups."
+  story.explanationSource = result.explanation_source || (result.ai_explanation ? "AI" : undefined)
+
   return story
 }

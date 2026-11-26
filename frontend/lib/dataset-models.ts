@@ -59,16 +59,32 @@ export interface ScatterPoint {
   yVal: string
 }
 
+export interface StructuredInsight {
+  title?: string
+  stageLabel?: string
+  stage_label?: string
+  takeaway?: string
+  finding?: string
+  highlightMetric?: string
+  highlight_metric?: string
+  highlightSub?: string
+  highlight_sub?: string
+  iconType?: "activity" | "layers" | "pie" | "lightbulb"
+  icon_type?: "activity" | "layers" | "pie" | "lightbulb"
+}
+
 export interface StoryBoardConfig {
   datasetTitle: string
   analysisTitle: string
   chartExplanation?: string
   takeawayMessage?: string
+  actionRecommendation?: string
+  explanationSource?: string
   primaryChart: string
   altChart: string
   swapRule: string
   metrics: MetricCard[]
-  insights: string[]
+  insights: (string | StructuredInsight | any)[]
   trendData?: TrendPoint[]
   barData?: BarItem[]
   donutData?: DonutSegment[]

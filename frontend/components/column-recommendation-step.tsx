@@ -423,12 +423,14 @@ export function ColumnRecommendationStep({
   datasetName,
   onBack,
   onNext,
+  onSelectionChange,
 }: {
   columns?: ColumnDefinition[]
   goalBundles?: any
   datasetName?: string
   onBack: () => void
-  onNext: (chosenCols: string[]) => void
+  onNext: (chosenCols: string[], selectedGoals?: QuickGoalExample[]) => void
+  onSelectionChange?: (chosenCols: string[], selectedGoals: QuickGoalExample[]) => void
 }) {
   const activeColumns = columns || []
   
@@ -456,6 +458,16 @@ export function ColumnRecommendationStep({
     setSelectedColumns(recommendedColumns)
   }, [columns])
 
+  // Notify parent of selection changes to enable background prefetching
+  useEffect(() => {
+    if (onSelectionChange && selectedColumns.length > 0) {
+      const activeGoals = quickGoals.filter(
+        (g) => g.columns.length > 0 && g.columns.every((c) => selectedColumns.includes(c))
+      )
+      onSelectionChange(selectedColumns, activeGoals)
+    }
+  }, [selectedColumns, quickGoals, onSelectionChange])
+
   // Toggle single column selection
   function handleToggleColumn(colName: string): void {
     setSelectedColumns((prev) => toggleColumnInList(prev, colName))
@@ -466,28 +478,43 @@ export function ColumnRecommendationStep({
     const isGoalSelected =
       goal.columns.length > 0 && goal.columns.every((c) => selectedColumns.includes(c))
 
+    // Check which quick goals are active prior to toggling
+    const currentlyActiveGoals = quickGoals.filter(
+      (g) => g.columns.length > 0 && g.columns.every((c) => selectedColumns.includes(c))
+    )
+
     if (!isGoalSelected) {
-      // Add all valid columns from this goal to current selection
       const validCols = filterValidColumnsForGoal(goal.columns, activeColumns)
-      setSelectedColumns((prev) => Array.from(new Set([...prev, ...validCols])))
+      if (currentlyActiveGoals.length === 0) {
+        // First quick goal selected: switch selection directly to this goal's columns
+        // (removes unselected default columns that the user did not choose)
+        setSelectedColumns(validCols)
+      } else {
+        // Additional quick goal selected: merge columns
+        setSelectedColumns((prev) => Array.from(new Set([...prev, ...validCols])))
+      }
     } else {
       // Deselecting: keep columns needed by any OTHER currently active goals
-      const otherActiveGoals = quickGoals.filter(
+      const remainingGoals = quickGoals.filter(
         (g) =>
           g.label !== goal.label &&
           g.columns.length > 0 &&
           g.columns.every((c) => selectedColumns.includes(c))
       )
-      const colsToKeep = new Set(otherActiveGoals.flatMap((g) => g.columns))
-
-      setSelectedColumns((prev) =>
-        prev.filter((col) => {
-          if (goal.columns.includes(col)) {
-            return colsToKeep.has(col)
-          }
-          return true
-        })
-      )
+      if (remainingGoals.length === 0) {
+        // All quick goals deselected: restore default recommended columns
+        setSelectedColumns([...recommendedColumns])
+      } else {
+        const colsToKeep = new Set(remainingGoals.flatMap((g) => g.columns))
+        setSelectedColumns((prev) =>
+          prev.filter((col) => {
+            if (goal.columns.includes(col)) {
+              return colsToKeep.has(col)
+            }
+            return true
+          })
+        )
+      }
     }
   }
 
@@ -502,7 +529,10 @@ export function ColumnRecommendationStep({
       alert("Please pick at least one column.")
       return
     }
-    onNext(selectedColumns)
+    const activeGoals = quickGoals.filter(
+      (g) => g.columns.length > 0 && g.columns.every((c) => selectedColumns.includes(c))
+    )
+    onNext(selectedColumns, activeGoals)
   }
 
   const isMatchingAi = checkIsSelectionMatchingRecommended(selectedColumns, recommendedColumns)
@@ -528,7 +558,12 @@ export function ColumnRecommendationStep({
         selectedCount={selectedColumns.length}
         onBack={onBack}
         onResetToRecommended={handleResetToAi}
-        onAcceptRecommended={() => onNext(recommendedColumns)}
+        onAcceptRecommended={() => {
+          const activeGoalsForRecommended = quickGoals.filter(
+            (g) => g.columns.length > 0 && g.columns.every((c) => recommendedColumns.includes(c))
+          )
+          onNext(recommendedColumns, activeGoalsForRecommended)
+        }}
         onConfirmSelection={handleConfirm}
       />
     </div>

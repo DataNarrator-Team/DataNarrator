@@ -48,6 +48,7 @@ export interface DatasetErrorInspectorProps {
   onOpenCleaning?: () => void
   isSidePane?: boolean
   allowCellEditing?: boolean
+  isLoading?: boolean
 }
 
 export interface DatasetErrorInspectorModalProps extends DatasetErrorInspectorProps {
@@ -215,6 +216,20 @@ export function isIdentifierColumnName(colName: string, report?: ValidationRepor
     return false
   }
   const cleanName = colName.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase()
+
+  // Numerical measurements should NOT be classified as identifiers
+  const measureTerms = [
+    "salary", "salaries", "revenue", "spend", "spending", "price", "amount",
+    "cost", "budget", "balance", "profit", "fee", "fees", "rate", "total",
+    "discount", "margin", "income", "expense", "expenses", "tax", "wage",
+    "quantity", "qty", "count", "score", "age", "weight", "height", "volume",
+    "units", "hours", "days", "sales"
+  ]
+  const tokens = cleanName.split(/[_\s\-]+/)
+  if (measureTerms.some((m) => tokens.includes(m) || cleanName === m)) {
+    return false
+  }
+
   if (report?.columnCategories?.identifier) {
     if (
       report.columnCategories.identifier.some(
@@ -227,15 +242,37 @@ export function isIdentifierColumnName(colName: string, report?: ValidationRepor
   const matchInReport = report?.formatErrors?.find((f) => f.columnName.toLowerCase() === cleanName)
   if (matchInReport?.columnType === "Identifier") return true
 
-  // Check identifier keywords
-  const lower = colName.toLowerCase()
+  // Check identifier keywords and patterns
   const idTerms = [
-    "phone", "mobile", "telephone", "tel", "cellphone",
+    "phone", "mobile", "telephone", "tel", "cellphone", "fax",
     "national_id", "nationalid", "identity", "iqama", "ssn",
-    "passport", "postal_code", "zip_code", "zipcode",
-    "customer_id", "employee_id", "user_id", "account_id"
+    "passport", "postal_code", "postalcode", "zip_code", "zipcode", "zip",
+    "customer_id", "employee_id", "user_id", "account_id", "student_id",
+    "product_id", "order_id", "transaction_id", "reference_id", "member_id",
+    "product_code", "customer_code", "order_code", "item_code", "code",
+    "sku", "barcode", "uuid", "guid", "serial", "serial_no", "tracking_no",
+    "tracking_number", "invoice_no", "invoice_id", "order_no"
   ]
-  return idTerms.some((term) => lower.includes(term))
+  if (idTerms.some((term) => cleanName.includes(term))) {
+    return true
+  }
+
+  if (
+    tokens.includes("id") ||
+    tokens.includes("code") ||
+    tokens.includes("sku") ||
+    tokens.includes("uuid") ||
+    cleanName.endsWith("_id") ||
+    cleanName.startsWith("id_") ||
+    cleanName.endsWith("_code") ||
+    cleanName.startsWith("code_") ||
+    cleanName === "id" ||
+    cleanName === "code"
+  ) {
+    return true
+  }
+
+  return false
 }
 
 /** Determines whether a column represents a numeric field */
@@ -351,22 +388,71 @@ export function isFormatErrorInDateCell(val: any): boolean {
   return true
 }
 
-/** Checks if a value in an identifier column (phone, id) contains format errors */
-export function isFormatErrorInIdentifierCell(val: any): boolean {
+/** Checks if a value in an identifier column (phone, id, code, etc.) contains format errors */
+export function isFormatErrorInIdentifierCell(val: any, colName?: string): boolean {
   if (val === null || val === undefined) return false
+  if (isMissingCellValue(val, colName)) return false
+
   const strVal = String(val).trim()
   if (strVal === "") return false
 
-  // Format error if it contains letters, symbols (except leading +), or non-digit chars
-  const cleanDigits = strVal.startsWith("+") ? strVal.substring(1) : strVal
-  if (!/^\d+$/.test(cleanDigits)) {
+  // 1. Explicit error tokens (e.g. #VALUE!, #REF!)
+  if (isCorruptedOrErrorToken(strVal)) {
     return true
   }
+
+  // 2. Pure symbol junk with no alphanumeric characters (e.g. ???, ---, ###)
+  if (!/[a-zA-Z0-9\u0600-\u06FF]/.test(strVal)) {
+    return true
+  }
+
+  // 3. Reject multiline strings or excessive sentences
+  if (strVal.includes("\n") || strVal.includes("\r") || strVal.length > 120 || strVal.split(/\s+/).length > 5) {
+    return true
+  }
+
+  // 4. For phone columns specifically: letters are invalid (e.g. 0501234abc)
+  const cleanCol = (colName || "").toLowerCase().replace(/\s*\(column\s*\d+\)$/i, "").trim()
+  const isPhone = /phone|mobile|telephone|tel|cellphone|fax/i.test(cleanCol)
+  if (isPhone) {
+    if (/[a-zA-Z\u0600-\u06FF]/.test(strVal)) {
+      return true
+    }
+    const digits = strVal.replace(/\D/g, "")
+    if (digits.length < 3) {
+      return true
+    }
+    return false
+  }
+
+  // 5. General identifiers (Customer_ID, Order_ID, Product_Code, SKU, etc.):
+  // Numbers with leading zeros (00123), alphanumeric (ORD001, P-100, A00124), or mixed formats are all valid!
   return false
 }
 
-/** Determines whether a cell value contains a format error */
-export function isCellFormatError(colName: string, val: any, report?: ValidationReport, sampleRows?: any[]): boolean {
+/** Inferred column data types for high-performance format error checking */
+export type InferredColumnType = "boolean" | "identifier" | "date" | "numeric" | "other"
+
+/** Infers the semantic type of a column once per dataset version instead of scanning sample rows per cell */
+export function inferColumnType(
+  colName: string,
+  report?: ValidationReport,
+  sampleRows?: any[]
+): InferredColumnType {
+  if (isBooleanColumn(colName, report, sampleRows)) return "boolean"
+  if (isIdentifierColumnName(colName, report, sampleRows)) return "identifier"
+  if (isDateColumnName(colName, report, sampleRows)) return "date"
+  if (isNumericColumnName(colName, report, sampleRows)) return "numeric"
+  return "other"
+}
+
+/** Fast check for format errors in a cell using precomputed column type without redundant row scanning */
+export function isCellFormatErrorFast(
+  colName: string,
+  val: any,
+  colType: InferredColumnType,
+  report?: ValidationReport
+): boolean {
   if (isMissingCellValue(val, colName)) {
     return false
   }
@@ -376,27 +462,27 @@ export function isCellFormatError(colName: string, val: any, report?: Validation
     return true
   }
 
-  // 2. Boolean column checks (BEFORE date or numeric)
-  if (isBooleanColumn(colName, report, sampleRows)) {
+  // 2. Boolean column checks
+  if (colType === "boolean") {
     return isFormatErrorInBooleanCell(val)
   }
 
-  // 3. Identifier column checks (BEFORE numeric to prevent classifying phones as numbers)
-  if (isIdentifierColumnName(colName, report, sampleRows)) {
-    return isFormatErrorInIdentifierCell(val)
+  // 3. Identifier column checks
+  if (colType === "identifier") {
+    return isFormatErrorInIdentifierCell(val, colName)
   }
 
   // 4. Date column checks
-  if (isDateColumnName(colName, report, sampleRows)) {
+  if (colType === "date") {
     return isFormatErrorInDateCell(val)
   }
 
   // 5. Numeric column checks
-  if (isNumericColumnName(colName, report, sampleRows)) {
+  if (colType === "numeric") {
     return isFormatErrorInNumericCell(val)
   }
 
-  // 5. Columns explicitly flagged with format errors in report
+  // 6. Columns explicitly flagged with format errors in report
   const cleanName = colName.replace(/\s*\(column\s*\d+\)$/i, "").trim().toLowerCase()
   const flaggedIssue = report?.formatErrors?.find((f) => f.columnName.toLowerCase() === cleanName)
   if (flaggedIssue && typeof val === "string") {
@@ -406,6 +492,28 @@ export function isCellFormatError(colName: string, val: any, report?: Validation
   }
 
   return false
+}
+
+/** Determines whether a cell value contains a format error */
+export function isCellFormatError(colName: string, val: any, report?: ValidationReport, sampleRows?: any[]): boolean {
+  const colType = inferColumnType(colName, report, sampleRows)
+  return isCellFormatErrorFast(colName, val, colType, report)
+}
+
+export function checkCellErrorFast(
+  colName: string,
+  val: any,
+  colType: InferredColumnType,
+  report?: ValidationReport
+) {
+  const isMissing = isMissingCellValue(val, colName)
+  const isFormat = isCellFormatErrorFast(colName, val, colType, report)
+
+  return {
+    isMissing,
+    isFormatError: isFormat,
+    hasError: isMissing || isFormat,
+  }
 }
 
 export function checkCellError(colName: string, val: any, report?: ValidationReport, sampleRows?: any[]) {
@@ -595,8 +703,22 @@ export function DatasetErrorInspectorContent({
   onClose,
   onOpenCleaning,
   allowCellEditing = false,
+  isLoading = false,
 }: DatasetErrorInspectorProps) {
   const activeDatasetName = datasetName || datasetMeta?.name || "Uploaded Dataset"
+
+  // Unified loading state: explicit isLoading prop, report.isPreviewLoading flag, or unpopulated preview rows before cleaning
+  const isDataLoading = Boolean(
+    isLoading ||
+    report?.isPreviewLoading ||
+    (report?.previewRows === undefined && !report?.isCleaned)
+  )
+
+  useEffect(() => {
+    console.log(
+      `[VIEW DATASET TIMING] Inspector Modal State: isDataLoading=${isDataLoading} (isLoading prop=${isLoading}, report.isPreviewLoading=${report?.isPreviewLoading}, previewRows=${report?.previewRows ? `${report.previewRows.length} rows` : "undefined"}, isCleaned=${report?.isCleaned})`
+    )
+  }, [isDataLoading, isLoading, report?.isPreviewLoading, report?.previewRows, report?.isCleaned])
 
   const [activeIssue, setActiveIssue] = useState<ActiveIssue | null>(null)
   const [viewMode, setViewMode] = useState<InspectorViewMode>(initialViewMode)
@@ -637,6 +759,41 @@ export function DatasetErrorInspectorContent({
     return []
   }, [datasetMeta, report])
 
+  // Sample rows slice used for column type inference (memoized up to 50 rows)
+  const sampleRowsForTypeInference = useMemo(() => {
+    return report?.previewRows ? report.previewRows.slice(0, 50) : []
+  }, [report?.previewRows])
+
+  // Memoize column types once per dataset / report version instead of scanning sample rows per cell
+  const columnTypesMap = useMemo(() => {
+    const types: Record<string, InferredColumnType> = {}
+    for (const col of allColumns) {
+      types[col] = inferColumnType(col, report, sampleRowsForTypeInference)
+    }
+    return types
+  }, [allColumns, report, sampleRowsForTypeInference])
+
+  // Memoize duplicate row indices into Sets for O(1) membership lookups
+  const duplicateSets = useMemo(() => {
+    const copyIndices = new Set<number>()
+    const originalIndices = new Set<number>()
+    const pairIndices = new Set<number>()
+
+    if (report?.duplicateRows) {
+      for (const dr of report.duplicateRows) {
+        if (typeof dr.rowIndex === "number") {
+          copyIndices.add(dr.rowIndex)
+          pairIndices.add(dr.rowIndex)
+        }
+        if (typeof dr.duplicateOfIndex === "number") {
+          originalIndices.add(dr.duplicateOfIndex)
+          pairIndices.add(dr.duplicateOfIndex)
+        }
+      }
+    }
+    return { copyIndices, originalIndices, pairIndices }
+  }, [report?.duplicateRows])
+
   // Get raw sample dataset rows with cleaning applied if dataset is cleaned
   const rawRows = useMemo(() => {
     let rows = getSampleRows(activeDatasetName, allColumns, report)
@@ -648,7 +805,8 @@ export function DatasetErrorInspectorContent({
 
       // 1. Filter out duplicate rows that were purged if rows still contain them
       if (removedIndices.length > 0 && (!datasetMeta?.rowCount || rows.length > datasetMeta.rowCount)) {
-        rows = rows.filter((r) => !removedIndices.includes(r.rowNum))
+        const removedSet = new Set(removedIndices)
+        rows = rows.filter((r) => !removedSet.has(r.rowNum))
       }
 
       // 2. Fill missing cells and standardize formats
@@ -656,11 +814,11 @@ export function DatasetErrorInspectorContent({
         const row = { ...r }
         allColumns.forEach((col) => {
           const val = row[col]
-          const { isMissing, isFormatError } = checkCellError(col, val, report)
+          const colType = columnTypesMap[col] || "other"
+          const { isMissing, isFormatError } = checkCellErrorFast(col, val, colType, report)
 
           if (isMissing) {
-           
-            const fillType = fills[col] || (isIdentifierColumnName(col, report) ? "" : "mode")
+            const fillType = fills[col] || (colType === "identifier" ? "" : "mode")
             if (fillType === "mean") {
               row[col] = "0"
             } else if (fillType === "mode") {
@@ -678,9 +836,9 @@ export function DatasetErrorInspectorContent({
 
           if (isFormatError && typeof val === "string") {
             if (isCorruptedOrErrorToken(val)) {
-              if (isNumericColumnName(col, report)) {
+              if (colType === "numeric") {
                 row[col] = "0.00"
-              } else if (isDateColumnName(col, report)) {
+              } else if (colType === "date") {
                 row[col] = "2024-01-01"
               } else {
                 row[col] = "Standard"
@@ -694,7 +852,7 @@ export function DatasetErrorInspectorContent({
               row[col] = val.replace("$", "")
             } else if (val.toLowerCase().includes("usd")) {
               row[col] = val.replace(/usd/i, "").trim() + ".00"
-            } else if (isBooleanColumn(col, report)) {
+            } else if (colType === "boolean") {
               row[col] = "True"
             }
           }
@@ -704,60 +862,114 @@ export function DatasetErrorInspectorContent({
     }
 
     return rows
-  }, [activeDatasetName, allColumns, report])
+  }, [activeDatasetName, allColumns, report, datasetMeta, columnTypesMap])
+
+  // Single-pass evaluation of all cell issues, row issues, and tab counts
+  const datasetEvaluation = useMemo(() => {
+    let missingRowsCount = 0
+    let formatRowsCount = 0
+    let allIssuesCount = 0
+
+    const rowStatusMap = new Map<
+      number,
+      {
+        missingCols: Set<string>
+        formatCols: Set<string>
+        isDuplicateCopy: boolean
+        isDuplicateOriginal: boolean
+        isDuplicatePair: boolean
+        hasMissing: boolean
+        hasFormat: boolean
+        hasDuplicate: boolean
+        hasAnyIssue: boolean
+      }
+    >()
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const row = rawRows[i]
+      const rowNum = row.rowNum
+      const missingCols = new Set<string>()
+      const formatCols = new Set<string>()
+
+      for (let j = 0; j < allColumns.length; j++) {
+        const col = allColumns[j]
+        const val = row[col]
+        const colType = columnTypesMap[col] || "other"
+
+        if (isMissingCellValue(val, col)) {
+          missingCols.add(col)
+        } else if (isCellFormatErrorFast(col, val, colType, report)) {
+          formatCols.add(col)
+        }
+      }
+
+      const isDuplicateCopy = duplicateSets.copyIndices.has(rowNum)
+      const isDuplicateOriginal = duplicateSets.originalIndices.has(rowNum)
+      const isDuplicatePair = duplicateSets.pairIndices.has(rowNum)
+      const hasMissing = missingCols.size > 0
+      const hasFormat = formatCols.size > 0
+      const hasDuplicate = isDuplicateCopy
+      const hasAnyIssue = hasMissing || hasFormat || isDuplicateCopy
+
+      if (hasMissing) missingRowsCount++
+      if (hasFormat) formatRowsCount++
+      if (hasAnyIssue) allIssuesCount++
+
+      rowStatusMap.set(rowNum, {
+        missingCols,
+        formatCols,
+        isDuplicateCopy,
+        isDuplicateOriginal,
+        isDuplicatePair,
+        hasMissing,
+        hasFormat,
+        hasDuplicate,
+        hasAnyIssue,
+      })
+    }
+
+    return {
+      missingRowsCount,
+      formatRowsCount,
+      allIssuesCount,
+      rowStatusMap,
+    }
+  }, [rawRows, allColumns, columnTypesMap, report, duplicateSets])
 
   // Keep original dataset column order strictly consistent at all times (never reorder columns)
   const displayedColumns = allColumns
 
-  // Compute issue counts for top tabs
-  const missingRowsCount = useMemo(() => {
-    return rawRows.filter((r) =>
-      allColumns.some((col) => checkCellError(col, r[col], report).isMissing)
-    ).length
-  }, [rawRows, allColumns, report])
+  // Compute issue counts for top tabs (O(1) derived from single-pass evaluation)
+  const missingRowsCount = datasetEvaluation.missingRowsCount
+  const formatRowsCount = datasetEvaluation.formatRowsCount
+  const duplicateRowsCount = report?.duplicateRows?.length || 0
+  const allIssuesCount = datasetEvaluation.allIssuesCount
 
-  const formatRowsCount = useMemo(() => {
-    return rawRows.filter((r) =>
-      allColumns.some((col) => checkCellError(col, r[col], report).isFormatError)
-    ).length
-  }, [rawRows, allColumns, report])
-
-  const duplicateRowsCount = useMemo(() => {
-    return report?.duplicateRows?.length || 0
-  }, [report])
-
-  const allIssuesCount = useMemo(() => {
-    return rawRows.filter((r) => getRowIssues(r, allColumns, report).hasAnyIssue).length
-  }, [rawRows, allColumns, report])
-
-  // Filter rows strictly based on the active viewMode
+  // Filter rows strictly based on the active viewMode using cached row statuses (O(1) lookup per row)
   const filteredRows = useMemo(() => {
     const matchedRows: TableRow[] = []
     const seenRowNums = new Set<number>()
 
-    rawRows.forEach((row) => {
-      const issues = getRowIssues(row, allColumns, report)
+    for (let i = 0; i < rawRows.length; i++) {
+      const row = rawRows[i]
+      const status = datasetEvaluation.rowStatusMap.get(row.rowNum)
       let shouldInclude = false
 
       if (viewMode === "missing") {
         if (activeIssue?.column) {
-          shouldInclude = checkCellError(activeIssue.column, row[activeIssue.column], report).isMissing
+          shouldInclude = status?.missingCols.has(activeIssue.column) ?? false
         } else {
-          shouldInclude = displayedColumns.some((col) => checkCellError(col, row[col], report).isMissing)
+          shouldInclude = status?.hasMissing ?? false
         }
       } else if (viewMode === "format") {
         if (activeIssue?.column) {
-          shouldInclude = checkCellError(activeIssue.column, row[activeIssue.column], report).isFormatError
+          shouldInclude = status?.formatCols.has(activeIssue.column) ?? false
         } else {
-          shouldInclude = displayedColumns.some((col) => checkCellError(col, row[col], report).isFormatError)
+          shouldInclude = status?.hasFormat ?? false
         }
       } else if (viewMode === "duplicates") {
         // Show the duplicate copy row and its original row for direct comparison
-        shouldInclude = Boolean(
-          report?.duplicateRows?.some(
-            (dr) => dr.rowIndex === row.rowNum || dr.duplicateOfIndex === row.rowNum
-          )
-        )
+        shouldInclude = status?.isDuplicatePair ?? false
       } else {
         // "all" mode: display the complete dataset with all rows; issues remain highlighted
         shouldInclude = true
@@ -767,10 +979,10 @@ export function DatasetErrorInspectorContent({
         seenRowNums.add(row.rowNum)
         matchedRows.push(row)
       }
-    })
+    }
 
     return matchedRows
-  }, [rawRows, allColumns, displayedColumns, report, viewMode, activeIssue])
+  }, [rawRows, datasetEvaluation, viewMode, activeIssue])
 
   // All matching rows count
   const totalRows = filteredRows.length
@@ -796,7 +1008,12 @@ export function DatasetErrorInspectorContent({
   }
 
   const visibleRows = useMemo(() => {
-    return filteredRows.slice(0, visibleLimit)
+    const t0 = performance.now()
+    const slice = filteredRows.slice(0, visibleLimit)
+    if (filteredRows.length > 0) {
+      console.log(`[VIEW DATASET TIMING] Sliced ${slice.length} of ${filteredRows.length} rows for rendering in ${(performance.now() - t0).toFixed(2)}ms`)
+    }
+    return slice
   }, [filteredRows, visibleLimit])
 
   // View dataset handler
@@ -809,12 +1026,11 @@ export function DatasetErrorInspectorContent({
     setViewMode(newMode)
 
     const targetIdx = filteredRows.findIndex((r) => {
-      const val = r[column]
-      const { isMissing, isFormatError } = checkCellError(column, val, report)
-      if (type === "missing") return isMissing
-      if (type === "format") return isFormatError
+      const status = datasetEvaluation.rowStatusMap.get(r.rowNum)
+      if (type === "missing") return status?.missingCols.has(column) ?? false
+      if (type === "format") return status?.formatCols.has(column) ?? false
       if (type === "duplicates") return true
-      return isMissing || isFormatError
+      return (status?.missingCols.has(column) || status?.formatCols.has(column)) ?? false
     })
 
     const safeTargetIdx = targetIdx >= 0 ? targetIdx : 0
@@ -836,10 +1052,12 @@ export function DatasetErrorInspectorContent({
     }, 80)
   }
 
-  // Handle initialization when props change
+  // Handle initialization when props change or when background preview finishes loading
   useEffect(() => {
     const mode = initialViewMode || "all"
     setViewMode(mode)
+
+    if (isDataLoading) return
 
     if (initialActiveIssue) {
       handleViewDataset(
@@ -858,7 +1076,7 @@ export function DatasetErrorInspectorContent({
     } else {
       setActiveIssue(null)
     }
-  }, [initialTargetColumn, initialActiveIssue, initialViewMode])
+  }, [initialTargetColumn, initialActiveIssue, initialViewMode, isDataLoading])
 
 // Removed pagination bounds effect since all rows render with continuous scroll
 
@@ -926,16 +1144,29 @@ export function DatasetErrorInspectorContent({
       <div className="px-3.5 sm:px-5 py-2.5 bg-slate-100/80 dark:bg-[#20222a] border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
         {report?.isCleaned ? (
           <div className="flex items-center gap-2 py-0.5">
-            <span className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-950/70 border border-emerald-300 dark:border-emerald-700 px-3 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 shadow-2xs">
-              <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span>Cleaned Dataset ({filteredRows.length} Rows)</span>
-            </span>
+            {isDataLoading ? (
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-blue-100 dark:bg-blue-950/70 border border-blue-300 dark:border-blue-700 px-3 py-1 text-xs font-bold text-blue-900 dark:text-blue-200 shadow-2xs">
+                <Sparkles className="size-3.5 text-blue-600 dark:text-blue-400 animate-spin" />
+                <span>Refreshing Cleaned Dataset Preview...</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-950/70 border border-emerald-300 dark:border-emerald-700 px-3 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 shadow-2xs">
+                <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Cleaned Dataset ({filteredRows.length} Rows)</span>
+              </span>
+            )}
             <span className="text-[11px] text-slate-500 dark:text-zinc-400">
               • All values imputed, formats standardized, and duplicate rows purged
             </span>
           </div>
         ) : (
           <div className="flex items-center gap-2 overflow-x-auto py-0.5">
+          {isDataLoading && (
+            <span className="inline-flex items-center gap-1.5 rounded-xl bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-700 px-2.5 py-0.5 text-[11px] font-bold text-amber-900 dark:text-amber-200 shadow-2xs shrink-0">
+              <Sparkles className="size-3 text-amber-600 dark:text-amber-400 animate-spin" />
+              <span>Loading preview...</span>
+            </span>
+          )}
           <span className="text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider mr-1 shrink-0 flex items-center gap-1.5">
             <Filter className="size-3.5 text-slate-400" />
             <span>Category:</span>
@@ -1045,7 +1276,20 @@ export function DatasetErrorInspectorContent({
 
       {/* Table Container */}
       <div ref={tableContainerRef} className="p-3.5 sm:p-5 flex-1 min-h-0">
-        {filteredRows.length === 0 ? (
+        {isDataLoading ? (
+          <div className="flex flex-col items-center justify-center p-12 text-center rounded-xl border border-dashed border-slate-200 dark:border-zinc-700 bg-slate-50/50 dark:bg-zinc-900/30">
+            <div className="relative mb-4">
+              <div className="size-10 rounded-full border-2 border-slate-200 dark:border-zinc-700 border-t-[#4a7ff7] animate-spin" />
+              <Sparkles className="size-4 text-[#e99842] absolute inset-0 m-auto animate-pulse" />
+            </div>
+            <div className="text-sm font-bold text-slate-800 dark:text-zinc-200">
+              Loading Dataset Preview &amp; Scanning Records...
+            </div>
+            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 max-w-sm">
+              Loading dataset records and verifying data quality criteria. Issues and records will appear automatically once ready.
+            </p>
+          </div>
+        ) : filteredRows.length === 0 ? (
           <div className="flex flex-col items-center justify-center p-8 text-center rounded-xl border border-dashed border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900/40">
             <CheckCircle2 className="size-8 text-emerald-500 mb-2" />
             <div className="text-sm font-bold text-slate-800 dark:text-zinc-200">
@@ -1112,11 +1356,8 @@ export function DatasetErrorInspectorContent({
                     activeIssue !== null &&
                     (activeIssue.targetRowIndex === row.rowNum - 1 || activeIssue.targetRowIndex === row.rowNum)
 
-                  const isDuplicatePair = Boolean(
-                    report?.duplicateRows?.some(
-                      (dr) => dr.rowIndex === row.rowNum || dr.duplicateOfIndex === row.rowNum
-                    )
-                  )
+                  const rowStatus = datasetEvaluation.rowStatusMap.get(row.rowNum)
+                  const isDuplicatePair = rowStatus?.isDuplicatePair ?? false
 
                   return (
                     <tr
@@ -1142,7 +1383,8 @@ export function DatasetErrorInspectorContent({
                       {/* Cells */}
                       {displayedColumns.map((col: string) => {
                         const rawVal = row[col]
-                        const { isMissing: isRawMissing, isFormatError } = checkCellError(col, rawVal, report)
+                        const isRawMissing = rowStatus ? rowStatus.missingCols.has(col) : isMissingCellValue(rawVal, col)
+                        const isFormatError = rowStatus ? rowStatus.formatCols.has(col) : false
                         const customVal = customFills[`cell_${row.rowNum}_${col}`]
                         const hasCustomFill = isRawMissing && customVal !== undefined && customVal !== ""
                         const val = hasCustomFill ? customVal : rawVal
@@ -1205,22 +1447,31 @@ export function DatasetErrorInspectorContent({
         
         {/* Row count & current category summary */}
         <div className="text-xs font-semibold text-slate-600 dark:text-zinc-400 flex items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 text-slate-800 dark:text-zinc-200">
-            <span className="size-2 rounded-full bg-emerald-500" />
-            Showing <strong>{visibleRows.length.toLocaleString()}</strong> of <strong>{filteredRows.length.toLocaleString()}</strong> rows
-          </span>
-          <span className="text-slate-300 dark:text-zinc-700">&bull;</span>
-          <span className="rounded bg-slate-200/80 dark:bg-zinc-800 px-2 py-0.5 text-[11px] font-bold text-slate-700 dark:text-zinc-300">
-            {viewMode === "missing"
-              ? `${filteredRows.length} rows with missing values`
-              : viewMode === "format"
-              ? `${filteredRows.length} rows with format errors`
-              : viewMode === "duplicates"
-              ? `${filteredRows.length} duplicate rows`
-              : report?.isCleaned
-              ? `Cleaned Dataset (${filteredRows.length} rows) • 100% Quality Verified`
-              : `Full Dataset (${filteredRows.length} rows) • Continuous scroll`}
-          </span>
+          {isDataLoading ? (
+            <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 font-medium">
+              <span className="size-2 rounded-full bg-amber-400 animate-ping" />
+              <span>Loading dataset preview records...</span>
+            </span>
+          ) : (
+            <>
+              <span className="inline-flex items-center gap-1.5 text-slate-800 dark:text-zinc-200">
+                <span className="size-2 rounded-full bg-emerald-500" />
+                Showing <strong>{visibleRows.length.toLocaleString()}</strong> of <strong>{filteredRows.length.toLocaleString()}</strong> rows
+              </span>
+              <span className="text-slate-300 dark:text-zinc-700">&bull;</span>
+              <span className="rounded bg-slate-200/80 dark:bg-zinc-800 px-2 py-0.5 text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+                {viewMode === "missing"
+                  ? `${filteredRows.length} rows with missing values`
+                  : viewMode === "format"
+                  ? `${filteredRows.length} rows with format errors`
+                  : viewMode === "duplicates"
+                  ? `${filteredRows.length} duplicate rows`
+                  : report?.isCleaned
+                  ? `Cleaned Dataset (${filteredRows.length} rows) • 100% Quality Verified`
+                  : `Full Dataset (${filteredRows.length} rows) • Continuous scroll`}
+              </span>
+            </>
+          )}
         </div>
 
         {/* Scroll to Top Action */}

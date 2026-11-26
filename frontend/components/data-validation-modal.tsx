@@ -91,6 +91,7 @@ export interface ValidationReport {
     boolean?: string[]
     identifier?: string[]
   }
+  isPreviewLoading?: boolean
 }
 
 export interface CleaningDecisions {
@@ -323,6 +324,7 @@ export function DataValidationModal({
   onOpenCleaning,
   report,
   datasetMeta,
+  isPreviewLoading,
 }: {
   isOpen: boolean
   onClose: () => void
@@ -332,6 +334,7 @@ export function DataValidationModal({
   onOpenCleaning?: () => void
   report?: ValidationReport
   datasetMeta?: any
+  isPreviewLoading?: boolean
 }) {
   // Side-by-side Inspector State
   const [inspectorOpen, setInspectorOpen] = useState(false)
@@ -546,7 +549,7 @@ export function DataValidationModal({
                     </div>
 
                     <div className="space-y-2">
-                      {report?.duplicateRows?.map((rowItem) => (
+                      {report?.duplicateRows?.slice(0, 50).map((rowItem) => (
                         <div
                           key={rowItem.id}
                           className="flex items-center justify-between rounded-lg border border-rose-200/80 dark:border-zinc-700 bg-white dark:bg-[#252831] px-3 py-2 text-slate-800 dark:text-zinc-100 gap-2"
@@ -568,6 +571,11 @@ export function DataValidationModal({
                           </div>
                         </div>
                       ))}
+                      {report?.duplicateRows && report.duplicateRows.length > 50 && (
+                        <div className="p-2 text-center text-xs text-slate-500 dark:text-zinc-400 font-medium">
+                          + {(report.duplicateRows.length - 50).toLocaleString()} more duplicate rows detected. Open &quot;View Dataset&quot; to inspect all.
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -637,6 +645,7 @@ export function DataValidationModal({
         report={report}
         datasetMeta={datasetMeta}
         allowCellEditing={false}
+        isLoading={Boolean(isPreviewLoading || report?.isPreviewLoading)}
         onOpenCleaning={() => {
           setInspectorOpen(false)
           if (onOpenCleaning) onOpenCleaning()
@@ -657,6 +666,7 @@ export function DataCleaningModal({
   onApplyCleaning,
   report,
   datasetMeta,
+  isApplying = false,
 }: {
   isOpen: boolean
   onClose: () => void
@@ -664,6 +674,7 @@ export function DataCleaningModal({
   onApplyCleaning?: (decisions: CleaningDecisions) => void
   report?: ValidationReport
   datasetMeta?: any
+  isApplying?: boolean
 }) {
   const [missingFillValues, setMissingFillValues] = useState<Record<string, string>>({})
   const [selectedFormats, setSelectedFormats] = useState<Record<string, string[]>>({})
@@ -815,10 +826,27 @@ export function DataCleaningModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-200">
-      <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={onClose} />
+      <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={!isApplying ? onClose : undefined} />
 
       {/* Main Data Cleaning Modal */}
       <div className="relative z-10 w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1e2026] shadow-2xl overflow-hidden">
+          {/* Applying Changes Loading Overlay */}
+          {isApplying && (
+            <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-white/90 dark:bg-[#1e2026]/90 backdrop-blur-xs p-8 text-center animate-in fade-in duration-150">
+              <div className="flex flex-col items-center justify-center p-8 sm:p-12 text-center rounded-2xl border border-dashed border-slate-200 dark:border-zinc-700 bg-slate-50/70 dark:bg-zinc-900/50 shadow-sm max-w-md w-full">
+                <div className="relative mb-4">
+                  <div className="size-12 rounded-full border-3 border-slate-200 dark:border-zinc-700 border-t-[#4a7ff7] animate-spin" />
+                  <Sparkles className="size-5 text-[#e99842] absolute inset-0 m-auto animate-pulse" />
+                </div>
+                <div className="text-base font-bold text-slate-800 dark:text-zinc-100">
+                  Applying changes...
+                </div>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1.5 max-w-xs leading-relaxed">
+                  Cleaning your data and checking for remaining issues.
+                </p>
+              </div>
+            </div>
+          )}
           {/* Header */}
           <div className="p-4 sm:p-5 pb-3.5 border-b border-slate-100 dark:border-zinc-800 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-3">
@@ -1213,7 +1241,7 @@ export function DataCleaningModal({
 
                     {/* Simple list: just show the duplicate row and the option to delete it */}
                     <div className="space-y-2">
-                      {report?.duplicateRows?.map((rowItem) => {
+                      {report?.duplicateRows?.slice(0, 50).map((rowItem) => {
                         const isSelectedForRemoval = removedDuplicateRowIndices.includes(rowItem.rowIndex)
 
                         return (
@@ -1274,6 +1302,11 @@ export function DataCleaningModal({
                           </div>
                         )
                       })}
+                      {report?.duplicateRows && report.duplicateRows.length > 50 && (
+                        <div className="p-2 text-center text-xs text-slate-500 dark:text-zinc-400 font-medium">
+                          Showing first 50 of {report.duplicateRows.length.toLocaleString()} duplicate rows. &quot;Delete All&quot; applies to all {report.duplicateRows.length.toLocaleString()} duplicates.
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1287,8 +1320,9 @@ export function DataCleaningModal({
           <div className="p-4 sm:p-5 border-t border-slate-100 dark:border-zinc-800 bg-slate-50/50 dark:bg-[#1a1c22] flex items-center justify-between shrink-0">
             <button
               type="button"
+              disabled={isApplying}
               onClick={onBack || onClose}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 cursor-pointer transition-colors shadow-2xs"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 cursor-pointer transition-colors shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {onBack && <ArrowLeft className="size-3.5" />}
               <span>{onBack ? "Back to Issues" : "Cancel"}</span>
@@ -1296,11 +1330,12 @@ export function DataCleaningModal({
 
             <button
               type="button"
+              disabled={isApplying}
               onClick={handleApplyClean}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] px-5 py-2 text-xs font-semibold text-white shadow-sm cursor-pointer transition-all active:scale-[0.98]"
+              className="inline-flex items-center gap-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] px-5 py-2 text-xs font-semibold text-white shadow-sm cursor-pointer transition-all active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Sparkles className="size-3.5 text-[#e99842]" />
-              <span>Apply Cleaning &amp; Continue</span>
+              <span>{isApplying ? "Applying changes..." : "Apply Cleaning & Continue"}</span>
               <ArrowRight className="size-3.5" />
             </button>
           </div>
@@ -1320,6 +1355,7 @@ export function DataCleaningModal({
         report={report}
         datasetMeta={datasetMeta}
         allowCellEditing={true}
+        isLoading={Boolean(report?.isPreviewLoading)}
       />
     </div>
   )

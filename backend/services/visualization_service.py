@@ -731,6 +731,8 @@ def execute_vertical_bar_chart(
         "visualization_type": "vertical_bar_chart",
         "category_column": column_info["grouping_column"],
         "value_column": column_info["measure_column"],
+        "aggregation_method": "mean",
+        "aggregation_label": "Average",
         "data": grouped_data.to_dict(
             orient="records"
         )
@@ -758,6 +760,8 @@ def execute_horizontal_bar_chart(
         "visualization_type": "horizontal_bar_chart",
         "category_column": column_info["grouping_column"],
         "value_column": column_info["measure_column"],
+        "aggregation_method": "mean",
+        "aggregation_label": "Average",
         "data": grouped_data.to_dict(
             orient="records"
         )
@@ -768,6 +772,28 @@ def execute_lollipop_chart(
     dataframe,
     selected_columns
 ):
+
+    grouped_data, column_info, error = (
+        prepare_categorical_numerical_data(
+            dataframe,
+            selected_columns,
+            aggregation_method="mean"
+        )
+    )
+
+    if error:
+        return None, error
+
+    return {
+        "visualization_type": "lollipop_chart",
+        "category_column": column_info["grouping_column"],
+        "value_column": column_info["measure_column"],
+        "aggregation_method": "mean",
+        "aggregation_label": "Average",
+        "data": grouped_data.to_dict(
+            orient="records"
+        )
+    }, None
 
     grouped_data, column_info, error = (
         prepare_categorical_numerical_data(
@@ -888,6 +914,9 @@ def execute_line_chart(
     date_column = datetime_columns[0]
     measure_column = numerical_columns[0]
 
+    from services.analysis_service import determine_measure_aggregation
+    agg_method = determine_measure_aggregation(measure_column)
+
     selected_data = dataframe[
         [date_column, measure_column]
     ].dropna()
@@ -895,7 +924,7 @@ def execute_line_chart(
     grouped_data = (
         selected_data
         .groupby(date_column)[measure_column]
-        .sum()
+        .agg(agg_method)
         .reset_index()
         .sort_values(date_column)
     )
@@ -903,11 +932,13 @@ def execute_line_chart(
     data = []
 
     for _, row in grouped_data.iterrows():
+        dt_val = row[date_column]
+        date_str = dt_val.isoformat() if hasattr(dt_val, "isoformat") else str(dt_val)
 
         data.append({
-            "date": row[date_column].isoformat(),
+            "date": date_str,
             "value": float(
-                row[measure_column]
+                round(row[measure_column], 2)
             )
         })
 
@@ -915,6 +946,8 @@ def execute_line_chart(
         "visualization_type": "line_chart",
         "x_column": date_column,
         "y_column": measure_column,
+        "aggregation_method": agg_method,
+        "aggregation_label": "Average" if agg_method == "mean" else "Total",
         "data": data
     }, None
 

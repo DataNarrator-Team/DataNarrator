@@ -57,10 +57,13 @@ def read_dataset(file_path):
         if len(original_columns) == len(dataframe.columns):
             dataframe.columns = original_columns
 
-        # التأكد من حفظ وتخزين أعمدة المعرّفات (Identifiers) كنصوص
+        # التأكد من حفظ وتخزين أعمدة المعرّفات (Identifiers) كنصوص مع الحفاظ على القيم المفقودة
         for position, col in enumerate(dataframe.columns):
             if is_identifier_column(dataframe.iloc[:, position], col):
-                dataframe.iloc[:, position] = dataframe.iloc[:, position].astype(str)
+                col_data = dataframe.iloc[:, position]
+                dataframe.iloc[:, position] = col_data.apply(
+                    lambda v: None if (pd.isna(v) or v is None) else str(v).strip()
+                )
 
         return dataframe
 
@@ -69,7 +72,10 @@ def read_dataset(file_path):
         dataframe = pd.read_excel(file_path)
         for position, col in enumerate(dataframe.columns):
             if is_identifier_column(dataframe.iloc[:, position], col):
-                dataframe.iloc[:, position] = dataframe.iloc[:, position].astype(str)
+                col_data = dataframe.iloc[:, position]
+                dataframe.iloc[:, position] = col_data.apply(
+                    lambda v: None if (pd.isna(v) or v is None) else str(v).strip()
+                )
         return dataframe
 
     return None
@@ -95,10 +101,13 @@ def read_saved_dataset(file_path):
         if len(original_columns) == len(dataframe.columns):
             dataframe.columns = original_columns
 
-        # التأكد من تخزين المعرفات كنصوص
+        # التأكد من تخزين المعرفات كنصوص مع الحفاظ على القيم المفقودة
         for position, col in enumerate(dataframe.columns):
             if is_identifier_column(dataframe.iloc[:, position], col):
-                dataframe.iloc[:, position] = dataframe.iloc[:, position].astype(str)
+                col_data = dataframe.iloc[:, position]
+                dataframe.iloc[:, position] = col_data.apply(
+                    lambda v: None if (pd.isna(v) or v is None) else str(v).strip()
+                )
 
         return dataframe
 
@@ -106,7 +115,10 @@ def read_saved_dataset(file_path):
         dataframe = pd.read_excel(file_path)
         for position, col in enumerate(dataframe.columns):
             if is_identifier_column(dataframe.iloc[:, position], col):
-                dataframe.iloc[:, position] = dataframe.iloc[:, position].astype(str)
+                col_data = dataframe.iloc[:, position]
+                dataframe.iloc[:, position] = col_data.apply(
+                    lambda v: None if (pd.isna(v) or v is None) else str(v).strip()
+                )
         return dataframe
 
     return None
@@ -229,20 +241,21 @@ def analyze_duplicate_columns(dataframe):
 def detect_duplicate_rows(dataframe):
 
     duplicate_mask = dataframe.duplicated(keep="first")
+    dup_indices = np.where(duplicate_mask)[0]
 
     duplicate_rows = []
 
-    for position, is_duplicate in enumerate(duplicate_mask):
-
-        if is_duplicate:
+    if len(dup_indices) > 0:
+        dup_df = dataframe.iloc[dup_indices]
+        for position, row_values in zip(dup_indices, dup_df.values.tolist()):
             duplicate_rows.append({
-                "row": position + 1,
+                "row": int(position + 1),
                 "values": [
-                     None if pd.isna(value) else (
+                    None if pd.isna(value) else (
                         value.item() if hasattr(value, "item") else value
                     )
-                    for value in dataframe.iloc[position].tolist()
-                    ]      
+                    for value in row_values
+                ]
             })
 
     return {
@@ -653,32 +666,50 @@ def is_date_candidate_value(val):
 # التحقق من دلالة اسم العمود على كونه معرّف (Identifier)
 def check_identifier_name(column_name):
     """
-    التحقق مما إذا كان اسم العمود يدل على معرّف أو رقم هاتف أو هوية:
-    phone, mobile, telephone, national_id, identity, id, customer_id, employee_id, passport, postal_code, zip_code
-    دون تصنيف الكلمات العادية التي تحوي أحرف id مثل width, idea, valid كمعرفات.
+    التحقق مما إذا كان اسم العمود يدل على معرّف أو رقم هاتف أو هوية أو كود أو رمز مرجعي:
+    phone, mobile, telephone, national_id, identity, id, customer_id, employee_id, passport,
+    postal_code, zip_code, order_id, product_id, product_code, sku, uuid, etc.
+    الأعمدة الدالة على قياسات عددية أو مالية (مثل Price, Salary, Quantity) تُستبعد من المعرفات.
     """
     if not column_name:
         return False
     name = str(column_name).lower().strip()
     name = re.sub(r"\s*\(column\s*\d+\)$", "", name).strip()
 
+    # إذا كان الاسم يدل بوضوح على قياس رقمي أو مالي (ولم يكن معرّفاً صريحاً ينتهي بـ _id أو _code)
+    # لا نعتبره معرّفاً
+    is_measure = check_numeric_measurement_name(name)
+    tokens = [t for t in re.split(r"[\s_\-]+", name) if t]
+    name_clean = re.sub(r"[\s\-]+", "_", name)
+
+    if is_measure and not (name_clean.endswith("_id") or name_clean.endswith("_code") or "id" in tokens):
+        return False
+
     strong_terms = [
-        "phone", "mobile", "telephone", "tel", "cellphone",
+        "phone", "mobile", "telephone", "tel", "cellphone", "fax",
         "national_id", "nationalid", "identity", "iqama", "ssn",
         "passport", "postal_code", "postalcode", "zip_code", "zipcode", "zip",
         "customer_id", "employee_id", "user_id", "account_id", "student_id",
-        "product_id", "order_id", "transaction_id", "reference_id", "member_id"
+        "product_id", "order_id", "transaction_id", "reference_id", "member_id",
+        "product_code", "customer_code", "order_code", "item_code",
+        "sku", "barcode", "uuid", "guid", "serial", "serial_no", "tracking_no",
+        "tracking_number", "invoice_no", "invoice_id", "order_no"
     ]
-    name_clean = re.sub(r"[\s\-]+", "_", name)
     for term in strong_terms:
         if term in name_clean:
             return True
 
-    # التحقق من كلمة id ككلمة مستقلة أو كلاحقة/سابقة واضحة
-    tokens = [t for t in re.split(r"[\s_\-]+", name) if t]
-    if "id" in tokens:
+    # التحقق من كلمة id أو code ككلمة مستقلة أو كلاحقة/سابقة واضحة
+    if "id" in tokens or "code" in tokens or "sku" in tokens or "uuid" in tokens:
         return True
-    if name_clean.endswith("_id") or name_clean.startswith("id_") or name_clean == "id":
+    if (
+        name_clean.endswith("_id")
+        or name_clean.startswith("id_")
+        or name_clean == "id"
+        or name_clean.endswith("_code")
+        or name_clean.startswith("code_")
+        or name_clean == "code"
+    ):
         return True
 
     return False
@@ -686,21 +717,84 @@ def check_identifier_name(column_name):
 # التحقق مما إذا كان اسم العمود يدل على قياس رقمي أو مالي (يجب أن يبقى Numeric)
 def check_numeric_measurement_name(column_name):
     """
-    الأعمدة المالية والقياسات الرقمية مثل الرواتب والمبيعات والأسعار يجب أن تبقى أرقاماً.
+    الأعمدة المالية والقياسات الرقمية مثل الرواتب والمبيعات والأسعار والكميات يجب أن تبقى أرقاماً.
     """
     if not column_name:
         return False
     name = str(column_name).lower().strip()
+    name = re.sub(r"\s*\(column\s*\d+\)$", "", name).strip()
     measure_terms = [
         "salary", "salaries", "revenue", "spend", "spending", "price", "amount",
         "cost", "budget", "balance", "profit", "fee", "fees", "rate", "total",
-        "discount", "margin", "income", "expense", "expenses", "tax", "wage"
+        "discount", "margin", "income", "expense", "expenses", "tax", "wage",
+        "quantity", "qty", "count", "score", "age", "weight", "height", "volume",
+        "units", "hours", "days", "sales"
     ]
     tokens = [t for t in re.split(r"[\s_\-]+", name) if t]
     for term in measure_terms:
         if term in tokens or term in name:
             return True
     return False
+
+def is_phone_column_name(column_name):
+    """التحقق مما إذا كان اسم العمود يدل تحديداً على رقم هاتف"""
+    if not column_name:
+        return False
+    name = str(column_name).lower().strip()
+    name = re.sub(r"\s*\(column\s*\d+\)$", "", name).strip()
+    phone_terms = [
+        "phone", "mobile", "telephone", "tel", "cellphone", "cell_phone",
+        "contact_no", "contact_number", "fax"
+    ]
+    name_clean = re.sub(r"[\s\-]+", "_", name)
+    tokens = [t for t in re.split(r"[\s_\-]+", name) if t]
+    for term in phone_terms:
+        if term in tokens or term in name_clean:
+            return True
+    return False
+
+def is_valid_identifier_value(val, column_name=None):
+    """
+    التحقق مما إذا كانت قيمة المعرّف (Identifier) صالحة:
+    - القيم المفقودة (MISSING_VALUES) ليست أخطاء تنسيق (تُعامل كقيم مفقودة).
+    - رموز الأخطاء البرمجية والتالفة (#VALUE!, #REF!) أخطاء تنسيق غير صالحة.
+    - السلاسل التي تتكون من رموز فقط دون أي حرف أو رقم (مثل ???) أخطاء تنسيق.
+    - لأعمدة الهواتف تحديداً: وجود أحرف أبجدية (مثل 0501234abc) يعتبر خطأ تنسيق.
+    - لمعرّفات الكيانات عموماً (Customer_ID, Order_ID, Product_Code):
+      القيم النصية، الأرقام مع أصفار بادئة (00123)، والرموز الممزوجة (ORD001, P-100, A00124)
+      كلها معرّفات صالحة ولا تُعتبر أخطاء تنسيق أبداً.
+    """
+    if is_missing_value(val):
+        return True  # Missing values are handled as missing, not format errors
+
+    val_str = str(val).strip()
+    if not val_str:
+        return True
+
+    # 1. Corrupted tokens (#VALUE!, #REF!, etc.)
+    if is_corrupted_token(val_str):
+        return False
+
+    # 2. Must contain at least one alphanumeric character (prevent pure punctuation junk like ???, ---, ###)
+    if not any(c.isalnum() for c in val_str):
+        return False
+
+    # 3. Reject multiline strings or excessive sentences (an identifier is a code/key, not a text paragraph)
+    if "\n" in val_str or "\r" in val_str or len(val_str) > 120 or len(val_str.split()) > 5:
+        return False
+
+    # 4. For phone columns specifically: letters are invalid (e.g., 0501234abc is invalid)
+    if is_phone_column_name(column_name):
+        if re.search(r"[a-zA-Z\u0600-\u06FF]", val_str):
+            return False
+        digits = re.sub(r"\D", "", val_str)
+        if len(digits) < 3:
+            return False
+        return True
+
+    # 5. General identifiers:
+    # Digits with/without leading zeros, alphanumeric (ORD001, P-100, A00124, 00123, B-125) are ALL valid!
+    return True
 
 # فحص أنماط وأطوال القيم لتحديد ما إذا كانت تمثل معرّفات (Identifiers)
 def check_identifier_values(non_missing_values):
@@ -733,8 +827,8 @@ def check_identifier_values(non_missing_values):
     for val in non_missing_values:
         val_str = str(val).strip()
 
-        # القيم السالبة لا تكون معرفات
-        if val_str.startswith("-") or (isinstance(val, (int, float)) and val < 0):
+        # القيم السالبة العددية لا تكون معرفات
+        if (isinstance(val, (int, float)) and val < 0) or re.match(r"^-\d+(\.\d+)?$", val_str):
             has_negatives = True
             break
 
@@ -742,7 +836,7 @@ def check_identifier_values(non_missing_values):
         if isinstance(val, float) and not val.is_integer() and not np.isnan(val):
             has_float_fractions = True
             break
-        if re.search(r"\.\d*[1-9]", val_str):
+        if re.match(r"^-?\d+\.\d*[1-9]\d*$", val_str):
             has_float_fractions = True
             break
 
@@ -881,6 +975,23 @@ def infer_column_data_type(column_data, column_name=None):
 
     return "text"
 
+def infer_dataset_column_types(dataframe):
+    """
+    استنتاج نوع البيانات المتوقع لكل عمود في DataFrame مرة واحدة:
+    - boolean
+    - datetime
+    - identifier
+    - numeric
+    - text
+    يرجع قاموساً يربط column_key بالنوع المتوقع.
+    """
+    column_types = {}
+    for position, column in enumerate(dataframe.columns):
+        column_key = f"{column} (column {position + 1})"
+        column_data = dataframe.iloc[:, position]
+        column_types[column_key] = infer_column_data_type(column_data, column_name=column)
+    return column_types
+
 def detect_column_format_errors(column_data, expected_type, column_name=None):
     """
     اكتشاف جميع أخطاء التنسيق وعدم اتساق التنسيق داخل العمود:
@@ -923,28 +1034,9 @@ def detect_column_format_errors(column_data, expected_type, column_name=None):
                     invalid_count += 1  # عدم اتساق في تنسيق التاريخ أو الفاصل
 
     elif expected_type == "identifier":
-        valid_id_values = []
-        digit_lengths = {}
         for val in non_missing_values:
-            val_str = str(val).strip()
-            if is_corrupted_token(val_str):
+            if not is_valid_identifier_value(val, column_name=column_name):
                 invalid_count += 1
-                continue
-
-            clean_digits = re.sub(r"[\s\-\+\(\)]", "", val_str)
-            if not clean_digits.isdigit():
-                invalid_count += 1  # قيمة تحتوي على نصوص غير صالحة لمعرّف رقمي
-            else:
-                length = len(clean_digits)
-                digit_lengths[length] = digit_lengths.get(length, 0) + 1
-                valid_id_values.append((val_str, length))
-
-        # اكتشاف عدم اتساق التنسيق في أطوال الأرقام (Format Inconsistency)
-        if len(digit_lengths) > 1:
-            dominant_length = max(digit_lengths, key=digit_lengths.get)
-            for val_str, length in valid_id_values:
-                if length != dominant_length:
-                    invalid_count += 1  # عدم اتساق في طول المعرف/الهاتف
 
     elif expected_type == "numeric":
         for val in non_missing_values:
@@ -960,7 +1052,7 @@ def detect_column_format_errors(column_data, expected_type, column_name=None):
 
     return invalid_count
 
-def get_column_data_types(dataframe):
+def get_column_data_types(dataframe, inferred_types=None):
 
     column_data_types = {}
 
@@ -969,7 +1061,13 @@ def get_column_data_types(dataframe):
 
         column_key = f"{column} (column {position + 1})"
         column_data = dataframe.iloc[:, position]
-        expected_type = infer_column_data_type(column_data, column_name=column)
+
+        if inferred_types is not None and column_key in inferred_types:
+            expected_type = inferred_types[column_key]
+        elif inferred_types is not None and position in inferred_types:
+            expected_type = inferred_types[position]
+        else:
+            expected_type = infer_column_data_type(column_data, column_name=column)
 
         if expected_type == "boolean":
             column_data_types[column_key] = "bool"
@@ -1181,16 +1279,26 @@ def standardize_date_formats(dataframe, date_columns, format_decisions=None):
         elif target_fmt == "us":
             date_pattern = "%m/%d/%Y"
 
-        for row in range(len(standardized_data)):
+        col_vals = standardized_data.iloc[:, position].tolist()
+        new_vals = []
+        changed = False
 
-            value = standardized_data.iloc[row, position]
-
-            if value is None or pd.isna(value) or str(value).strip() == "" or is_missing_value(value):
+        for val in col_vals:
+            if val is None or pd.isna(val) or str(val).strip() == "" or is_missing_value(val):
+                new_vals.append(val)
                 continue
 
-            parsed_date = parse_strict_date(value)
+            parsed_date = parse_strict_date(val)
             if parsed_date is not None:
-                standardized_data.iloc[row, position] = parsed_date.strftime(date_pattern)
+                formatted = parsed_date.strftime(date_pattern)
+                new_vals.append(formatted)
+                if formatted != val:
+                    changed = True
+            else:
+                new_vals.append(val)
+
+        if changed:
+            standardized_data.isetitem(position, new_vals)
 
     return standardized_data
 
@@ -1239,36 +1347,49 @@ def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=Non
             should_convert_words = True
             should_clean_currency = True
 
-        for row in range(len(cleaned)):
-            val = cleaned.iloc[row, pos]
+        col_vals = cleaned.iloc[:, pos].tolist()
+        new_vals = []
+        changed = False
+
+        for val in col_vals:
             if val is None or pd.isna(val) or is_missing_value(val):
+                new_vals.append(val)
                 continue
 
+            cur_val = val
             # الخطوة 1: Conversion (التحويل أولاً)
             if should_convert_words:
-                word_num = word_to_number(val)
+                word_num = word_to_number(cur_val)
                 if word_num is not None:
-                    val = word_num
+                    cur_val = word_num
 
-            if should_clean_currency and isinstance(val, str):
-                cleaned_str = clean_numeric_str(val)
+            if should_clean_currency and isinstance(cur_val, str):
+                cleaned_str = clean_numeric_str(cur_val)
                 if cleaned_str is not None:
-                    val = cleaned_str
+                    cur_val = cleaned_str
 
             # الخطوة 2: Standardization (التوحيد ثانياً)
             try:
-                num = float(val)
+                num = float(cur_val)
                 if target_integer:
-                    cleaned.iloc[row, pos] = int(round(num))
+                    res_val = int(round(num))
                 elif target_decimal:
-                    cleaned.iloc[row, pos] = round(num, 2)
+                    res_val = round(num, 2)
                 else:
                     if num.is_integer():
-                        cleaned.iloc[row, pos] = int(num)
+                        res_val = int(num)
                     else:
-                        cleaned.iloc[row, pos] = num
+                        res_val = num
+                new_vals.append(res_val)
+                if res_val != val:
+                    changed = True
             except (ValueError, TypeError):
-                cleaned.iloc[row, pos] = val
+                new_vals.append(cur_val)
+                if cur_val != val:
+                    changed = True
+
+        if changed:
+            cleaned.isetitem(pos, new_vals)
 
     return cleaned
 
@@ -1305,15 +1426,20 @@ def standardize_identifier_formats(dataframe, identifier_columns, format_decisio
         if isinstance(target_fmt, (list, tuple)) and len(target_fmt) > 0:
             target_fmt = target_fmt[0]
 
-        # تحويل العمود بأكمله لنص لضمان عدم حذف الأصفار
-        cleaned.iloc[:, pos] = cleaned.iloc[:, pos].astype(str)
+        # استخراج قيم العمود كقائمة لمعالجة سريعة
+        raw_vals = cleaned.iloc[:, pos].tolist()
+        new_vals = []
 
-        for row in range(len(cleaned)):
-            val = cleaned.iloc[row, pos]
-            if val is None or pd.isna(val) or str(val).strip() == "" or is_missing_value(val):
+        for val in raw_vals:
+            if val is None or pd.isna(val) or is_missing_value(val):
+                new_vals.append(None)
                 continue
 
             val_str = str(val).strip()
+            if not val_str:
+                new_vals.append(None)
+                continue
+
             if val_str.endswith(".0") and val_str[:-2].isdigit():
                 val_str = val_str[:-2]
 
@@ -1322,26 +1448,28 @@ def standardize_identifier_formats(dataframe, identifier_columns, format_decisio
             if target_fmt == "phone_intl":
                 # الصيغة الدولية برمز الدولة 966
                 if len(digits) == 9 and digits.startswith("5"):
-                    cleaned.iloc[row, pos] = f"966{digits}"
+                    new_vals.append(f"966{digits}")
                 elif len(digits) == 10 and digits.startswith("05"):
-                    cleaned.iloc[row, pos] = f"966{digits[1:]}"
+                    new_vals.append(f"966{digits[1:]}")
                 else:
-                    cleaned.iloc[row, pos] = val_str
+                    new_vals.append(val_str)
             elif target_fmt == "phone_local":
                 # الصيغة المحلية 05...
                 if len(digits) == 12 and digits.startswith("9665"):
-                    cleaned.iloc[row, pos] = f"0{digits[3:]}"
+                    new_vals.append(f"0{digits[3:]}")
                 elif len(digits) == 9 and digits.startswith("5"):
-                    cleaned.iloc[row, pos] = f"0{digits}"
+                    new_vals.append(f"0{digits}")
                 else:
-                    cleaned.iloc[row, pos] = val_str
+                    new_vals.append(val_str)
             else:
-                cleaned.iloc[row, pos] = val_str
+                new_vals.append(val_str)
+
+        cleaned.isetitem(pos, new_vals)
 
     return cleaned
 
 # تصنيف الأعمدة حسب نوع البيانات
-def classify_columns(dataframe):
+def classify_columns(dataframe, inferred_types=None):
 
     numerical_columns = []
     categorical_columns = []
@@ -1355,7 +1483,12 @@ def classify_columns(dataframe):
         column_key = f"{column} (column {position + 1})"
         column_data = dataframe.iloc[:, position]
 
-        expected_type = infer_column_data_type(column_data, column_name=column)
+        if inferred_types is not None and column_key in inferred_types:
+            expected_type = inferred_types[column_key]
+        elif inferred_types is not None and position in inferred_types:
+            expected_type = inferred_types[position]
+        else:
+            expected_type = infer_column_data_type(column_data, column_name=column)
 
         if expected_type == "boolean":
             boolean_columns.append(column_key)
@@ -1378,9 +1511,18 @@ def classify_columns(dataframe):
 
 
 # اقتراح طريقة معالجة القيم المفقودة حسب نوع العمود
-def recommend_missing_value_strategy(dataframe):
+def recommend_missing_value_strategy(dataframe, column_categories=None, inferred_types=None):
 
-    column_categories = classify_columns(dataframe)
+    if column_categories is not None:
+        if isinstance(column_categories, dict) and any(k in ("numerical", "categorical", "datetime", "boolean", "identifier") for k in column_categories):
+            pass
+        elif isinstance(column_categories, dict) and inferred_types is None:
+            inferred_types = column_categories
+            column_categories = None
+
+    if column_categories is None:
+        column_categories = classify_columns(dataframe, inferred_types=inferred_types)
+
     missing_values = detect_missing_values(dataframe)
 
     recommendations = {}
@@ -1565,7 +1707,7 @@ def apply_missing_value_strategies(dataframe, strategies, custom_values=None):
     return cleaned_dataframe
 
 # Detect cells containing invalid data formats
-def detect_invalid_column_formats(dataframe):
+def detect_invalid_column_formats(dataframe, inferred_types=None):
 
     invalid_by_column = {}
     column_types = {}
@@ -1576,7 +1718,13 @@ def detect_invalid_column_formats(dataframe):
         column_data = dataframe.iloc[:, position]
         column_key = f"{column} (column {position + 1})"
 
-        expected_type = infer_column_data_type(column_data, column_name=column)
+        if inferred_types is not None and column_key in inferred_types:
+            expected_type = inferred_types[column_key]
+        elif inferred_types is not None and position in inferred_types:
+            expected_type = inferred_types[position]
+        else:
+            expected_type = infer_column_data_type(column_data, column_name=column)
+
         column_types[column_key] = expected_type
 
         invalid_count = detect_column_format_errors(column_data, expected_type, column_name=column)
