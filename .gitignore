@@ -32,6 +32,7 @@ Thumbs.db
 # Generated reports and exported files
 *.pdf
 *.png
+!/frontend/public/logo.png
 *.jpg
 *.jpeg
 

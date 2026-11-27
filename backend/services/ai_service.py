@@ -26,6 +26,8 @@ GEMINI_API_KEY = os.getenv(
     "GEMINI_API_KEY"
 )
 
+GEMINI_MODEL = "gemini-3.6-flash"
+
 # Initialize Gemini client
 client = genai.Client(
     api_key=GEMINI_API_KEY
@@ -140,7 +142,7 @@ def get_ai_column_recommendation(
 ):
 
     response = client.models.generate_content(
-        model="gemini-3.6-flash",
+        model=GEMINI_MODEL,
         contents=prompt
     )
 
@@ -377,11 +379,11 @@ Use exactly this structure:
     return prompt
 
 # Send Quick Examples request to Gemini with timeout
-def get_ai_quick_examples(prompt, timeout=5.0):
+def get_ai_quick_examples(prompt, timeout=8.0):
 
     def _call_gemini():
         return client.models.generate_content(
-            model="gemini-3.6-flash",
+            model=GEMINI_MODEL,
             contents=prompt,
             config={
                 "response_mime_type": "application/json",
@@ -390,7 +392,7 @@ def get_ai_quick_examples(prompt, timeout=5.0):
         )
 
     try:
-        # Run Gemini request with a timeout (default 5 seconds)
+        # Wait for Gemini up to the configured timeout
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(_call_gemini)
             response = future.result(timeout=timeout)
@@ -677,7 +679,7 @@ def generate_ai_quick_examples(file_path):
             for column in context["columns"]
         ]
         prompt = build_quick_examples_prompt(context)
-        response_text, error = get_ai_quick_examples(prompt, timeout=5.0)
+        response_text, error = get_ai_quick_examples(prompt)
 
         if not error and response_text:
             result, parse_error = parse_ai_quick_examples(response_text)
@@ -981,7 +983,7 @@ def get_ai_analysis_recommendation(
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         future = executor.submit(
             client.models.generate_content,
-            model="gemini-3.6-flash",
+            model=GEMINI_MODEL,
             contents=prompt
         )
         try:
@@ -1332,7 +1334,7 @@ def get_ai_visualization_recommendation(
     try:
 
         response = client.models.generate_content(
-            model="gemini-3.6-flash",
+            model=GEMINI_MODEL,
             contents=prompt
         )
 
@@ -1398,7 +1400,7 @@ def get_ai_explanation(prompt, timeout=15.0, max_retries=2):
 
             def _call_gemini():
                 return client.models.generate_content(
-                    model="gemini-3.6-flash",
+                    model=GEMINI_MODEL,
                     contents=prompt
                 )
 
@@ -2721,7 +2723,7 @@ def get_ai_visualization_recommendation(
     try:
 
         response = client.models.generate_content(
-            model="gemini-3.6-flash",
+            model=GEMINI_MODEL,
             contents=prompt
         )
 

@@ -4,6 +4,7 @@ import "./globals.css"
 export const metadata = {
   title: "DataNarrator",
   description: "AI Data Visualization",
+  icons: { icon: { url: "/logo.png", type: "image/png" } },
 }
 
 // Production analytics initialization

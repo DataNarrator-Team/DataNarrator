@@ -1306,46 +1306,18 @@ export function DatasetErrorInspectorContent({
                 <tr className="border-b border-slate-200 dark:border-zinc-700">
                   <th className="sticky left-0 top-0 z-30 py-2.5 px-2.5 font-mono font-bold text-slate-500 dark:text-zinc-400 border-r border-slate-200 dark:border-zinc-700 w-12 min-w-[48px] max-w-[48px] text-center select-none bg-slate-200 dark:bg-zinc-800 shrink-0">                    #
                   </th>
-                  {displayedColumns.map((col: string) => {
-                    const isDupCol = isColumnDuplicate(col, report)
-                    const isMissingCol = report?.missingValues?.some((m) => m.columnName === col)
-                    const isFormatCol = report?.formatErrors?.some((f) => f.columnName === col)
-                    const isTargetCol = activeIssue?.column === col
-                    const colWidthClass = getColumnMinWidth(col)
-
-                    let headerColorStyle = "text-slate-700 dark:text-zinc-300"
-                    let dotColor = null
-
-                    if (isTargetCol) {
-                      headerColorStyle = "bg-blue-100 text-[#1a3a5c] dark:bg-blue-950/60 dark:text-sky-200 border-b-2 border-b-blue-600"
-                    // Duplicates are row-level issues rather than column-level else if ((viewMode === "missing" || viewMode === "all") && isMissingCol) {
-                      headerColorStyle = "bg-[#fef08a]/80 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 border-b-2 border-b-amber-500 font-bold"
-                      dotColor = "bg-[#eab308]"
-                    } else if ((viewMode === "format" || viewMode === "all") && isFormatCol) {
-                      headerColorStyle = "bg-[#bae6fd]/80 dark:bg-sky-950/40 text-sky-950 dark:text-sky-200 border-b-2 border-b-sky-500 font-bold"
-                      dotColor = "bg-[#0284c7]"
-                    }
-
-                    return (
-                      <th
-                        key={col}
-                        data-col-id={col}
-                        className={`py-2 px-3 font-mono font-bold text-xs border-r border-slate-200/60 dark:border-zinc-700/60 last:border-r-0 ${colWidthClass} ${headerColorStyle}`}
-                      >
-                        <div className="flex items-start justify-between gap-1.5">
-                          <span
-                            className="whitespace-normal break-words leading-tight"
-                            title={col}
-                          >
-                            {col.replace(/_/g, "_\u200B")}
-                          </span>
-                          {dotColor && (
-                            <span className={`size-2 rounded-full ${dotColor} shrink-0 mt-0.5`} />
-                          )}
-                        </div>
-                      </th>
-                    )
-                  })}
+                  {displayedColumns.map((col: string) => (
+                    <th
+                      key={col}
+                      scope="col"
+                      data-col-id={col}
+                      className={`py-2 px-3 font-mono font-bold text-xs text-slate-700 dark:text-zinc-300 border-r border-slate-200/60 dark:border-zinc-700/60 last:border-r-0 ${getColumnMinWidth(col)}`}
+                    >
+                      <span className="whitespace-normal break-words leading-tight" title={col}>
+                        {col.replace(/_/g, "_\u200B")}
+                      </span>
+                    </th>
+                  ))}
                 </tr>
               </thead>
 

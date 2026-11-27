@@ -4,6 +4,11 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
 @theme inline {
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
@@ -47,6 +52,7 @@
 
 :root {
   color-scheme: light;
+  --scrollbar-thumb: #8795a8;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);
@@ -83,6 +89,7 @@
 
 .dark {
   color-scheme: dark;
+  --scrollbar-thumb: #71717a;
   --background: oklch(0.22 0 0);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.27 0 0);

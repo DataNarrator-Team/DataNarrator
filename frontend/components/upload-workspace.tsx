@@ -7,6 +7,7 @@ import {
   UploadCloud,
   FileSpreadsheet,
   CheckCircle2,
+  ChevronDown,
   X,
   Sparkles,
   ArrowRight,
@@ -28,7 +29,7 @@ import { DatasetErrorInspectorModal } from "@/components/dataset-error-inspector
 import { DecorativeBackground } from "@/components/decorative-background"
 import { AppFooter } from "@/components/app-footer"
 import { ErrorModal } from "@/components/error-modal"
-import DataValidationModal, { DataCleaningModal, CleaningDecisions, ValidationReport } from "@/components/data-validation-modal"
+import DataValidationModal, { DataCleaningModal, CleaningDecisions, ValidationReport, resolveFormatOptionsForColumn } from "@/components/data-validation-modal"
 import { ColumnRecommendationStep } from "@/components/column-recommendation-step"
 import { AnalysisType } from "@/components/analysis-type"
 import { resolveDynamicChartRecommendation } from "@/components/chart-selection-step"
@@ -82,6 +83,24 @@ function applyCleaningDecisionsToColumns(
   return updatedColumns
 }
 
+function buildFormatRuleLabels(
+  selectedFormats: CleaningDecisions["selectedFormats"],
+  formatErrors: ValidationReport["formatErrors"] = []
+) {
+  const labels: Record<string, string> = {}
+  for (const [column, selection] of Object.entries(selectedFormats)) {
+    const ids = Array.isArray(selection) ? selection : [selection]
+    if (ids.length === 0 || !ids[0]) continue
+
+    const item = formatErrors.find((error) => error.columnName === column)
+    const options = resolveFormatOptionsForColumn(item ?? {
+      columnName: column, count: 0, detectedFormats: [],
+    })
+    labels[column] = ids.map((id) => options.find((option) => option.id === id)?.label ?? id.replaceAll("_", " ")).join(", ")
+  }
+  return labels
+}
+
 /**
  * Pure function responsible strictly for re-validating the dataset after applying cleaning modifications:
  * Verifies that all flagged errors are resolved and generates a certified clean report.
@@ -111,6 +130,9 @@ function revalidateDatasetAfterCleaning(
       })
   }
 
+  const formatLabels = buildFormatRuleLabels(decisions.selectedFormats, prevReport.formatErrors)
+  const cleaningSummary = { ...decisions, formatLabels }
+
   // If backend returned an updated quality summary, build the updated report from it
   if (qualitySummary) {
     const backendReport = buildValidationReportFromBackend(qualitySummary)
@@ -119,7 +141,7 @@ function revalidateDatasetAfterCleaning(
       previewRows: cleanedRows || prevReport.previewRows,
       previewColumns: qualitySummary.column_names || prevReport.previewColumns,
       isCleaned: true,
-      cleaningSummary: decisions,
+      cleaningSummary,
     }
   }
 
@@ -130,7 +152,7 @@ function revalidateDatasetAfterCleaning(
     duplicateRows: [],
     previewRows: cleanedRows || prevReport.previewRows,
     isCleaned: true,
-    cleaningSummary: decisions,
+    cleaningSummary,
   }
 }
 
@@ -419,6 +441,13 @@ function ProgressCard({
   )
 }
 
+const missingRuleLabels = new Map([
+  ["leave_missing", "Left blank"],
+  ["mean", "Filled with each column's average"],
+  ["median", "Filled with each column's middle value"],
+  ["mode", "Filled with each column's most common value"],
+])
+
 // Success card with dataset summary, detected issues overview, and action controls
 function SuccessCard({
   file,
@@ -430,22 +459,46 @@ function SuccessCard({
   onViewCleanedDataset,
 }: {
   file: { name: string; size: string; rowCount?: number; colCount?: number }
-  report?: any
+  report?: ValidationReport
   onReset: () => void
   onOpenPreview: () => void
   onOpenCleaning?: () => void
   onContinue: () => void
   onViewCleanedDataset?: () => void
 }) {
+  const [showRules, setShowRules] = useState(false)
+  const rulesRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (showRules) {
+      rulesRef.current?.scrollIntoView({ block: "start" })
+    }
+  }, [showRules])
+
+  const cleaningSummary = report?.cleaningSummary
+  const missingRules = Object.entries(cleaningSummary?.missingFillValues || {})
+  const filledColumns = missingRules.filter(([, rule]) => rule !== "leave_missing").length
+  const formatRules = cleaningSummary
+    ? Object.entries({
+        ...buildFormatRuleLabels(cleaningSummary.selectedFormats),
+        ...cleaningSummary.formatLabels,
+      })
+    : []
+  const duplicatesToRemove = cleaningSummary?.removedDuplicateRowIndices?.length || 0
+  const { missingValues = [], formatErrors = [], duplicateRows = [] } = report || {}
   const hasIssues = !report?.isCleaned && Boolean(
-    report?.missingValues?.length ||
-    report?.formatErrors?.length ||
-    report?.duplicateRows?.length
+    missingValues.length ||
+    formatErrors.length ||
+    duplicateRows.length
   )
 
+  const totalMissingCells = missingValues.reduce((acc: number, m: any) => acc + (m.count || 0), 0) || 0
+  const totalFormatErrors = formatErrors.reduce((acc: number, f: any) => acc + (f.count || 0), 0) || 0
+  const totalDuplicateRows = duplicateRows.length || 0
+
   return (
-    <div className="mt-6 space-y-5">
-      <div className="rounded-2xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 shadow-sm">
+    <div className="mt-4 flex min-h-0 flex-col gap-3">
+      <div className="rounded-2xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 shadow-sm sm:min-h-24 sm:overflow-y-auto">
         <div className="flex items-center justify-between gap-4 border-b border-slate-100 dark:border-zinc-800 pb-4">
           <div className="flex items-center gap-3">
             <div className="flex size-10 items-center justify-center rounded-xl bg-emerald-50 dark:bg-zinc-800 text-emerald-600 dark:text-emerald-400 border border-emerald-100 dark:border-zinc-700 shadow-2xs">
@@ -465,9 +518,11 @@ function SuccessCard({
               <span>Cleaned &amp; Standardized</span>
             </span>
           ) : hasIssues ? (
-            <span className="rounded-full bg-amber-50 dark:bg-amber-500/15 px-3 py-1 text-[10px] font-bold text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/40 shadow-2xs">
-              Quality Flags Detected
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="rounded-full bg-amber-50 dark:bg-amber-500/15 px-2.5 py-1 text-[10px] font-bold text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/40 shadow-2xs">
+                Quality Flags Detected
+              </span>
+            </div>
           ) : (
             <button
               type="button"
@@ -495,114 +550,202 @@ function SuccessCard({
           </div>
         </div>
 
-        {/* Automated Quality Issues Inspection: Missing Values, Wrong Format, Duplicated Columns */}
+        {/* Automated Quality Issues Inspection: Missing Values, Wrong Format, Duplicate Rows */}
         {hasIssues ? (
           <div className="mt-4 rounded-xl border border-slate-200/80 dark:border-zinc-700/80 bg-slate-50/50 dark:bg-zinc-800/40 p-4 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-200/60 dark:border-zinc-700/60 pb-2.5">
-              <span className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-zinc-300">
-                <AlertTriangle className="size-4 text-[#e99842]" />
-                Data Quality & Detected Issues
-              </span>
-              <button
-                type="button"
-                onClick={onOpenPreview}
-                className="text-xs font-bold text-[#4a7ff7] dark:text-[#60a5fa] hover:underline cursor-pointer flex items-center gap-1"
-              >
-                <span>View Full Report</span>
-                <span>→</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-              {/* 1. Missing Values */}
-              <div className="rounded-xl bg-white dark:bg-zinc-800 p-3 border border-amber-200/70 dark:border-amber-800/40 shadow-2xs">
-                <span className="block text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-400 mb-2 flex items-center gap-1">
-                  <span className="size-1.5 rounded-full bg-[#e99842]" /> MISSING VALUES
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="size-4 text-[#e99842] shrink-0" />
+                <span className="text-xs font-bold text-slate-700 dark:text-zinc-300">
+                  Data Quality &amp; Detected Issues
                 </span>
-                {report?.missingValues?.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {report.missingValues.map((m: any) => (
-                      <div key={m.columnName} className="font-mono text-[11px] text-slate-700 dark:text-zinc-300 flex justify-between gap-1">
-                        <span className="font-medium text-slate-800 dark:text-zinc-200 truncate" title={m.columnName}>{m.columnName}</span>
-                        <span className="text-amber-800 dark:text-amber-400 font-bold shrink-0">{m.count}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">None detected</span>
-                )}
-              </div>
-
-              {/* 2. Wrong Format */}
-              <div className="rounded-xl bg-white dark:bg-zinc-800 p-3 border border-blue-200/70 dark:border-blue-800/40 shadow-2xs">
-                <span className="block text-[10px] font-bold uppercase tracking-wider text-blue-800 dark:text-blue-400 mb-2 flex items-center gap-1">
-                  <span className="size-1.5 rounded-full bg-[#4a7ff7]" /> WRONG FORMAT
-                </span>
-                {report?.formatErrors?.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {report.formatErrors.map((f: any) => (
-                      <div key={f.columnName} className="font-mono text-[11px] text-slate-700 dark:text-zinc-300 flex justify-between gap-1">
-                        <span className="font-medium text-slate-800 dark:text-zinc-200 truncate" title={f.columnName}>{f.columnName}</span>
-                        <span className="text-blue-800 dark:text-blue-400 font-bold shrink-0">{f.count}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">None detected</span>
-                )}
-              </div>
-
-              {/* 3. Duplicate Rows */}
-              <div className="rounded-xl bg-white dark:bg-zinc-800 p-3 border border-rose-200/70 dark:border-rose-800/40 shadow-2xs">
-                <span className="block text-[10px] font-bold uppercase tracking-wider text-rose-800 dark:text-rose-400 mb-2 flex items-center gap-1">
-                  <span className="size-1.5 rounded-full bg-rose-500" /> DUPLICATE ROWS
-                </span>
-                {report?.duplicateRows?.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {report.duplicateRows.map((item: any, idx: number) => (
-                      <div key={idx} className="font-mono text-[11px] text-rose-700 dark:text-rose-400 font-medium truncate">
-                        • Row #{item.rowIndex} <span className="text-[10px] text-slate-400 font-sans">(Duplicates Row #{item.duplicateOfIndex})</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">None detected</span>
-                )}
-              </div>
-
-
-            </div>
-          </div>
-        ) : report?.isCleaned ? (
-          <div className="mt-4 rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 space-y-3 text-xs shadow-2xs">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-              <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold">
-                <CheckCircle2 className="size-4 text-emerald-600 dark:text-emerald-400" />
-                <span>Dataset Cleaned &amp; Standardized</span>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={onViewCleanedDataset || onOpenPreview}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-2xs cursor-pointer transition-all active:scale-95"
+                  onClick={onOpenPreview}
+                  className="text-xs font-semibold text-slate-600 dark:text-zinc-300 hover:text-[#4a7ff7] dark:hover:text-[#60a5fa] hover:bg-slate-100 dark:hover:bg-zinc-700/60 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 cursor-pointer transition-colors"
                 >
-                  <Table className="size-3.5" />
-                  <span>View Cleaned Dataset</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenCleaning || onOpenPreview}
-                  className="text-[11px] font-semibold text-[#4a7ff7] dark:text-[#60a5fa] hover:underline cursor-pointer"
-                >
-                  Review Rules
+                  <span>View Full Report →</span>
                 </button>
               </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600 dark:text-zinc-300 pt-1 border-t border-emerald-200/50 dark:border-emerald-800/40 font-medium">
-              <span>✓ Missing unified (mode / mean)</span>
-              <span>✓ Target formats standardized</span>
-              <span>✓ Duplicates purged (rows)</span>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              {/* 1. Missing Values */}
+              <div className="rounded-xl bg-white dark:bg-zinc-800 p-3.5 border border-amber-200/70 dark:border-amber-800/40 shadow-2xs flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between gap-1 mb-2.5 pb-1.5 border-b border-amber-100 dark:border-amber-900/30">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-400 flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-[#e99842]" /> MISSING VALUES
+                    </span>
+                    {missingValues.length > 0 && (
+                      <span className="rounded-full bg-amber-100/90 dark:bg-amber-900/40 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300 shrink-0">
+                        {missingValues.length} {missingValues.length === 1 ? 'col' : 'cols'} ({totalMissingCells})
+                      </span>
+                    )}
+                  </div>
+                  {missingValues.length > 0 ? (
+                    <div className="max-h-40 sm:max-h-44 overflow-y-auto pr-1 space-y-1.5 divide-y divide-slate-100 dark:divide-zinc-700/40">
+                      {missingValues.map((m: any) => (
+                        <div key={m.columnName} className="font-mono text-[11px] text-slate-700 dark:text-zinc-300 flex items-center justify-between gap-1.5 pt-1.5 first:pt-0">
+                          <span className="font-medium text-slate-800 dark:text-zinc-200 truncate" title={m.columnName}>{m.columnName}</span>
+                          <span className="text-amber-800 dark:text-amber-400 font-bold shrink-0">{m.count}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">None detected</span>
+                  )}
+                </div>
+              </div>
+
+              {/* 2. Wrong Format */}
+              <div className="rounded-xl bg-white dark:bg-zinc-800 p-3.5 border border-blue-200/70 dark:border-blue-800/40 shadow-2xs flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between gap-1 mb-2.5 pb-1.5 border-b border-blue-100 dark:border-blue-900/30">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-blue-800 dark:text-blue-400 flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-[#4a7ff7]" /> WRONG FORMAT
+                    </span>
+                    {formatErrors.length > 0 && (
+                      <span className="rounded-full bg-blue-100/90 dark:bg-blue-900/40 px-2 py-0.5 text-[10px] font-bold text-blue-800 dark:text-blue-300 shrink-0">
+                        {formatErrors.length} {formatErrors.length === 1 ? 'col' : 'cols'} ({totalFormatErrors})
+                      </span>
+                    )}
+                  </div>
+                  {formatErrors.length > 0 ? (
+                    <div className="max-h-40 sm:max-h-44 overflow-y-auto pr-1 space-y-1.5 divide-y divide-slate-100 dark:divide-zinc-700/40">
+                      {formatErrors.map((f: any) => (
+                        <div key={f.columnName} className="font-mono text-[11px] text-slate-700 dark:text-zinc-300 flex items-center justify-between gap-1.5 pt-1.5 first:pt-0">
+                          <span className="font-medium text-slate-800 dark:text-zinc-200 truncate" title={f.columnName}>{f.columnName}</span>
+                          <span className="text-blue-800 dark:text-blue-400 font-bold shrink-0">{f.count}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">None detected</span>
+                  )}
+                </div>
+              </div>
+
+              {/* 3. Duplicate Rows */}
+              <div className="rounded-xl bg-white dark:bg-zinc-800 p-3.5 border border-rose-200/70 dark:border-rose-800/40 shadow-2xs flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between gap-1 mb-2.5 pb-1.5 border-b border-rose-100 dark:border-rose-900/30">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-rose-800 dark:text-rose-400 flex items-center gap-1.5">
+                      <span className="size-2 rounded-full bg-rose-500" /> DUPLICATE ROWS
+                    </span>
+                    {duplicateRows.length > 0 && (
+                      <span className="rounded-full bg-rose-100/90 dark:bg-rose-900/40 px-2 py-0.5 text-[10px] font-bold text-rose-800 dark:text-rose-300 shrink-0">
+                        {totalDuplicateRows} {totalDuplicateRows === 1 ? 'row' : 'rows'}
+                      </span>
+                    )}
+                  </div>
+                  {duplicateRows.length > 0 ? (
+                    <div className="max-h-40 sm:max-h-44 overflow-y-auto pr-1 space-y-1.5 divide-y divide-slate-100 dark:divide-zinc-700/40">
+                      {duplicateRows.slice(0, 50).map((item: any, idx: number) => (
+                        <div key={idx} className="font-mono text-[11px] flex items-center justify-between gap-1.5 pt-1.5 first:pt-0">
+                          <span className="text-rose-700 dark:text-rose-400 font-semibold shrink-0">Row #{item.rowIndex}</span>
+                          <span className="text-[10px] text-slate-400 dark:text-zinc-500 font-sans truncate">
+                            Duplicates #{item.duplicateOfIndex}
+                          </span>
+                        </div>
+                      ))}
+                      {duplicateRows.length > 50 && (
+                        <div className="pt-2 text-center">
+                          <button
+                            type="button"
+                            onClick={onOpenPreview}
+                            className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                          >
+                            + {duplicateRows.length - 50} more (View Full Report)
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">None detected</span>
+                  )}
+                </div>
+              </div>
             </div>
+          </div>
+        ) : report?.isCleaned ? (
+          <div className="mt-4 rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 space-y-3 text-xs shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-bold text-emerald-800 dark:text-emerald-300">
+                <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>Dataset Cleaned &amp; Standardized</span>
+              </div>
+              {cleaningSummary && (
+                <button
+                  type="button"
+                  aria-expanded={showRules}
+                  aria-controls="cleaning-rules-summary"
+                  onClick={() => setShowRules((open) => !open)}
+                  className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 font-semibold text-blue-700 shadow-sm transition-colors hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 dark:border-blue-800 dark:bg-zinc-900 dark:text-blue-300 dark:hover:bg-zinc-800"
+                >
+                  Review Rules
+                  <ChevronDown aria-hidden="true" className={`size-4 transition-transform ${showRules ? "rotate-180" : ""}`} />
+                </button>
+              )}
+            </div>
+            {cleaningSummary && (
+              <div id="cleaning-rules-summary" ref={rulesRef} hidden={!showRules} className="max-h-56 scroll-mt-3 overflow-y-auto rounded-lg border border-slate-200 bg-white p-3 text-slate-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
+                <ul className="space-y-2 text-sm">
+                  <li>
+                    <strong>Missing values</strong>
+                    <span className="ml-2">{filledColumns ? `Filled in ${filledColumns} columns` : "No fill selected"}</span>
+                  </li>
+                  <li>
+                    <strong>Formats</strong>
+                    <span className="ml-2">{formatRules.length ? `${formatRules.length} columns standardized` : "No format changes selected"}</span>
+                  </li>
+                  <li>
+                    <strong>Duplicate rows</strong>
+                    <span className="ml-2">{cleaningSummary.duplicateRowsAction === "remove_duplicates" && duplicatesToRemove
+                      ? `${duplicatesToRemove.toLocaleString()} selected for removal`
+                      : "None selected for removal"}</span>
+                  </li>
+                  {Boolean(cleaningSummary.excludedColumns?.length) && (
+                    <li><strong>Columns left out</strong><span className="ml-2">{cleaningSummary.excludedColumns?.join(", ")}</span></li>
+                  )}
+                </ul>
+                {(missingRules.length > 0 || formatRules.length > 0) && (
+                  <details className="mt-3 border-t border-slate-200 pt-2 dark:border-zinc-700">
+                    <summary className="cursor-pointer font-semibold text-blue-700 dark:text-blue-300">View column details</summary>
+                    <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                      {missingRules.length > 0 && (
+                        <section className="min-w-0 rounded-lg bg-slate-50 p-3 dark:bg-zinc-800">
+                          <h3 className="mb-2 font-bold">Missing values</h3>
+                          <ul className="grid gap-2 lg:grid-cols-2">
+                            {missingRules.map(([column, rule]) => (
+                              <li key={column} className="break-words">
+                                <strong className="block">{column}</strong>
+                                <span className="text-slate-600 dark:text-zinc-400">{missingRuleLabels.get(rule) || `Filled with "${rule}"`}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
+                      {formatRules.length > 0 && (
+                        <section className="min-w-0 rounded-lg bg-slate-50 p-3 dark:bg-zinc-800">
+                          <h3 className="mb-2 font-bold">Column formats</h3>
+                          <ul className="grid gap-2 lg:grid-cols-2">
+                            {formatRules.map(([column, format]) => (
+                              <li key={column} className="break-words">
+                                <strong className="block">{column}</strong>
+                                <span className="text-slate-600 dark:text-zinc-400">{format}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
+                    </div>
+                  </details>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <div className="mt-4 rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/70 dark:bg-zinc-800 p-3.5 flex items-center gap-2.5 text-xs text-emerald-800 dark:text-zinc-100 font-semibold shadow-2xs">
@@ -612,13 +755,13 @@ function SuccessCard({
         )}
       </div>
 
-      {/* Actions Section: Continue (Skip Cleaning by default) + Optional Clean Data Studio */}
+      {/* Actions Section: Sticky Fixed Bar for easy access without scrolling */}
       {report?.isCleaned ? (
-        <div className="flex flex-col sm:flex-row items-center gap-3 pt-1">
+        <div className="sticky bottom-0 z-20 flex flex-col sm:flex-row items-center gap-3 pt-3 pb-1 -mx-2 px-2 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border-t border-slate-100 dark:border-zinc-800/80">
           <button
             type="button"
             onClick={onViewCleanedDataset || onOpenPreview}
-            className="w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 py-3.5 px-4 text-xs font-bold text-emerald-800 dark:text-emerald-200 shadow-sm hover:bg-emerald-100 cursor-pointer transition-all active:scale-[0.99]"
+            className="w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 py-3 px-4 text-xs font-bold text-emerald-800 dark:text-emerald-200 shadow-sm hover:bg-emerald-100 cursor-pointer transition-all active:scale-[0.99]"
           >
             <Table className="size-4 text-emerald-600 dark:text-emerald-400" />
             <span>View Cleaned Dataset</span>
@@ -627,7 +770,7 @@ function SuccessCard({
           <button
             type="button"
             onClick={onContinue}
-            className="w-full sm:flex-[2] flex items-center justify-center gap-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] py-3.5 px-6 text-sm font-bold text-white shadow-md active:scale-[0.99] cursor-pointer transition-all"
+            className="w-full sm:flex-[2] flex items-center justify-center gap-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] py-3 px-6 text-sm font-bold text-white shadow-md active:scale-[0.99] cursor-pointer transition-all"
           >
             <Sparkles className="size-4 text-[#e99842]" />
             <span>Continue to Column Selection</span>
@@ -635,13 +778,13 @@ function SuccessCard({
           </button>
         </div>
       ) : hasIssues ? (
-        <div className="flex flex-col sm:flex-row items-center gap-3 pt-1">
+        <div className="sticky bottom-0 z-20 flex flex-col sm:flex-row items-center gap-3 pt-3 pb-1 -mx-2 px-2 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border-t border-slate-100 dark:border-zinc-800/80">
           {/* 1. Explicit User Decision Step: Proceed despite issues without cleaning (Skip) */}
           <button
             type="button"
             onClick={onContinue}
             title="Proceed with current raw dataset without cleaning"
-            className="w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 py-3.5 px-4 text-xs font-semibold text-slate-700 dark:text-zinc-200 shadow-2xs hover:bg-slate-50 dark:hover:bg-zinc-700 active:scale-[0.99] cursor-pointer transition-all"
+            className="w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 py-3 px-4 text-xs font-semibold text-slate-700 dark:text-zinc-200 shadow-2xs hover:bg-slate-50 dark:hover:bg-zinc-700 active:scale-[0.99] cursor-pointer transition-all"
           >
             <span>Proceed with Warnings (Skip Cleaning)</span>
           </button>
@@ -651,7 +794,7 @@ function SuccessCard({
             type="button"
             onClick={onOpenCleaning || onOpenPreview}
             title="Clean, standardize, and resolve detected issues before continuing"
-            className="w-full sm:flex-[2] inline-flex items-center justify-center gap-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] py-3.5 px-6 text-sm font-bold text-white shadow-md active:scale-[0.99] cursor-pointer transition-all"
+            className="w-full sm:flex-[2] inline-flex items-center justify-center gap-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] py-3 px-6 text-sm font-bold text-white shadow-md active:scale-[0.99] cursor-pointer transition-all"
           >
             <Sparkles className="size-4 text-[#e99842]" />
             <span>Clean Data</span>
@@ -662,7 +805,7 @@ function SuccessCard({
           <button
             type="button"
             onClick={onReset}
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 py-3.5 px-3.5 text-xs font-semibold text-slate-500 hover:bg-slate-50 dark:hover:bg-zinc-700 cursor-pointer transition-colors"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 py-3 px-3.5 text-xs font-semibold text-slate-500 hover:bg-slate-50 dark:hover:bg-zinc-700 cursor-pointer transition-colors"
             title="Replace Dataset"
           >
             <RefreshCw className="size-3.5 text-slate-400" />
@@ -1155,7 +1298,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   }
 
   return (
-    <div className="relative flex flex-1 flex-col overflow-y-auto bg-white dark:bg-zinc-950 text-slate-800 dark:text-zinc-100">
+    <div className={`relative flex min-w-0 flex-1 flex-col bg-white dark:bg-zinc-950 text-slate-800 dark:text-zinc-100 ${currentStep === 4 ? "overflow-y-auto" : "overflow-hidden"}`}>
       <DecorativeBackground />
 
       <ErrorModal
@@ -1224,13 +1367,13 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
       <main className={`relative z-10 flex flex-1 flex-col ${
         currentStep === 4
           ? "w-full px-4 sm:px-8 lg:px-10 py-6 items-stretch justify-start"
-          : "items-center justify-center px-4 py-8 sm:px-6 lg:px-8"
+          : "min-h-0 items-center overflow-y-auto px-4 py-3 sm:px-6 lg:px-8"
       }`}>
         
         {/* Step 1: Upload & Quality Verification */}
         {currentStep === 1 && (
-          <div className="w-full max-w-2xl">
-            <div className="mb-6 flex items-center justify-center">
+          <div className={`my-auto flex w-full shrink-0 flex-col transition-all duration-300 sm:max-h-full ${uploadStatus === "complete" ? "max-w-4xl lg:max-w-5xl" : "max-w-2xl"}`}>
+            <div className="mb-3 flex shrink-0 items-center justify-center">
               <span className="inline-flex items-center gap-2 rounded-full border border-slate-200/80 dark:border-zinc-800 bg-white/80 dark:bg-zinc-900/80 px-3.5 py-1 text-xs font-medium text-slate-600 dark:text-zinc-300 shadow-sm backdrop-blur-sm">
                 <Sparkles className="size-3.5 text-[#e99842]" />
                 <span className="font-semibold text-[#1a3a5c] dark:text-[#60a5fa]">
@@ -1245,13 +1388,15 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
             {uploadNotice && <NoticeBanner message={uploadNotice} onDismiss={() => setUploadNotice(null)} />}
 
-            <div className="overflow-hidden rounded-2xl border border-slate-200/80 dark:border-zinc-700 bg-white/75 dark:bg-[#22252c]/90 p-7 shadow-sm backdrop-blur-md sm:p-9">
+            <div className="flex min-h-0 flex-col rounded-2xl border border-slate-200/80 dark:border-zinc-700 bg-white/75 dark:bg-[#22252c]/90 p-4 shadow-sm backdrop-blur-md sm:px-6">
               <div className="text-center">
                 <h1 className="text-2xl font-bold tracking-tight text-slate-800 dark:text-zinc-100 sm:text-3xl">
-                  Upload dataset
+                  {uploadStatus === "complete" ? "Dataset Overview & Quality" : "Upload dataset"}
                 </h1>
                 <p className="mt-2 text-sm font-medium text-slate-500 dark:text-zinc-400">
-                  Supports CSV, XLSX, XLS
+                  {uploadStatus === "complete"
+                    ? "Review detected issues and select how to proceed"
+                    : "Supports CSV, XLSX, XLS"}
                 </p>
               </div>
 
@@ -1292,7 +1437,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
                 />
               )}
 
-              <div className="mt-6 flex items-center justify-between border-t border-slate-100 dark:border-zinc-800 pt-4 text-xs text-slate-400 dark:text-zinc-500">
+              <div className="mt-3 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-100 dark:border-zinc-800 pt-4 text-xs text-slate-400 dark:text-zinc-500">
                 <span className="flex items-center gap-1.5"><Database className="size-3.5 text-[#4a7ff7]" /> Auto-structured schemas</span>
                 <span className="flex items-center gap-1.5"><ShieldCheck className="size-3.5 text-emerald-500" /> Zero external data sharing</span>
               </div>
@@ -1387,7 +1532,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         )}
 
       </main>
-      <AppFooter className="mt-16 w-full" />
+      <AppFooter className={currentStep === 4 ? "mt-16 w-full" : "py-2! [&>div]:gap-2"} />
     </div>
   )
 }

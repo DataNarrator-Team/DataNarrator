@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useRef, useEffect } from "react"
+import React, { useState } from "react"
 import { usePathname, useRouter } from "next/navigation"
 import Link from "next/link"
 import Image from "next/image"
@@ -90,6 +90,7 @@ function SidebarHeader({
         type="button"
         onClick={onToggle}
         aria-label={open ? "Collapse sidebar" : "Expand sidebar"}
+        aria-expanded={open}
         className="flex size-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
       >
         {open ? <PanelLeftClose className="size-4" /> : <PanelLeft className="size-4" />}
@@ -218,41 +219,8 @@ export function AppSidebar() {
     router.push("/signin")
   }
 
-  // Hover expansion timer
-  const hoverTimerRef = useRef<NodeJS.Timeout | null>(null)
-
-  function clearTimer() {
-    if (hoverTimerRef.current) {
-      clearTimeout(hoverTimerRef.current)
-      hoverTimerRef.current = null
-    }
-  }
-
-  // Mouse enter handler: expand with slight debounce
-  function handleMouseEnter() {
-    clearTimer()
-    hoverTimerRef.current = setTimeout(() => {
-      setOpen(true)
-    }, 100)
-  }
-
-  // Mouse leave handler: collapse with slight debounce
-  function handleMouseLeave() {
-    clearTimer()
-    hoverTimerRef.current = setTimeout(() => {
-      setOpen(false)
-    }, 100)
-  }
-
-  // Clean timer on unmount
-  useEffect(() => {
-    return () => clearTimer()
-  }, [])
-
   return (
     <aside
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
       className={`sticky top-0 z-20 flex h-screen shrink-0 flex-col justify-between border-r border-slate-200/80 bg-white dark:border-zinc-700/60 dark:bg-[#1e2127] transition-all duration-300 select-none ${
         open ? "w-64" : "w-16"
       }`}

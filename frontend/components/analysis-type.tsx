@@ -94,7 +94,7 @@ export function buildAnalysisOptionsWithRecommendation(
   customReason?: string,
   compatibleTypes?: string[]
 ): AnalysisTypeItem[] {
-  return BASE_ANALYSIS_MATRIX.map((item) => {
+  const options = BASE_ANALYSIS_MATRIX.map((item) => {
     const isRecommended = Boolean(recommendedId) && item.id === recommendedId
     const isAi = isRecommended && recommendationSource === "AI"
     const isFallback = isRecommended && recommendationSource === "Rule-Based Fallback"
@@ -113,6 +113,11 @@ export function buildAnalysisOptionsWithRecommendation(
       reason: dynamicReason,
     }
   })
+
+  return [
+    ...options.filter((option) => option.isCompatible),
+    ...options.filter((option) => !option.isCompatible),
+  ]
 }
 
 // ==============================================================================
@@ -318,7 +323,7 @@ function AnalysisActionControls({
   onConfirmSelection: () => void
 }) {
   return (
-    <footer className="mt-7 pt-4 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+    <footer className="sticky bottom-0 z-10 mt-3 flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-white pt-3 dark:border-zinc-800 dark:bg-[#22252c]">
       <button
         type="button"
         onClick={onBack}
@@ -555,10 +560,10 @@ export function AnalysisType({
   const canProceed = Boolean(selectedAnalysisId)
 
   return (
-    <div className="w-full max-w-xl mx-auto rounded-2xl border border-slate-200/80 dark:border-zinc-700/80 bg-white dark:bg-[#22252c] p-7 shadow-sm">
+    <div className="my-auto flex w-full max-w-xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
       <AnalysisHeaderSection datasetName={datasetMeta?.name} isLoading={isLoadingRecommendation} />
 
-      <div className="space-y-3 max-h-[460px] overflow-y-auto pr-1">
+      <div className="max-h-[460px] min-h-0 space-y-3 overflow-y-auto pr-1">
         {analysisOptions.map((item) => (
           <AnalysisOptionCard
             key={item.id}

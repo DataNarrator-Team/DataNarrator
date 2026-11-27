@@ -90,6 +90,13 @@ function StepHeader({ datasetName }: { datasetName?: string }) {
 }
 
 /** 2. Quick Goal Card (1-click selection card) */
+function stripEmoji(text: string): string {
+  return text
+    .replace(/[#*0-9]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u200D\uFE0F\u{E0020}-\u{E007F}]/gu, "")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+}
+
 function QuickGoalCard({
   goal,
   isSelected,
@@ -111,7 +118,7 @@ function QuickGoalCard({
     >
       <div className="flex items-center justify-between w-full mb-1.5 gap-2">
         <span className="text-sm font-bold text-slate-800 dark:text-zinc-100 group-hover:text-[#4a7ff7] dark:group-hover:text-[#60a5fa]">
-          {goal.label}
+          {stripEmoji(goal.label)}
         </span>
         <span
           className={`size-4 rounded-full flex items-center justify-center shrink-0 border transition-all ${
@@ -125,7 +132,7 @@ function QuickGoalCard({
       </div>
 
       <p className="text-xs leading-relaxed text-slate-500 dark:text-zinc-400">
-        {goal.hint}
+        {stripEmoji(goal.hint)}
       </p>
     </button>
   )
@@ -142,7 +149,7 @@ function QuickGoalsSection({
   onToggleGoal: (goal: QuickGoalExample) => void
 }) {
   return (
-    <section className="mb-6">
+    <section className="mb-6 shrink-0">
       <div className="flex items-center justify-between mb-2.5 px-0.5">
         <span className="text-xs font-bold text-slate-600 dark:text-zinc-300 uppercase tracking-wider flex items-center gap-1.5">
           <Sparkles className="size-3.5 text-[#e99842]" />
@@ -241,8 +248,8 @@ function AvailableColumnsSection({
   onToggleColumn: (columnName: string) => void
 }) {
   return (
-    <section>
-      <div className="flex items-center justify-between mb-2 px-0.5">
+    <section className="flex flex-col sm:min-h-24">
+      <div className="mb-2 flex shrink-0 items-center justify-between px-0.5">
         <span className="text-xs font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider">
           Available Columns ({columns.length})
         </span>
@@ -251,7 +258,7 @@ function AvailableColumnsSection({
         </span>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[300px] overflow-y-auto pr-1">
+      <div className="grid min-h-0 max-h-[300px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
         {columns.map((col) => (
           <ColumnCard
             key={col.name}
@@ -284,7 +291,7 @@ function NavigationActionButtons({
   onConfirmSelection: () => void
 }) {
   return (
-    <footer className="mt-6 pt-4 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+    <footer className="sticky bottom-0 z-10 mt-3 flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-white pt-3 dark:border-zinc-800 dark:bg-[#22252c]">
       <button
         type="button"
         onClick={onBack}
@@ -538,7 +545,7 @@ export function ColumnRecommendationStep({
   const isMatchingAi = checkIsSelectionMatchingRecommended(selectedColumns, recommendedColumns)
 
   return (
-    <div className="w-full max-w-2xl mx-auto rounded-2xl border border-slate-200/80 dark:border-zinc-700/80 bg-white dark:bg-[#22252c] p-6 sm:p-7 shadow-sm">
+    <div className="my-auto flex w-full max-w-2xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
       <StepHeader datasetName={datasetName} />
 
       <QuickGoalsSection
