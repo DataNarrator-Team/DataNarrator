@@ -10,25 +10,22 @@ import type {
   TrendPoint,
   BarItem,
   DonutSegment,
-  BoxPlotData,
-  ScatterPoint,
 } from "@/lib/dataset-models"
 import type { ValidationReport, CleaningDecisions, FormatOption } from "@/components/data-validation-modal"
 import { cleanColumnKey } from "@/lib/api"
+import { buildDynamicKpis, buildUnifiedGoalKpis } from "@/lib/analysis-kpis"
 
 // ------------------------------------------------------------------------------
 // Upload / validation
 // ------------------------------------------------------------------------------
-
-const ID_LIKE = /(^id$|_id$|^id_|\bid\b|uuid|sku|barcode|serial|code$|_code$|_code_|\bcode\b|number$)/i
 
 function categoryOf(inspect: any, column: string): ColumnDefinition["dataType"] {
   const cats = inspect?.column_categories || {}
   const has = (list: string[] | undefined) => (list || []).some((k) => cleanColumnKey(k) === column)
   if (has(cats.datetime)) return "date"
   if (has(cats.boolean)) return "category"
-  if (has(cats.numerical)) return ID_LIKE.test(column) ? "identifier" : "numeric"
-  if (ID_LIKE.test(column)) return "identifier"
+  if (has(cats.identifier)) return "identifier"
+  if (has(cats.numerical)) return "numeric"
   return "category"
 }
 
@@ -757,6 +754,7 @@ export const CHART_ID_TO_VISUALIZATION: Record<string, string> = {
   vertical_bar: "vertical_bar_chart",
   horizontal_bar: "horizontal_bar_chart",
   lollipop: "lollipop_chart",
+  stacked: "stacked_proportional_bar",
   donut: "donut_chart",
   pie: "pie_chart",
   bar: "frequency_bar_chart",
@@ -776,103 +774,69 @@ function fmt(n: number): string {
   return Number.isInteger(n) ? n.toLocaleString() : n.toFixed(2)
 }
 
-function sample<T>(items: T[], max: number): T[] {
-  if (items.length <= max) return items
-  const step = items.length / max
-  return Array.from({ length: max }, (_, i) => items[Math.floor(i * step)])
-}
+function toTrend(viz: any): TrendPoint[] {
+  const rows = (viz.data || []).map((row: { date: string; value: number }) => ({
+    ...row,
+    time: Date.parse(/T.*(Z|[+-]\d{2}:\d{2})$/.test(row.date) ? row.date : row.date + "Z"),
+  })).filter((row: { time: number; value: number }) =>
+    Number.isFinite(row.time) && Number.isFinite(row.value)
+  ).sort((a: { time: number }, b: { time: number }) => a.time - b.time) as Array<{ date: string; value: number; time: number }>
 
-function toTrend(viz: any): TrendPoint[] | undefined {
-  const data = sample<any>(viz?.data || [], 8)
-  if (!data.length) return undefined
-  const vals = data.map((d) => Number(d.value) || 0)
-  const max = Math.max(...vals)
-  const min = Math.min(...vals)
-  const peak = vals.indexOf(max)
-  return data.map((d, i) => {
-    const x = data.length === 1 ? 250 : 40 + (420 * i) / (data.length - 1)
-    const y = max === min ? 100 : 170 - ((vals[i] - min) / (max - min)) * 135
-    const label = String(d.date || d.label || i + 1).slice(0, 10)
-    return { x, y, label, val: vals[i], displayVal: fmt(vals[i]), isPeak: i === peak }
-  })
-}
-
-function toBars(viz: any): BarItem[] | undefined {
-  let rows: { name: string; v: number }[] = []
-  if (Array.isArray(viz?.data) && viz.category_column) {
-    rows = viz.data.map((d: any) => ({ name: String(d[viz.category_column] ?? d.category), v: Number(d.value ?? d[viz.value_column]) || 0 }))
-  } else if (Array.isArray(viz?.data)) {
-    rows = viz.data.map((d: any) => ({ name: String(d.category ?? d.group ?? d.label), v: Number(d.value ?? d.count) || 0 }))
-  } else if (Array.isArray(viz?.charts) && viz.charts[0]) {
-    rows = viz.charts[0].data.map((d: any) => ({ name: String(d.category), v: Number(d.count) || 0 }))
+  if (!rows.length) return []
+  const first = rows[0].time
+  const last = rows[rows.length - 1].time
+  let min = 0
+  let max = 0
+  let peak = rows[0]
+  let low = rows[0]
+  for (const row of rows) {
+    min = Math.min(min, row.value)
+    max = Math.max(max, row.value)
+    if (row.value > peak.value) peak = row
+    if (row.value < low.value) low = row
   }
-  rows = rows.sort((a, b) => b.v - a.v).slice(0, 6)
-  if (!rows.length) return undefined
-  const max = Math.max(...rows.map((r) => r.v)) || 1
-  return rows.map((r, i) => ({ name: r.name, val: Math.round((r.v / max) * 100), displayVal: fmt(r.v), isWarm: i === 0 }))
+  const y = (value: number) => max === min ? 170 : 170 - (value - min) / (max - min) * 135
+  return rows.map((row) => ({
+    x: last === first ? 250 : 50 + (400 * (row.time - first)) / (last - first),
+    y: y(row.value),
+    zeroY: y(0),
+    time: row.time,
+    label: row.date.replace(/T00:00:00$/, "").replace("T", " "),
+    val: row.value,
+    displayVal: row.value.toLocaleString(undefined, { maximumFractionDigits: 2 }),
+    isPeak: row === peak,
+    isLow: row === low,
+  }))
+}
+
+function toBars(viz: any): BarItem[] {
+  const data: Array<{ category: string; value?: number; count?: number }> = viz.data ?? viz.charts?.[0]?.data ?? []
+  return data.flatMap((row) => {
+    const value = row.value ?? row.count
+    if (typeof value !== "number" || !Number.isFinite(value)) return []
+    return [{ name: String(row.category), val: value, displayVal: value.toLocaleString(undefined, { maximumFractionDigits: 2 }) }]
+  }).sort((a, b) => b.val - a.val)
 }
 
 const DONUT_COLORS = ["#e99842", "#4a7ff7", "#60a5fa", "#94a3b8", "#cbd5e1"]
 
-function toDonut(viz: any): DonutSegment[] | undefined {
-  const chart = Array.isArray(viz?.charts) ? viz.charts[0] : null
-  const rows: { name: string; v: number }[] = chart
-    ? chart.data.map((d: any) => ({ name: String(d.category), v: Number(d.count) || 0 }))
-    : Array.isArray(viz?.data)
-    ? viz.data.map((d: any) => ({ name: String(d.category ?? d[viz.category_column]), v: Number(d.count ?? d.value) || 0 }))
-    : []
-  if (!rows.length) return undefined
-  rows.sort((a, b) => b.v - a.v)
-  const top = rows.slice(0, 4)
-  const rest = rows.slice(4).reduce((s, r) => s + r.v, 0)
-  if (rest > 0) top.push({ name: "Other", v: rest })
-  const total = top.reduce((s, r) => s + r.v, 0) || 1
-  return top.map((r, i) => ({
-    name: r.name,
-    share: Math.round((r.v / total) * 100),
-    color: DONUT_COLORS[i % DONUT_COLORS.length],
-    isWarm: i === 0,
-    isPrimary: i === 1,
+function toDonut(viz: any): DonutSegment[] {
+  const chart = viz.charts?.[0]
+  const data: Array<{ category: string; count?: number; percentage?: number }> = chart?.data ?? viz.data ?? []
+  const totalCount = data.reduce((sum, row) => sum + (row.count ?? 0), 0)
+  const rows = data.map((row) => ({
+    name: String(row.category),
+    share: row.percentage ?? (totalCount > 0 ? (row.count ?? 0) / totalCount * 100 : NaN),
   }))
-}
+  if (rows.some((row) => !Number.isFinite(row.share) || row.share < 0)) return []
+  const totalShare = rows.reduce((sum, row) => sum + row.share, 0)
+  if (Math.abs(totalShare - 100) > 0.000001) return []
 
-function toBox(viz: any): BoxPlotData | undefined {
-  const b = viz?.boxes?.[0]
-  if (!b) return undefined
-  const outliers: number[] = b.outliers || []
-  const r = (n: number) => Number(Number(n).toFixed(2))
-  return {
-    min: r(b.minimum),
-    q1: r(b.q1),
-    median: r(b.median),
-    q3: r(b.q3),
-    max: r(b.maximum),
-    outlierValue: outliers.length ? r(Math.max(...outliers)) : r(b.maximum),
-    outlierLabel: outliers.length ? `${outliers.length} outlier(s) in ${b.column}` : `No outliers in ${b.column}`,
-    unit: "",
-  }
-}
-
-function toHistogram(viz: any): number[] | undefined {
-  const bins = viz?.histograms?.[0]?.bins
-  if (!Array.isArray(bins) || !bins.length) return undefined
-  const counts = sample<any>(bins, 8).map((b) => Number(b.count) || 0)
-  const max = Math.max(...counts) || 1
-  return counts.map((c) => Math.round((c / max) * 100))
-}
-
-function toScatter(viz: any): ScatterPoint[] | undefined {
-  const data = sample<any>(viz?.data || [], 40)
-  if (!data.length) return undefined
-  const xs = data.map((d) => Number(d.x))
-  const ys = data.map((d) => Number(d.y))
-  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
-  return data.map((d, i) => ({
-    x: x1 === x0 ? 50 : ((xs[i] - x0) / (x1 - x0)) * 100,
-    y: y1 === y0 ? 50 : ((ys[i] - y0) / (y1 - y0)) * 100,
-    name: `P${i + 1}`,
-    xVal: fmt(xs[i]),
-    yVal: fmt(ys[i]),
+  const ranked = rows.sort((a, b) => b.share - a.share)
+  return ranked.map((row, index) => ({
+    ...row,
+    color: DONUT_COLORS[index % DONUT_COLORS.length],
+    isPrimary: index === 0,
   }))
 }
 
@@ -881,230 +845,37 @@ export function mergeVisualization(story: StoryBoardConfig, viz: any): StoryBoar
   if (!viz || typeof viz !== "object") return story
   const t = viz.visualization_type as string
   const next = { ...story }
-  if (["line_chart", "area_chart", "step_line_chart"].includes(t)) next.trendData = toTrend(viz) || next.trendData
-  if (["vertical_bar_chart", "horizontal_bar_chart", "lollipop_chart", "frequency_bar_chart", "stacked_proportional_bar"].includes(t)) {
-    next.barData = toBars(viz) || next.barData
+  if (["line_chart", "area_chart", "step_line_chart"].includes(t)) {
+    next.trendData = toTrend(viz)
+    next.trendInterval = viz.time_interval
+    const measure = viz.y_column
+    const aggregation = viz.aggregation_label
+    next.trendMeasureLabel = measure && aggregation && !measure.toLowerCase().startsWith(aggregation.toLowerCase() + " ")
+      ? aggregation + " " + measure
+      : measure
   }
-  if (["pie_chart", "donut_chart", "frequency_bar_chart"].includes(t)) next.donutData = toDonut(viz) || next.donutData
-  if (t === "box_plot") next.boxPlotData = toBox(viz) || next.boxPlotData
-  if (t === "frequency_histogram") next.histogramBars = toHistogram(viz) || next.histogramBars
-  if (t === "scatter_plot_with_trendline" || t === "bubble_chart") next.scatterData = toScatter(viz) || next.scatterData
+  if (["vertical_bar_chart", "horizontal_bar_chart", "lollipop_chart", "frequency_bar_chart"].includes(t)) {
+    const bars = toBars(viz)
+    next.barCategoryCount = bars.length
+    next.barData = bars.slice(0, 6).map((bar, index) => ({ ...bar, isWarm: index === 0 }))
+  }
+  if (["pie_chart", "donut_chart", "stacked_proportional_bar"].includes(t)) next.donutData = toDonut(viz)
+  if (t === "box_plot") next.boxPlots = viz.boxes
+  if (t === "frequency_histogram") next.histograms = viz.histograms
+  if (t === "density_area_curve") next.densityCurves = viz.curves
+  if (t === "scatter_plot_with_trendline" || t === "bubble_chart") {
+    next.scatterData = {
+      xColumn: viz.x_column,
+      yColumn: viz.y_column,
+      sizeColumn: viz.size_column,
+      trendline: viz.trendline,
+      points: viz.data,
+    }
+  }
   return next
 }
 
 /** Split the plain-text AI explanation into a short summary + insight bullets */
-function splitExplanation(text: string): { summary: string; bullets: string[] } {
-  const lines = text
-    .split(/\n+/)
-    .map((l) => l.replace(/^[#*\-\d.)\s]+/, "").replace(/\*\*/g, "").trim())
-    .filter((l) => l.length > 25)
-  return { summary: lines[0] || text.slice(0, 300), bullets: lines.slice(1, 6) }
-}
-
-/** Build dynamic, calculated KPI indicator cards based on the actual analysis results */
-export function buildDynamicKpis(
-  result: any,
-  meta?: DatasetMeta | null
-): Array<{ label: string; value: string; badge: string; isWarm?: boolean }> {
-  const kpis: Array<{ label: string; value: string; badge: string; isWarm?: boolean }> = []
-  if (!result || typeof result !== "object") return kpis
-
-  const calc = result.result || {}
-  const numSummary = calc.numerical_summary || {}
-  const catSummary = calc.categorical_summary || {}
-  const comparison = calc.comparison || {}
-
-  // 1. Numerical indicators (Mean, Peak/Max)
-  Object.entries(numSummary).forEach(([col, stats]: [string, any]) => {
-    if (kpis.length >= 4) return
-    if (!stats || typeof stats !== "object") return
-
-    const mean = Number(stats.mean)
-    if (Number.isFinite(mean)) {
-      const isCurrency =
-        col.toLowerCase().includes("revenue") ||
-        col.toLowerCase().includes("sales") ||
-        col.toLowerCase().includes("price") ||
-        col.toLowerCase().includes("spend") ||
-        col.toLowerCase().includes("cost") ||
-        col.toLowerCase().includes("budget")
-      const valStr = isCurrency ? `$${fmt(mean)}` : fmt(mean)
-      kpis.push({
-        label: `Avg ${col}`,
-        value: valStr,
-        badge: "Average",
-        isWarm: false,
-      })
-    }
-
-    const max = Number(stats.maximum ?? stats.max)
-    if (Number.isFinite(max) && kpis.length < 4) {
-      const isCurrency =
-        col.toLowerCase().includes("revenue") ||
-        col.toLowerCase().includes("sales") ||
-        col.toLowerCase().includes("price") ||
-        col.toLowerCase().includes("spend") ||
-        col.toLowerCase().includes("cost") ||
-        col.toLowerCase().includes("budget")
-      const valStr = isCurrency ? `$${fmt(max)}` : fmt(max)
-      kpis.push({
-        label: `Peak ${col}`,
-        value: valStr,
-        badge: "Maximum",
-        isWarm: true,
-      })
-    }
-  })
-
-  // 2. Comparative indicators (Top performing group, Lowest group, Temporal trend)
-  if (kpis.length < 4 && calc.temporal_trend) {
-    const tt = calc.temporal_trend
-    if (tt.pct_change !== undefined) {
-      kpis.push({
-        label: "Timeline Trajectory",
-        value: `${tt.pct_change > 0 ? "+" : ""}${tt.pct_change}%`,
-        badge: tt.pct_change > 0 ? "Growth" : "Shift",
-        isWarm: tt.pct_change > 0,
-      })
-    }
-    if (kpis.length < 4 && tt.peak_period) {
-      kpis.push({
-        label: "Peak Period",
-        value: `${tt.peak_period} (${fmt(tt.peak_val)})`,
-        badge: "Peak Level",
-        isWarm: true,
-      })
-    }
-  } else if (kpis.length < 4 && calc.top_group) {
-    kpis.push({
-      label: `Top ${calc.grouping_column || "Group"}`,
-      value: `${calc.top_group.name} (${fmt(calc.top_group.mean)})`,
-      badge: "Leading",
-      isWarm: false,
-    })
-    if (kpis.length < 4 && calc.gap_percent !== undefined) {
-      kpis.push({
-        label: "Performance Gap",
-        value: `${calc.gap_percent}%`,
-        badge: "Top vs Bottom",
-        isWarm: true,
-      })
-    }
-  } else if (kpis.length < 4 && comparison) {
-    let validPairs: [string, number][] = []
-    if (Array.isArray(comparison)) {
-      const gCol = calc.grouping_column
-      validPairs = comparison
-        .filter((item: any) => item && typeof item === "object")
-        .map((item: any) => {
-          const cat = gCol ? item[gCol] : Object.keys(item).find((k) => k !== "mean")
-          return [String(cat ?? "Group"), Number(item.mean)] as [string, number]
-        })
-        .filter(([_, v]) => Number.isFinite(v))
-        .sort((a, b) => b[1] - a[1])
-    } else if (typeof comparison === "object") {
-      validPairs = (Object.entries(comparison) as [string, number][])
-        .filter(([_, v]) => typeof v === "number" && Number.isFinite(v))
-        .sort((a, b) => b[1] - a[1])
-    }
-
-    if (validPairs.length > 0) {
-      const [topGroup, topVal] = validPairs[0]
-      kpis.push({
-        label: "Top Group",
-        value: `${topGroup} (${fmt(topVal as number)})`,
-        badge: "Leading",
-        isWarm: false,
-      })
-
-      if (validPairs.length > 1 && kpis.length < 4) {
-        const [lowGroup, lowVal] = validPairs[validPairs.length - 1]
-        kpis.push({
-          label: "Baseline Group",
-          value: `${lowGroup} (${fmt(lowVal as number)})`,
-          badge: "Baseline",
-          isWarm: true,
-        })
-      }
-    }
-  }
-
-  // 3. Categorical distribution indicators (Dominant category, share %)
-  if (kpis.length < 4 && catSummary && typeof catSummary === "object") {
-    Object.entries(catSummary).forEach(([col, counts]: [string, any]) => {
-      if (kpis.length >= 4 || !counts || typeof counts !== "object") return
-      const pairs = Object.entries(counts)
-        .filter(([_, cnt]) => typeof cnt === "number")
-        .sort((a: any, b: any) => b[1] - a[1])
-
-      if (pairs.length > 0) {
-        const total = pairs.reduce((sum, [_, cnt]) => sum + (cnt as number), 0)
-        const [topCat, topCnt] = pairs[0]
-        const sharePct = total > 0 ? Math.round(((topCnt as number) / total) * 100) : 0
-        kpis.push({
-          label: `Top ${col}`,
-          value: String(topCat),
-          badge: `${sharePct}% Share`,
-          isWarm: false,
-        })
-
-        if (pairs.length > 1 && kpis.length < 4) {
-          const [secCat, secCnt] = pairs[1]
-          const secShare = total > 0 ? Math.round(((secCnt as number) / total) * 100) : 0
-          kpis.push({
-            label: `Runner-up ${col}`,
-            value: String(secCat),
-            badge: `${secShare}% Share`,
-            isWarm: true,
-          })
-        }
-      }
-    })
-  }
-
-  // 4. Correlation indicator
-  if (kpis.length < 4 && typeof calc.correlation === "number" && Number.isFinite(calc.correlation)) {
-    const r = calc.correlation
-    kpis.push({
-      label: "Correlation (r)",
-      value: `${r >= 0 ? "+" : ""}${r.toFixed(2)}`,
-      badge: Math.abs(r) >= 0.7 ? "Strong" : Math.abs(r) >= 0.3 ? "Moderate" : "Weak",
-      isWarm: r > 0,
-    })
-  }
-
-  // 5. Outlier indicator
-  if (kpis.length < 4 && typeof calc.outliers_count === "number" && calc.outliers_count > 0) {
-    kpis.push({
-      label: "Anomalies",
-      value: `${calc.outliers_count} Records`,
-      badge: "Detected",
-      isWarm: true,
-    })
-  }
-
-  // Fallback if no specific calculated stats were extractable
-  if (kpis.length === 0) {
-    kpis.push({
-      label: "Verified Records",
-      value: `${(meta?.rowCount || 0).toLocaleString()} Rows`,
-      badge: "Dataset",
-      isWarm: false,
-    })
-    const cols: string[] = result.selected_columns || []
-    if (cols.length > 0) {
-      kpis.push({
-        label: "Analyzed Dimensions",
-        value: cols.slice(0, 2).join(" & "),
-        badge: `${cols.length} cols`,
-        isWarm: true,
-      })
-    }
-  }
-
-  return kpis
-}
-
 /** Build the storyboard from POST /analysis/execute */
 export function applyAnalysisResultToStory(
   base: StoryBoardConfig,
@@ -1121,33 +892,19 @@ export function applyAnalysisResultToStory(
   story.datasetTitle = meta?.name || story.datasetTitle
   story.analysisTitle = `${String(result.analysis_type || "").replace(/^\w/, (c: string) => c.toUpperCase())} Analysis of ${cols.join(", ")}`
 
-  // Dynamic KPI calculation
-  story.metrics = buildDynamicKpis(result, meta)
+  const goals = result.result?.goal_results
+  if (Array.isArray(goals) && goals.length > 0) {
+    story.metrics = buildUnifiedGoalKpis(goals)
+  } else {
+    story.metrics = buildDynamicKpis(result)
+  }
 
-  // Dynamic explanations, insights, and action recommendations from backend
-  const chartReasons = (result.charts || []).map((c: any) => c.purpose || c.reason).filter(Boolean)
-
-  const serverInsights = Array.isArray(result.insights) && result.insights.length > 0
-    ? result.insights
-    : typeof result.ai_explanation === "string" && result.ai_explanation.trim()
-    ? splitExplanation(result.ai_explanation).bullets
-    : chartReasons
-
-  story.insights = serverInsights.length ? serverInsights : story.insights
-  story.chartExplanation =
-    result.summary ||
-    (typeof result.ai_explanation === "string" ? splitExplanation(result.ai_explanation).summary : "") ||
-    (result.charts?.[0]?.reason as string) ||
-    story.chartExplanation
-  story.takeawayMessage =
-    result.summary ||
-    (typeof result.ai_explanation === "string" ? splitExplanation(result.ai_explanation).summary : "") ||
-    story.takeawayMessage
-  story.actionRecommendation =
-    result.recommended_action ||
-    story.actionRecommendation ||
-    "Review key trends across verified records to prioritize ongoing analytical follow-ups."
-  story.explanationSource = result.explanation_source || (result.ai_explanation ? "AI" : undefined)
+  // Only render the backend's validated explanation fields.
+  story.insights = Array.isArray(result.insights) ? result.insights : []
+  story.chartExplanation = result.summary || ""
+  story.takeawayMessage = result.summary || ""
+  story.actionRecommendation = result.recommended_action || ""
+  story.explanationSource = result.explanation_source || undefined
 
   return story
 }

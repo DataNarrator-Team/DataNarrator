@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useEffect } from "react"
+import React, { useState, useEffect, useMemo } from "react"
 import {
   Sparkles,
   ArrowRight,
@@ -9,14 +9,9 @@ import {
   Bot,
   Database,
 } from "lucide-react"
-import { ColumnDefinition } from "@/lib/dataset-models"
+import type { AnalyticalGoalBundle, ColumnDefinition } from "@/lib/dataset-models"
 
-/** Interface representing a 1-click quick analytical goal template */
-export interface QuickGoalExample {
-  label: string
-  hint: string
-  columns: string[]
-}
+export type QuickGoalExample = AnalyticalGoalBundle
 
 // ==============================================================================
 // Pure Helper Functions (Single Responsibility Principle)
@@ -141,11 +136,11 @@ function QuickGoalCard({
 /** 3. Quick Analytical Goals Section */
 function QuickGoalsSection({
   goals,
-  selectedColumns,
+  selectedGoals,
   onToggleGoal,
 }: {
   goals: QuickGoalExample[]
-  selectedColumns: string[]
+  selectedGoals: QuickGoalExample[]
   onToggleGoal: (goal: QuickGoalExample) => void
 }) {
   return (
@@ -162,9 +157,7 @@ function QuickGoalsSection({
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {goals.map((goal) => {
-          const isSelected =
-            goal.columns.length > 0 &&
-            goal.columns.every((c) => selectedColumns.includes(c))
+          const isSelected = selectedGoals.includes(goal)
 
           return (
             <QuickGoalCard
@@ -342,217 +335,97 @@ function NavigationActionButtons({
 // 7. Main Container Component (ColumnRecommendationStep)
 // ==============================================================================
 
-/** Rule-based fallback for generating quick goals if backend bundles are not yet available */
-function generateClientFallbackGoals(columns: ColumnDefinition[]): QuickGoalExample[] {
-  const numeric = columns.filter((c) => c.dataType === "numeric").map((c) => c.name)
-  const datetime = columns.filter((c) => c.dataType === "date").map((c) => c.name)
-  const categorical = columns.filter((c) => c.dataType === "category").map((c) => c.name)
-  const identifier = columns.filter((c) => c.dataType === "identifier").map((c) => c.name)
-
-  const goals: QuickGoalExample[] = []
-
-  // Rule 1: Numeric + Datetime -> Trend Over Time
-  if (numeric.length > 0 && datetime.length > 0) {
-    const num = numeric[numeric.length - 1]
-    const date = datetime[0]
-    const numClean = num.replace(/_/g, " ")
-    goals.push({
-      label: `📈 ${numClean} Trends`,
-      hint: `Explore how ${numClean} changes over time.`,
-      columns: [num, date],
-    })
-  }
-
-  // Rule 2: Numeric + Categorical -> Compare values
-  if (numeric.length > 0 && categorical.length > 0) {
-    const num = numeric[numeric.length - 1]
-    const cat = categorical[0]
-    const numClean = num.replace(/_/g, " ")
-    const catClean = cat.replace(/_/g, " ")
-    goals.push({
-      label: `📊 Compare ${numClean} by ${catClean}`,
-      hint: `Compare ${numClean} across different ${catClean} groups.`,
-      columns: [num, cat],
-    })
-  }
-
-  // Rule 3: Single Numeric -> Distribution
-  if (numeric.length > 0 && goals.length < 3) {
-    const num = numeric[0]
-    const numClean = num.replace(/_/g, " ")
-    goals.push({
-      label: `📉 Distribution of ${numClean}`,
-      hint: `Analyze the distribution and spread of ${numClean}.`,
-      columns: [num],
-    })
-  }
-
-  // Rule 4: 2+ Numeric -> Relationship
-  if (numeric.length >= 2 && goals.length < 3) {
-    const n1 = numeric[0].replace(/_/g, " ")
-    const n2 = numeric[1].replace(/_/g, " ")
-    goals.push({
-      label: `🔄 ${n1} vs ${n2}`,
-      hint: `Analyze the relationship between ${n1} and ${n2}.`,
-      columns: [numeric[0], numeric[1]],
-    })
-  }
-
-  // Rule 5: Categorical -> Frequency
-  if (categorical.length > 0 && goals.length < 3) {
-    const cat = categorical[0]
-    const catClean = cat.replace(/_/g, " ")
-    goals.push({
-      label: `📋 Distribution of ${catClean}`,
-      hint: `Explore categories in ${catClean}.`,
-      columns: [cat],
-    })
-  }
-
-  // Rule 6: Identifiers
-  if (goals.length === 0 && identifier.length > 0) {
-    for (const idCol of identifier.slice(0, 2)) {
-      const idClean = idCol.replace(/_/g, " ")
-      goals.push({
-        label: `🔍 Overview of ${idClean}`,
-        hint: `Review unique records for ${idClean}.`,
-        columns: [idCol],
-      })
-    }
-  }
-
-  return goals
-}
-
 export function ColumnRecommendationStep({
   columns = [],
   goalBundles,
   datasetName,
+  initialColumns,
+  initialGoals,
   onBack,
   onNext,
   onSelectionChange,
 }: {
   columns?: ColumnDefinition[]
-  goalBundles?: any
+  goalBundles?: QuickGoalExample[]
   datasetName?: string
+  initialColumns?: string[]
+  initialGoals?: QuickGoalExample[]
   onBack: () => void
   onNext: (chosenCols: string[], selectedGoals?: QuickGoalExample[]) => void
   onSelectionChange?: (chosenCols: string[], selectedGoals: QuickGoalExample[]) => void
 }) {
   const activeColumns = columns || []
   
-  // Stable Quick Goals: AI / Backend bundles with automatic rule fallback
-  const [displayedGoals, setDisplayedGoals] = useState<QuickGoalExample[]>(() => {
-    if (Array.isArray(goalBundles) && goalBundles.length > 0) {
-      return goalBundles
-    }
-    return generateClientFallbackGoals(activeColumns)
+  const [selectedGoals, setSelectedGoals] = useState<QuickGoalExample[]>(initialGoals || [])
+  const [columnSelection, setColumnSelection] = useState<string[] | null>(initialColumns?.length ? initialColumns : null)
+  const [manualAdditions, setManualAdditions] = useState<string[]>(() => {
+    const goalColumns = initialGoals?.flatMap((goal) => goal.columns) || []
+    const automaticColumns = initialGoals?.length ? [] : extractRecommendedColumnNames(activeColumns)
+    return initialColumns?.filter((column) => !goalColumns.includes(column) && !automaticColumns.includes(column)) || []
   })
-
-  // Prevent unexpected UI changes: once displayed, keep goals stable while user interacts
-  useEffect(() => {
-    if (Array.isArray(goalBundles) && goalBundles.length > 0) {
-      setDisplayedGoals((prev) => (prev.length === 0 ? goalBundles : prev))
-    }
-  }, [goalBundles])
-
-  const quickGoals = displayedGoals
-  const recommendedColumns = extractRecommendedColumnNames(activeColumns)
-
-  const [selectedColumns, setSelectedColumns] = useState<string[]>(recommendedColumns)
+  const recommendedColumns = useMemo(() => extractRecommendedColumnNames(columns), [columns])
+  const selectedColumns = columnSelection ?? recommendedColumns
 
   useEffect(() => {
-    setSelectedColumns(recommendedColumns)
-  }, [columns])
+    onSelectionChange?.(selectedColumns, selectedGoals)
+  }, [selectedColumns, selectedGoals, onSelectionChange])
 
-  // Notify parent of selection changes to enable background prefetching
-  useEffect(() => {
-    if (onSelectionChange && selectedColumns.length > 0) {
-      const activeGoals = quickGoals.filter(
-        (g) => g.columns.length > 0 && g.columns.every((c) => selectedColumns.includes(c))
-      )
-      onSelectionChange(selectedColumns, activeGoals)
-    }
-  }, [selectedColumns, quickGoals, onSelectionChange])
-
-  // Toggle single column selection
   function handleToggleColumn(colName: string): void {
-    setSelectedColumns((prev) => toggleColumnInList(prev, colName))
+    const nextColumns = toggleColumnInList(selectedColumns, colName)
+    setColumnSelection(nextColumns)
+    setManualAdditions((prev) => nextColumns.includes(colName)
+      ? [...prev, colName]
+      : prev.filter((column) => column !== colName))
+    setSelectedGoals((prev) => prev.filter((goal) => goal.columns.every((column) => nextColumns.includes(column))))
   }
 
-  // Toggle quick analytical goal template (multi-select supported)
   function handleToggleQuickGoal(goal: QuickGoalExample): void {
-    const isGoalSelected =
-      goal.columns.length > 0 && goal.columns.every((c) => selectedColumns.includes(c))
-
-    // Check which quick goals are active prior to toggling
-    const currentlyActiveGoals = quickGoals.filter(
-      (g) => g.columns.length > 0 && g.columns.every((c) => selectedColumns.includes(c))
-    )
-
-    if (!isGoalSelected) {
-      const validCols = filterValidColumnsForGoal(goal.columns, activeColumns)
-      if (currentlyActiveGoals.length === 0) {
-        // First quick goal selected: switch selection directly to this goal's columns
-        // (removes unselected default columns that the user did not choose)
-        setSelectedColumns(validCols)
-      } else {
-        // Additional quick goal selected: merge columns
-        setSelectedColumns((prev) => Array.from(new Set([...prev, ...validCols])))
-      }
-    } else {
-      // Deselecting: keep columns needed by any OTHER currently active goals
-      const remainingGoals = quickGoals.filter(
-        (g) =>
-          g.label !== goal.label &&
-          g.columns.length > 0 &&
-          g.columns.every((c) => selectedColumns.includes(c))
-      )
-      if (remainingGoals.length === 0) {
-        // All quick goals deselected: restore default recommended columns
-        setSelectedColumns([...recommendedColumns])
-      } else {
-        const colsToKeep = new Set(remainingGoals.flatMap((g) => g.columns))
-        setSelectedColumns((prev) =>
-          prev.filter((col) => {
-            if (goal.columns.includes(col)) {
-              return colsToKeep.has(col)
-            }
-            return true
-          })
-        )
-      }
+    if (selectedGoals.includes(goal)) {
+      const remainingGoals = selectedGoals.filter((selected) => selected !== goal)
+      const neededColumns = remainingGoals.flatMap((selected) => selected.columns)
+      setColumnSelection(selectedColumns.filter((column) =>
+        !goal.columns.includes(column) || neededColumns.includes(column) || manualAdditions.includes(column)
+      ))
+      setSelectedGoals(remainingGoals)
+      return
     }
+
+    const goalColumns = filterValidColumnsForGoal(goal.columns, activeColumns)
+    if (!goalColumns.length || goalColumns.length !== goal.columns.length) return
+
+    // The first explicit goal replaces the automatic column picks.
+    const nextColumns = [...(selectedGoals.length ? selectedColumns : manualAdditions), ...goalColumns]
+    setColumnSelection([...new Set(nextColumns)])
+    setSelectedGoals([...selectedGoals, goal])
   }
 
-  // Reset to default AI recommended columns
   function handleResetToAi(): void {
-    setSelectedColumns([...recommendedColumns])
+    setColumnSelection(null)
+    setSelectedGoals([])
+    setManualAdditions([])
   }
 
-  // Confirm selection and advance to next step
   function handleConfirm(): void {
     if (selectedColumns.length === 0) {
       alert("Please pick at least one column.")
       return
     }
-    const activeGoals = quickGoals.filter(
-      (g) => g.columns.length > 0 && g.columns.every((c) => selectedColumns.includes(c))
-    )
-    onNext(selectedColumns, activeGoals)
+    onNext(selectedColumns, selectedGoals)
   }
 
-  const isMatchingAi = checkIsSelectionMatchingRecommended(selectedColumns, recommendedColumns)
+  const isMatchingAi = selectedGoals.length === 0 && checkIsSelectionMatchingRecommended(selectedColumns, recommendedColumns)
 
   return (
     <div className="my-auto flex w-full max-w-2xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
       <StepHeader datasetName={datasetName} />
 
-      <QuickGoalsSection
-        goals={quickGoals}
-        selectedColumns={selectedColumns}
-        onToggleGoal={handleToggleQuickGoal}
-      />
+      {goalBundles && goalBundles.length > 0 && (
+        <QuickGoalsSection
+          goals={goalBundles}
+          selectedGoals={selectedGoals}
+          onToggleGoal={handleToggleQuickGoal}
+        />
+      )}
 
       <AvailableColumnsSection
         columns={activeColumns}
@@ -565,12 +438,7 @@ export function ColumnRecommendationStep({
         selectedCount={selectedColumns.length}
         onBack={onBack}
         onResetToRecommended={handleResetToAi}
-        onAcceptRecommended={() => {
-          const activeGoalsForRecommended = quickGoals.filter(
-            (g) => g.columns.length > 0 && g.columns.every((c) => recommendedColumns.includes(c))
-          )
-          onNext(recommendedColumns, activeGoalsForRecommended)
-        }}
+        onAcceptRecommended={handleConfirm}
         onConfirmSelection={handleConfirm}
       />
     </div>

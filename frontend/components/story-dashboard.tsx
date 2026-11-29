@@ -28,23 +28,31 @@ import {
   Image as ImageIcon,
   ChevronDown,
   Loader2,
+  Maximize2,
+  X,
 } from "lucide-react"
 import {
   DatasetMeta,
+  MetricCard,
   getDashboardStory,
   TrendPoint,
   BarItem,
   DonutSegment,
   BoxPlotData,
-  ScatterPoint,
+  HistogramData,
+  DensityCurveData,
+  ScatterChartData,
 } from "@/lib/dataset-models"
 import { QuickGoalExample } from "@/components/column-recommendation-step"
-import { analysisApi, ANALYSIS_TYPE_MAP, ApiError } from "@/lib/api"
+import { analysisApi, ANALYSIS_TYPE_MAP, ApiError, StoryboardExport } from "@/lib/api"
+import { buildUnifiedGoalKpis } from "@/lib/analysis-kpis"
 import { applyAnalysisResultToStory, mergeVisualization, CHART_ID_TO_VISUALIZATION } from "@/lib/backend-mappers"
+import { ChartWindow, FULL_CHART_WINDOW, findPointIndex, moveChartWindow, revealChartPosition, zoomChartWindow } from "@/lib/chart-window"
 import {
   CHART_PALETTES,
   ChartPalette,
   ChartPaletteKey,
+  categoryColors,
   getStoredPalette,
 } from "@/lib/chart-palettes"
 
@@ -59,25 +67,29 @@ function mapGoalToAnalysisType(goalLabel: string): "trend" | "comparison" | "des
   return "comparison"
 }
 
-// Generate synthesized synergy message between two goals
-function getSynergySummary(datasetName: string | undefined, goalA: QuickGoalExample, goalB: QuickGoalExample): string {
-  return `Cross-analysis of "${goalA.label}" alongside "${goalB.label}" demonstrates clear analytical correlation across validated records.`
-}
-
 // 1. Top Navigation Bar
 function TopNavigation({
   datasetName,
   rowCount,
   onBack,
   backendExport,
+  reportPending,
+  pngExporting,
+  onDownloadCharts,
+  palette,
 }: {
   datasetName?: string
   rowCount?: number
   onBack: () => void
   onNewProject?: () => void
-  backendExport?: { sessionId: number; chartId: number; visualizationType: string } | null
+  backendExport?: StoryboardExport | null
+  reportPending: boolean
+  pngExporting: boolean
+  onDownloadCharts: () => void
+  palette: ChartPalette
 }) {
   const [exportOpen, setExportOpen] = useState(false)
+  const [isExporting, setIsExporting] = useState(false)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const dropdownRef = React.useRef<HTMLDivElement>(null)
 
@@ -101,277 +113,20 @@ function TopNavigation({
     return () => clearTimeout(timer)
   }, [toastMessage])
 
-  // PDF Export: generates a valid, standard PDF 1.4 document and downloads it directly
-  const handleExportPDF = (e?: React.MouseEvent) => {
-    e?.stopPropagation()
+  async function exportPdf() {
     setExportOpen(false)
-
-    // Backend report: POST /analysis/export/pdf
-    if (backendExport) {
-      const cleanName = (datasetName || "DataNarrator").replace(/\.[^/.]+$/, "")
-      analysisApi
-        .exportPdf(backendExport.sessionId, backendExport.chartId, backendExport.visualizationType, `${cleanName}-report.pdf`)
-        .then(() => setToastMessage("PDF report downloaded successfully!"))
-        .catch((err) => setToastMessage(err?.message || "PDF export failed."))
-      return
-    }
-
+    if (!backendExport || reportPending || pngExporting) return
+    const cleanName = (datasetName || "DataNarrator").replace(/\.[^/.]+$/, "")
+    const { primary, secondary, donutColors } = palette
+    const exportData = { ...backendExport, palette: { primary, secondary, series: donutColors } }
+    setIsExporting(true)
     try {
-      const cleanName = (datasetName || "Customer_Retention_Cohort").replace(/\.[^/.]+$/, "")
-      const dateStr = new Date().toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })
-      
-      const textCommands = [
-        "BT",
-        "/F1 22 Tf",
-        "50 730 Td",
-        "(DataNarrator - Visual Storyboard Report) Tj",
-        "/F2 10 Tf",
-        "0 -24 Td",
-        `(${`Dataset: ${cleanName}  |  Generated: ${dateStr}`.replace(/[()\\]/g, "")}) Tj`,
-        "0 -32 Td",
-        "/F1 13 Tf",
-        "(1. KEY PERFORMANCE INDICATORS) Tj",
-        "/F2 10 Tf",
-        "0 -18 Td",
-        "(  * Monthly Revenue: $184,200 (+8.6% Growth)) Tj",
-        "0 -16 Td",
-        "(  * Biggest Drop Month: Month 3 (76%) - Critical Drop) Tj",
-        "0 -16 Td",
-        "(  * Most Loyal Plan: Enterprise (91%) - Highest Loyalty) Tj",
-        "0 -16 Td",
-        "(  * Average Customer Spend: $4,650 (+12.4% MoM)) Tj",
-        "0 -28 Td",
-        "/F1 13 Tf",
-        "(2. EXECUTIVE STORYLINE & FINDINGS) Tj",
-        "/F2 10 Tf",
-        "0 -18 Td",
-        "(  Step 1: When Users Leave - Cohort retention drops at Month 3 (-24%), stabilizing at 64%.) Tj",
-        "0 -16 Td",
-        "(  Step 2: Which Plans Stay - Enterprise subscribers exhibit 91% retention; Pro tier retains 78%.) Tj",
-        "0 -16 Td",
-        "(  Step 3: Why They Cancel - Pricing represents 44% of departures, followed by missing features (28%).) Tj",
-        "0 -16 Td",
-        "(  Step 4: Typical Order Size - Customers average $142 per order; Enterprise averages $1,280/mo.) Tj",
-        "0 -26 Td",
-        "/F1 11 Tf",
-        "(3. ACTIONABLE TAKEAWAY) Tj",
-        "/F2 10 Tf",
-        "0 -16 Td",
-        "(  Introduce account pause or lighter budget tier to retain budget-sensitive subscribers.) Tj",
-        "ET"
-      ].join("\n")
-
-      const streamLength = new TextEncoder().encode(textCommands).length
-
-      let pdf = "%PDF-1.4\n"
-      const offsets: number[] = []
-
-      function addObj(content: string) {
-        offsets.push(new TextEncoder().encode(pdf).length)
-        pdf += content + "\n"
-      }
-
-      addObj("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj")
-      addObj("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj")
-      addObj("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj")
-      addObj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj")
-      addObj("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj")
-      addObj(`6 0 obj\n<< /Length ${streamLength} >>\nstream\n${textCommands}\nendstream\nendobj`)
-
-      const xrefOffset = new TextEncoder().encode(pdf).length
-      pdf += "xref\n0 7\n0000000000 65535 f \n"
-      for (let i = 0; i < offsets.length; i++) {
-        pdf += String(offsets[i]).padStart(10, "0") + " 00000 n \n"
-      }
-      pdf += `trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`
-
-      const blob = new Blob([pdf], { type: "application/pdf" })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `${cleanName}-report.pdf`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-
-      setToastMessage("PDF report downloaded successfully!")
-    } catch (err) {
-      console.error("PDF export error:", err)
-      // Fallback to window.print()
-      try {
-        window.print()
-      } catch (e) {
-        console.error(e)
-      }
-    }
-  }
-
-  // PNG Export: renders dashboard visual summary to an offscreen canvas and downloads PNG
-  const handleExportPNG = (e?: React.MouseEvent) => {
-    e?.stopPropagation()
-    setExportOpen(false)
-
-    // Backend chart image: POST /analysis/export/png
-    if (backendExport) {
-      const cleanName = (datasetName || "DataNarrator").replace(/\.[^/.]+$/, "")
-      analysisApi
-        .exportPng(backendExport.sessionId, backendExport.chartId, backendExport.visualizationType, `${cleanName}-chart.png`)
-        .then(() => setToastMessage("PNG image downloaded successfully!"))
-        .catch((err) => setToastMessage(err?.message || "PNG export failed."))
-      return
-    }
-
-    try {
-      const cleanName = (datasetName || "Customer_Retention_Cohort").replace(/\.[^/.]+$/, "")
-      const dateStr = new Date().toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })
-      
-      const canvas = document.createElement("canvas")
-      canvas.width = 1600
-      canvas.height = 1050
-      const ctx = canvas.getContext("2d")
-      if (!ctx) return
-
-      // 1. Outer background
-      ctx.fillStyle = "#f8fafc"
-      ctx.fillRect(0, 0, 1600, 1050)
-
-      // 2. Card background
-      ctx.fillStyle = "#ffffff"
-      if (ctx.roundRect) {
-        ctx.roundRect(40, 40, 1520, 970, 24)
-        ctx.fill()
-      } else {
-        ctx.fillRect(40, 40, 1520, 970)
-      }
-
-      // 3. Header title
-      ctx.fillStyle = "#0f172a"
-      ctx.font = "bold 32px sans-serif"
-      ctx.fillText("DataNarrator - Visual Storyboard Report", 80, 105)
-
-      ctx.fillStyle = "#64748b"
-      ctx.font = "15px sans-serif"
-      ctx.fillText(`Dataset: ${cleanName} • Exported on ${dateStr}`, 80, 140)
-
-      // 4. Accent line
-      const grad = ctx.createLinearGradient(80, 165, 1520, 165)
-      grad.addColorStop(0, "#4a7ff7")
-      grad.addColorStop(1, "#8b5cf6")
-      ctx.fillStyle = grad
-      if (ctx.roundRect) {
-        ctx.roundRect(80, 165, 1440, 5, 2.5)
-        ctx.fill()
-      } else {
-        ctx.fillRect(80, 165, 1440, 5)
-      }
-
-      // 5. KPI Boxes
-      const kpis = [
-        { label: "Active Cohort MRR", val: "$184,200", change: "+8.6% Growth" },
-        { label: "Day-90 Churn Cliff", val: "Month 3 (76%)", change: "Critical Drop" },
-        { label: "Top Tier Retention", val: "Enterprise (91%)", change: "Highest Loyalty" },
-        { label: "Average Customer Spend", val: "$4,650", change: "+12.4% MoM" },
-      ]
-
-      kpis.forEach((kpi, idx) => {
-        const x = 80 + idx * 365
-        ctx.fillStyle = "#f8fafc"
-        ctx.strokeStyle = "#e2e8f0"
-        ctx.lineWidth = 1.5
-        if (ctx.roundRect) {
-          ctx.roundRect(x, 195, 340, 105, 16)
-          ctx.fill()
-          ctx.stroke()
-        } else {
-          ctx.fillRect(x, 195, 340, 105)
-        }
-        ctx.fillStyle = "#64748b"
-        ctx.font = "13px sans-serif"
-        ctx.fillText(kpi.label, x + 20, 230)
-        ctx.fillStyle = "#0f172a"
-        ctx.font = "bold 26px sans-serif"
-        ctx.fillText(kpi.val, x + 20, 268)
-        ctx.fillStyle = "#4a7ff7"
-        ctx.font = "bold 13px sans-serif"
-        ctx.fillText(kpi.change, x + 20, 292)
-      })
-
-      // 6. Findings Box
-      ctx.fillStyle = "#f8fafc"
-      ctx.strokeStyle = "#e2e8f0"
-      ctx.lineWidth = 1.5
-      if (ctx.roundRect) {
-        ctx.roundRect(80, 325, 1440, 640, 18)
-        ctx.fill()
-        ctx.stroke()
-      } else {
-        ctx.fillRect(80, 325, 1440, 640)
-      }
-
-      ctx.fillStyle = "#0f172a"
-      ctx.font = "bold 22px sans-serif"
-      ctx.fillText("Key Analytical Findings & Plain English Storyline", 115, 375)
-
-      const findings = [
-        { num: "1", title: "When Users Leave", text: "Cohort retention experiences its steepest drop at Month 3 (-24%), then stabilizes at 64% indefinitely." },
-        { num: "2", title: "Which Plans Stay", text: "Enterprise subscribers exhibit world-class 91% retention, while Pro tier retains 78% of active users." },
-        { num: "3", title: "Why They Cancel", text: "Pricing and budget sensitivity account for 44% of churn explanations, followed by missing features (28%)." },
-        { num: "4", title: "Typical Order Size", text: "Customers spend an average of $142 per order, with Enterprise contracts averaging $1,280 monthly." },
-      ]
-
-      findings.forEach((item, i) => {
-        const y = 430 + i * 90
-        ctx.fillStyle = "#e0e7ff"
-        if (ctx.roundRect) {
-          ctx.roundRect(115, y - 22, 28, 28, 8)
-          ctx.fill()
-        } else {
-          ctx.fillRect(115, y - 22, 28, 28)
-        }
-        ctx.fillStyle = "#4338ca"
-        ctx.font = "bold 14px sans-serif"
-        ctx.fillText(item.num, 124, y - 3)
-
-        ctx.fillStyle = "#0f172a"
-        ctx.font = "bold 16px sans-serif"
-        ctx.fillText(item.title, 155, y - 3)
-
-        ctx.fillStyle = "#475569"
-        ctx.font = "14px sans-serif"
-        ctx.fillText(item.text, 155, y + 22)
-      })
-
-      // Takeaway
-      ctx.fillStyle = "#eff6ff"
-      ctx.strokeStyle = "#bfdbfe"
-      ctx.lineWidth = 1
-      if (ctx.roundRect) {
-        ctx.roundRect(115, 805, 1370, 70, 12)
-        ctx.fill()
-        ctx.stroke()
-      } else {
-        ctx.fillRect(115, 805, 1370, 70)
-      }
-      ctx.fillStyle = "#1e40af"
-      ctx.font = "bold 15px sans-serif"
-      ctx.fillText("Recommended Action:", 140, 846)
-      ctx.fillStyle = "#1e3a8a"
-      ctx.font = "14px sans-serif"
-      ctx.fillText("Introduce an account pause option or a lighter budget tier to retain budget-sensitive subscribers.", 310, 846)
-
-      // Download PNG
-      const dataUrl = canvas.toDataURL("image/png")
-      const a = document.createElement("a")
-      a.href = dataUrl
-      a.download = `${cleanName}-storyboard.png`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-
-      setToastMessage("PNG image downloaded successfully!")
-    } catch (err) {
-      console.error("PNG export error:", err)
+      await analysisApi.exportPdf(exportData, cleanName + "-report.pdf")
+      setToastMessage("PDF downloaded successfully.")
+    } catch (error) {
+      setToastMessage(error instanceof Error ? error.message : "Export failed.")
+    } finally {
+      setIsExporting(false)
     }
   }
 
@@ -407,10 +162,11 @@ function TopNavigation({
           }}
           aria-expanded={exportOpen}
           aria-haspopup="true"
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] text-white text-xs font-semibold shadow-sm cursor-pointer transition-all active:scale-[0.98]"
+          disabled={!backendExport || isExporting || pngExporting}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] text-white text-xs font-semibold shadow-sm cursor-pointer transition-all active:scale-[0.98] disabled:opacity-50"
         >
           <Download className="size-3.5" />
-          <span>Export</span>
+          <span>{isExporting || pngExporting ? "Exporting…" : "Export"}</span>
           <ChevronDown className={`size-3.5 transition-transform duration-200 ${exportOpen ? "rotate-180" : ""}`} />
         </button>
 
@@ -430,7 +186,8 @@ function TopNavigation({
             <button
               type="button"
               role="menuitem"
-              onClick={handleExportPDF}
+              disabled={reportPending}
+              onClick={exportPdf}
               className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-slate-50 dark:hover:bg-zinc-800/80 cursor-pointer transition-colors group"
             >
               <div className="flex items-center gap-2.5">
@@ -442,7 +199,7 @@ function TopNavigation({
                     PDF Document
                   </div>
                   <div className="text-[11px] text-slate-400 dark:text-zinc-500">
-                    Direct download ready report
+                    {reportPending ? "Waiting for the explanation" : "Full Storyboard report"}
                   </div>
                 </div>
               </div>
@@ -455,7 +212,11 @@ function TopNavigation({
             <button
               type="button"
               role="menuitem"
-              onClick={handleExportPNG}
+              disabled={pngExporting}
+              onClick={() => {
+                setExportOpen(false)
+                onDownloadCharts()
+              }}
               className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-slate-50 dark:hover:bg-zinc-800/80 cursor-pointer transition-colors group mt-1"
             >
               <div className="flex items-center gap-2.5">
@@ -464,10 +225,10 @@ function TopNavigation({
                 </div>
                 <div>
                   <div className="text-xs font-semibold text-slate-800 dark:text-zinc-100 group-hover:text-[#4a7ff7] dark:group-hover:text-blue-400 transition-colors">
-                    PNG Image
+                    Download All Charts
                   </div>
                   <div className="text-[11px] text-slate-400 dark:text-zinc-500">
-                    High-resolution visual snapshot
+                    One high-resolution image
                   </div>
                 </div>
               </div>
@@ -529,7 +290,7 @@ function StatsCardsRow({
   palette,
   isLoading,
 }: {
-  metrics: { label: string; value: string; badge: string; isWarm?: boolean }[]
+  metrics: MetricCard[]
   palette?: ChartPalette
   isLoading?: boolean
 }) {
@@ -556,17 +317,19 @@ function StatsCardsRow({
     )
   }
 
+  if (metrics.length === 0) return null
+
   return (
     <div className={`grid gap-3 mb-5 ${
-      metrics.length === 4
+      metrics.length >= 4
         ? "grid-cols-2 md:grid-cols-4"
-        : metrics.length === 2
-        ? "grid-cols-2"
-        : "grid-cols-1 sm:grid-cols-3"
+        : metrics.length === 3
+        ? "grid-cols-1 sm:grid-cols-3"
+        : metrics.length === 2 ? "grid-cols-2" : "grid-cols-1"
     }`}>
-      {metrics.map((m) => (
+      {metrics.map((m, index) => (
         <div
-          key={m.label}
+          key={index}
           style={m.isWarm ? { borderColor: `${sColor}55` } : undefined}
           className={`rounded-2xl border p-3.5 shadow-2xs transition-all ${
             m.isWarm
@@ -574,8 +337,8 @@ function StatsCardsRow({
               : "border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900"
           }`}
         >
-          <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[11px] font-semibold text-slate-400 dark:text-zinc-500 truncate">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
+            <span className="min-w-0 break-words text-[11px] font-semibold text-slate-400 dark:text-zinc-500">
               {simplifyMetricLabel(m.label)}
             </span>
             <span
@@ -651,6 +414,13 @@ export const COMPATIBLE_CHARTS_BY_ANALYSIS: Record<string, CompatibleChartOption
       icon: Sliders,
       badge: "Minimalist",
       ruleDescription: "Slender stems with focal endpoint markers reducing visual ink while highlighting benchmarks.",
+    },
+    {
+      id: "stacked",
+      title: "Proportional Bar",
+      icon: BarChart3,
+      badge: "Share",
+      ruleDescription: "Shows each category?s percentage contribution to the total.",
     },
   ],
   desc_freq: [
@@ -798,200 +568,226 @@ function LineAreaGraphic({
   isStep,
   points,
   palette,
+  interval,
+  measureLabel,
+  view,
+  onViewChange,
 }: {
   isArea: boolean
   isStep?: boolean
   points?: TrendPoint[]
   palette?: ChartPalette
+  interval?: string
+  measureLabel?: string
+  view?: ChartWindow
+  onViewChange?: (view: ChartWindow) => void
 }) {
+  const gradientId = React.useId()
+  const clipId = React.useId()
+  const [inspectedIndex, setInspectedIndex] = useState<number | null>(null)
   const pColor = palette?.primary || "#4a7ff7"
   const sColor = palette?.secondary || "#e99842"
-  const tColor = palette?.textHighlight || "#b86b1c"
   const gradStart = palette?.gradient.start || "#e99842"
   const gradEnd = palette?.gradient.end || "#4a7ff7"
 
-  const defaultPoints: TrendPoint[] = [
-    { x: 40, y: 150, label: "Jan", val: 84, displayVal: "$84K", isPeak: false },
-    { x: 100, y: 125, label: "Feb", val: 92, displayVal: "$92K", isPeak: false },
-    { x: 160, y: 135, label: "Mar", val: 110, displayVal: "$110K", isPeak: false },
-    { x: 220, y: 85, label: "Apr", val: 105, displayVal: "$105K", isPeak: false },
-    { x: 280, y: 100, label: "May", val: 128, displayVal: "$128K", isPeak: false },
-    { x: 340, y: 55, label: "Jun", val: 145, displayVal: "$145K", isPeak: false },
-    { x: 400, y: 70, label: "Jul", val: 162, displayVal: "$162K", isPeak: false },
-    { x: 460, y: 35, label: "Aug", val: 198, displayVal: "$198K", isPeak: true },
-  ]
+  if (!points?.length) return <ChartDataUnavailable />
 
-  const activePoints = points && points.length > 0 ? points : defaultPoints
+  const startX = 50 + 400 * (view?.start ?? 0)
+  const endX = view ? startX + 400 * view.width : 450
+  const startIndex = view ? findPointIndex(points, startX - 1e-8) : 0
+  const endIndex = view ? findPointIndex(points, endX + 1e-8) : points.length
+  const visiblePoints = points.slice(startIndex, endIndex)
+  // Adjacent points let the actual line continue to the edge of the plot.
+  const linePoints = visiblePoints.length ? points.slice(Math.max(0, startIndex - 1), endIndex + 1) : []
+  const toX = (point: TrendPoint) => view ? 50 + (point.x - startX) / view.width : point.x
+  const first = visiblePoints[0]
+  const last = visiblePoints[visiblePoints.length - 1]
+  const zeroY = points[0].zeroY ?? 170
+  const path = linePoints.map((point, index) => {
+    const x = toX(point)
+    if (index === 0) return ["M", x, point.y].join(" ")
+    return isStep ? ["H", x, "V", point.y].join(" ") : ["L", x, point.y].join(" ")
+  }).join(" ")
+  const area = linePoints.length ? [path, "L", toX(linePoints[linePoints.length - 1]), zeroY, "L", toX(linePoints[0]), zeroY, "Z"].join(" ") : ""
+  const markers = visiblePoints.filter((point) => point === first || point === last || point.isPeak || point.isLow)
+  const multipleYears = points[0].label.slice(0, 4) !== points[points.length - 1].label.slice(0, 4)
+  const dateFormat = new Intl.DateTimeFormat(undefined, interval === "yearly"
+    ? { year: "numeric", timeZone: "UTC" }
+    : { month: "short", year: multipleYears || interval === "monthly" ? "numeric" : undefined,
+        day: interval === "monthly" ? undefined : "numeric", timeZone: "UTC" })
+  const ticks: TrendPoint[] = first ? [first] : []
+  for (const point of visiblePoints) {
+    if (toX(point) - toX(ticks[ticks.length - 1]) >= 100 && toX(last) - toX(point) >= 100) ticks.push(point)
+  }
+  if (first !== last && toX(last) - toX(ticks[ticks.length - 1]) >= 75) ticks.push(last)
+  const selected = inspectedIndex !== null && inspectedIndex >= startIndex && inspectedIndex < endIndex
+    ? points[inspectedIndex]
+    : null
 
-  const pathD = activePoints.reduce((acc, p, i) => {
-    if (i === 0) return `M ${p.x} ${p.y}`
-    if (isStep) {
-      return `${acc} H ${p.x} V ${p.y}`
-    }
-    return `${acc} L ${p.x} ${p.y}`
-  }, "")
+  function inspectAtPointer(event: React.PointerEvent<SVGRectElement>) {
+    const matrix = event.currentTarget.getScreenCTM()
+    if (!matrix || !visiblePoints.length) return
+    const local = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse())
+    const dataX = startX + (local.x - 50) * (view?.width ?? 1)
+    const right = findPointIndex(visiblePoints, dataX)
+    const before = visiblePoints[Math.max(0, right - 1)]
+    const after = visiblePoints[right]
+    const closest = after && Math.abs(after.x - dataX) < Math.abs(before.x - dataX) ? right : Math.max(0, right - 1)
+    setInspectedIndex(startIndex + closest)
+  }
 
-  const lastPointX = activePoints[activePoints.length - 1]?.x || 460
-  const firstPointX = activePoints[0]?.x || 40
-  const areaD = `${pathD} L ${lastPointX} 180 L ${firstPointX} 180 Z`
+  function navigatePoint(event: React.KeyboardEvent<SVGSVGElement>) {
+    if (!view || !points?.length || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return
+    event.preventDefault()
+    const direction = event.key === "ArrowRight" ? 1 : -1
+    const next = inspectedIndex === null
+      ? Math.min(startIndex, points.length - 1)
+      : Math.max(0, Math.min(inspectedIndex + direction, points.length - 1))
+    setInspectedIndex(next)
+    const nextView = revealChartPosition(view, (points[next].x - 50) / 400)
+    if (nextView !== view) onViewChange?.(nextView)
+  }
 
   return (
-    <svg viewBox="0 0 500 210" className="w-full h-44 sm:h-48 overflow-visible">
-      <line x1="40" y1="40" x2="460" y2="40" stroke="currentColor" className="text-slate-100 dark:text-zinc-800" strokeWidth="1" strokeDasharray="3 3" />
-      <line x1="40" y1="85" x2="460" y2="85" stroke="currentColor" className="text-slate-100 dark:text-zinc-800" strokeWidth="1" strokeDasharray="3 3" />
-      <line x1="40" y1="130" x2="460" y2="130" stroke="currentColor" className="text-slate-100 dark:text-zinc-800" strokeWidth="1" strokeDasharray="3 3" />
-      <line x1="40" y1="180" x2="460" y2="180" stroke="currentColor" className="text-slate-200 dark:text-zinc-800" strokeWidth="1" />
+    <>
+    <svg role="img" aria-label={measureLabel ? measureLabel + " over time" : "Trend chart"}
+      aria-keyshortcuts={view ? "ArrowLeft ArrowRight" : undefined} tabIndex={view ? 0 : undefined}
+      onKeyDown={view ? navigatePoint : undefined}
+      viewBox="0 0 500 210" className="w-full h-44 sm:h-48 overflow-visible focus-visible:outline-2 focus-visible:outline-purple-500">
+      <defs><clipPath id={clipId}><rect x="50" y="28" width="400" height="150" /></clipPath></defs>
+      {measureLabel && <text x="50" y="16" fontSize="11" className="fill-slate-600 dark:fill-zinc-300">{measureLabel}</text>}
+      {[35, 80, 125, 170].map((y) => (
+        <line key={y} x1="50" y1={y} x2="450" y2={y} stroke="currentColor" className="text-slate-100 dark:text-zinc-800" strokeDasharray="3 3" />
+      ))}
+      <line x1="50" y1={zeroY} x2="450" y2={zeroY} stroke="currentColor" className="text-slate-300 dark:text-zinc-600" />
+      <text x="43" y={zeroY + 3} textAnchor="end" fontSize="9" fill="currentColor">0</text>
+      {markers.filter((point) => (point.isPeak || point.isLow) && point.val !== 0 && Math.abs(point.y - zeroY) >= 12).map((point) => (
+        <text key={point.label} x="43" y={point.y + 3} textAnchor="end" fontSize="9" fill="currentColor">{point.displayVal}</text>
+      ))}
 
       {isArea && (
         <defs>
-          <linearGradient id="areaWarmGrad" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={gradStart} stopOpacity="0.28" />
             <stop offset="100%" stopColor={gradEnd} stopOpacity="0.04" />
           </linearGradient>
         </defs>
       )}
+      <g clipPath={`url(#${clipId})`}>
+        {isArea && <path d={area} fill={"url(#" + gradientId + ")"} />}
+        <path d={path} fill="none" stroke={pColor} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinecap="round" strokeLinejoin="round" />
+      </g>
 
-      {isArea && <path d={areaD} fill="url(#areaWarmGrad)" />}
-
-      <path
-        d={pathD}
-        fill="none"
-        stroke={pColor}
-        strokeWidth="2.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-
-      {activePoints.map((p) => (
-        <g key={p.label}>
-          <circle
-            cx={p.x}
-            cy={p.y}
-            r={p.isPeak ? "6" : "4"}
-            className="fill-white dark:fill-zinc-900"
-            stroke={p.isPeak ? sColor : pColor}
-            strokeWidth={p.isPeak ? "3" : "2.5"}
-          />
-          {p.isPeak && <circle cx={p.x} cy={p.y} r="2.5" fill={sColor} />}
-
-          <text
-            x={p.x}
-            y={p.y - 10}
-            textAnchor="middle"
-            fontSize="9"
-            fill={p.isPeak ? tColor : undefined}
-            className={p.isPeak ? "" : "fill-slate-600 dark:fill-zinc-300"}
-            fontWeight="bold"
-          >
-            {p.displayVal}
-          </text>
-
-          <text
-            x={p.x}
-            y="200"
-            textAnchor="middle"
-            fontSize="10"
-            fill={p.isPeak ? tColor : undefined}
-            className={p.isPeak ? "" : "fill-slate-400 dark:fill-zinc-500"}
-            fontWeight={p.isPeak ? "bold" : "600"}
-          >
-            {p.label}
-          </text>
+      {markers.map((point) => (
+        <g key={point.label}>
+          <title>{point.label + " \u00b7 " + point.displayVal}</title>
+          <circle cx={toX(point)} cy={point.y} r={point.isPeak ? 4 : 3} className="fill-white dark:fill-zinc-900" stroke={point.isPeak ? sColor : pColor} strokeWidth="2" vectorEffect="non-scaling-stroke" />
         </g>
       ))}
+      {ticks.map((point) => (
+        <text key={point.label} x={toX(point)} y="198" textAnchor={first === last ? "middle" : point === first ? "start" : point === last ? "end" : "middle"}
+          fontSize="10" className="fill-slate-500 dark:fill-zinc-400">
+          {point.time === undefined ? point.label : dateFormat.format(point.time)}
+        </text>
+      ))}
+      {selected && (
+        <g pointerEvents="none">
+          <line x1={toX(selected)} x2={toX(selected)} y1="28" y2="178" stroke="currentColor"
+            className="text-slate-400 dark:text-zinc-500" strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />
+          <circle cx={toX(selected)} cy={selected.y} r="4" fill={sColor} />
+        </g>
+      )}
+      {view && <rect x="50" y="28" width="400" height="150" fill="transparent" className="cursor-crosshair"
+        onPointerEnter={(event) => {
+          if (event.pointerType === "touch") return
+          event.currentTarget.ownerSVGElement?.focus()
+          inspectAtPointer(event)
+        }}
+        onPointerMove={(event) => { if (event.pointerType !== "touch") inspectAtPointer(event) }}
+        onPointerDown={(event) => {
+          event.currentTarget.ownerSVGElement?.focus()
+          inspectAtPointer(event)
+        }} />}
     </svg>
+    {view && <p className="min-h-5 text-center text-xs text-slate-600 dark:text-zinc-300">
+      {visiblePoints.length === 0 ? "No observations in this range." : selected
+        ? [interval && interval !== "daily" ? "Period starting " + selected.label : selected.label, measureLabel, String(selected.val)].filter(Boolean).join(" · ")
+        : "Hover, tap, or use the Left and Right arrow keys to inspect a value."}
+    </p>}
+    </>
   )
 }
 
-// 4.2 Horizontal or Vertical Bar Chart Graphic
+function ChartDataUnavailable() {
+  return <p className="text-xs text-slate-500 dark:text-zinc-400">No valid data to display for this chart.</p>
+}
+
 function BarGraphic({
   isHorizontal,
+  isLollipop = false,
   bars,
   palette,
 }: {
   isHorizontal: boolean
+  isLollipop?: boolean
   bars?: BarItem[]
   palette?: ChartPalette
 }) {
-  const pColor = palette?.primary || "#4a7ff7"
-  const sColor = palette?.secondary || "#e99842"
-  const tColor = palette?.textHighlight || "#b86b1c"
+  if (!bars?.length) return <ChartDataUnavailable />
 
-  const defaultBars: BarItem[] = [
-    { name: "Group A", val: 82, displayVal: "82%", isWarm: true },
-    { name: "Group B", val: 64, displayVal: "64%", isWarm: false },
-    { name: "Group C", val: 45, displayVal: "45%", isWarm: false },
-    { name: "Group D", val: 32, displayVal: "32%", isWarm: false },
-  ]
-
-  const activeBars = bars && bars.length > 0 ? bars : defaultBars
+  const primary = palette?.primary || "#4a7ff7"
+  const secondary = palette?.secondary || "#e99842"
+  const min = Math.min(0, ...bars.map((bar) => bar.val))
+  const max = Math.max(0, ...bars.map((bar) => bar.val))
+  const position = (value: number) => max === min ? 0 : (value - min) / (max - min)
+  const zero = position(0)
 
   if (isHorizontal) {
     return (
       <div className="w-full max-w-lg space-y-2 py-1">
-        {activeBars.map((b) => (
-          <div key={b.name} className="text-xs">
-            <div className="flex justify-between font-semibold text-slate-700 dark:text-zinc-300 mb-1.5">
-              <span>{b.name}</span>
-              <span
-                className="font-mono font-bold"
-                style={{ color: b.isWarm ? sColor : pColor }}
-              >
-                {b.displayVal}
-              </span>
+        {bars.map((bar) => {
+          const end = position(bar.val)
+          return (
+            <div key={bar.name} title={bar.name + ": " + bar.val} className="text-xs">
+              <div className="mb-1 flex justify-between gap-3 font-semibold text-slate-700 dark:text-zinc-300">
+                <span className="min-w-0 truncate">{bar.name}</span><span className="shrink-0 font-mono">{bar.displayVal}</span>
+              </div>
+              <div className="relative h-3 rounded-full bg-slate-100 dark:bg-zinc-800">
+                <div className="absolute inset-y-0 rounded-full" style={{ left: Math.min(zero, end) * 100 + "%", width: Math.abs(end - zero) * 100 + "%", backgroundColor: bar.isWarm ? secondary : primary }} />
+                <div aria-label="Zero baseline" className="absolute inset-y-0 border-l border-slate-500" style={{ left: zero * 100 + "%" }} />
+              </div>
             </div>
-            <div className="h-3 w-full bg-slate-100 dark:bg-zinc-800 rounded-full overflow-hidden">
-              <div
-                className="h-full rounded-full transition-all duration-300"
-                style={{
-                  width: `${Math.min(100, Math.max(10, b.val))}%`,
-                  backgroundColor: b.isWarm ? sColor : pColor,
-                }}
-              />
-            </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
     )
   }
 
+  const baseline = 164 - zero * 130
+  const slot = 390 / bars.length
+  const labelLimit = bars.length >= 5 ? 10 : 16
   return (
     <svg viewBox="0 0 460 210" className="w-full h-44 sm:h-48 overflow-visible">
-      <line x1="30" y1="165" x2="430" y2="165" stroke="currentColor" className="text-slate-200 dark:text-zinc-800" strokeWidth="1" />
-      {activeBars.map((b, idx) => {
-        const x = 50 + idx * 95
-        const h = Math.min(130, Math.max(20, (b.val / 100) * 140))
-        const y = 165 - h
+      <line x1="35" y1={baseline} x2="425" y2={baseline} stroke="currentColor" className="text-slate-400 dark:text-zinc-500" />
+      <text x="29" y={baseline + 3} textAnchor="end" fontSize="9" fill="currentColor">0</text>
+      {bars.map((bar, index) => {
+        const x = 35 + (index + 0.5) * slot
+        const y = 164 - position(bar.val) * 130
+        const color = bar.isWarm ? secondary : primary
         return (
-          <g key={b.name}>
-            <rect
-              x={x}
-              y={y}
-              width="44"
-              height={h}
-              rx="6"
-              fill={b.isWarm ? sColor : pColor}
-            />
-            <text
-              x={x + 22}
-              y={y - 8}
-              textAnchor="middle"
-              fontSize="10"
-              fill={b.isWarm ? tColor : pColor}
-              fontWeight="bold"
-            >
-              {b.displayVal}
-            </text>
-            <text
-              x={x + 22}
-              y="185"
-              textAnchor="middle"
-              fontSize="10"
-              fill="currentColor"
-              className="text-slate-500 dark:text-zinc-400 truncate"
-              fontWeight="600"
-            >
-              {b.name.length > 12 ? b.name.slice(0, 11) + "…" : b.name}
+          <g key={bar.name}>
+            <title>{bar.name + ": " + bar.val}</title>
+            {isLollipop ? (
+              <>
+                <line x1={x} x2={x} y1={baseline} y2={y} stroke={color} strokeWidth="2.5" />
+                <circle cx={x} cy={y} r="6" fill={color} />
+              </>
+            ) : (
+              <rect x={x - slot * 0.28} y={Math.min(baseline, y)} width={slot * 0.56} height={Math.abs(baseline - y)} rx="5" fill={color} />
+            )}
+            <text x={x} y={y + (bar.val < 0 ? 14 : -9)} textAnchor="middle" fontSize="10" fontWeight="bold" className="fill-slate-700 dark:fill-zinc-200">{bar.displayVal}</text>
+            <text x={x} y="195" textAnchor="middle" fontSize="10" fontWeight="600" className="fill-slate-500 dark:fill-zinc-400">
+              {bar.name.length > labelLimit ? bar.name.slice(0, labelLimit - 1) + "\u2026" : bar.name}
             </text>
           </g>
         )
@@ -1000,222 +796,70 @@ function BarGraphic({
   )
 }
 
-// 4.3 Donut Chart Graphic with Palette Support
-function DonutGraphic({
+function ProportionGraphic({
+  chart,
   segments,
   palette,
 }: {
+  chart: string
   segments?: DonutSegment[]
   palette?: ChartPalette
 }) {
-  const pColor = palette?.primary || "#4a7ff7"
-  const sColor = palette?.secondary || "#e99842"
-  const tColor = palette?.textHighlight || "#b86b1c"
-  const colors = palette?.donutColors || ["#4a7ff7", "#e99842", "#94a3b8", "#cbd5e1"]
+  if (!segments?.length) return <ChartDataUnavailable />
 
-  const defaultSegments: DonutSegment[] = [
-    { name: "Direct Share", share: 52, color: pColor, isPrimary: true },
-    { name: "Marketplace", share: 28, color: sColor, isWarm: true },
-    { name: "Wholesale", share: 14, color: colors[2] || "#94a3b8" },
-    { name: "Other", share: 6, color: colors[3] || "#cbd5e1" },
-  ]
-
-  const activeSegments = segments && segments.length > 0 ? segments : defaultSegments
-  const primarySegment = activeSegments.find((s) => s.isPrimary) || activeSegments[0]
+  const colors = categoryColors(palette?.donutColors || CHART_PALETTES.warm.donutColors, segments.length)
+  const stacked = chart === "stacked"
+  const donut = chart === "donut"
+  const primaryShare = segments[0].share
+  const formatShare = (share: number) =>
+    share > 0 && share < 0.01 ? "<0.01%" : share.toLocaleString(undefined, { maximumFractionDigits: 2 }) + "%"
+  let offset = 0
 
   return (
-    <div className="flex flex-col sm:flex-row items-center justify-center gap-8 py-3">
-      <svg viewBox="0 0 160 160" className="size-44">
-        <circle cx="80" cy="80" r="54" fill="none" stroke="currentColor" className="text-slate-100 dark:text-zinc-800" strokeWidth="20" />
-        <circle
-          cx="80"
-          cy="80"
-          r="54"
-          fill="none"
-          stroke={pColor}
-          strokeWidth="20"
-          strokeDasharray="210 340"
-          strokeDashoffset="0"
-          strokeLinecap="round"
-        />
-        <circle
-          cx="80"
-          cy="80"
-          r="54"
-          fill="none"
-          stroke={sColor}
-          strokeWidth="20"
-          strokeDasharray="95 340"
-          strokeDashoffset="-215"
-          strokeLinecap="round"
-        />
-        <text x="80" y="83" textAnchor="middle" fontSize="16" fontWeight="bold" fill="currentColor" className="fill-slate-800 dark:fill-zinc-100">
-          {primarySegment.share}%
-        </text>
-        <text x="80" y="96" textAnchor="middle" fontSize="8" fill={tColor} fontWeight="bold">
-          PRIMARY SHARE
-        </text>
-      </svg>
+    <div className={"flex w-full items-center justify-center gap-4 py-3 " + (stacked ? "flex-col" : "flex-col sm:flex-row")}>
+      {stacked ? (
+        <div className="flex h-5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
+          {segments.map((segment, index) => (
+            <div key={index} title={segment.name + " " + formatShare(segment.share)} style={{ flex: "0 0 " + segment.share + "%", backgroundColor: colors[index % colors.length] }} />
+          ))}
+        </div>
+      ) : (
+        <svg viewBox="0 0 160 160" className="size-40 shrink-0">
+          {segments.map((segment, index) => {
+            const start = offset
+            offset += segment.share
+            const color = colors[index % colors.length]
+            if (segment.share === 0) return null
+            if (donut || segment.share === 100) {
+              return (
+                <circle key={index} cx="80" cy="80" r="54" pathLength="100"
+                  fill={donut ? "none" : color} stroke={donut ? color : undefined} strokeWidth="20"
+                  strokeDasharray={segment.share + " " + (100 - segment.share)}
+                  strokeDashoffset={-start} transform="rotate(-90 80 80)">
+                  <title>{segment.name + " \u00b7 " + formatShare(segment.share)}</title>
+                </circle>
+              )
+            }
 
-      <div className="space-y-3 text-xs">
-        {activeSegments.map((seg, idx) => {
-          const sliceColor = colors[idx % colors.length] || seg.color
-          return (
-            <div key={seg.name} className="flex items-center gap-2.5">
-              <span
-                className="size-3 rounded-full shrink-0"
-                style={{ backgroundColor: sliceColor }}
-              />
-              <span className="font-semibold text-slate-700 dark:text-zinc-200">
-                {seg.name} ({seg.share}%)
-              </span>
-            </div>
-          )
-        })}
-      </div>
+            const startAngle = start * Math.PI / 50 - Math.PI / 2
+            const endAngle = offset * Math.PI / 50 - Math.PI / 2
+            const path = ["M", 80, 80, "L", 80 + 65 * Math.cos(startAngle), 80 + 65 * Math.sin(startAngle),
+              "A", 65, 65, 0, segment.share > 50 ? 1 : 0, 1,
+              80 + 65 * Math.cos(endAngle), 80 + 65 * Math.sin(endAngle), "Z"].join(" ")
+            return <path key={index} d={path} fill={color}><title>{segment.name + " \u00b7 " + formatShare(segment.share)}</title></path>
+          })}
+          {donut && <text x="80" y="85" textAnchor="middle" fontSize="16" fontWeight="bold" className="fill-slate-800 dark:fill-zinc-100">{formatShare(primaryShare)}</text>}
+        </svg>
+      )}
+      <ul className="max-h-36 space-y-2 overflow-y-auto text-xs">
+        {segments.map((segment, index) => (
+          <li key={index} className="flex items-center gap-2 font-semibold text-slate-700 dark:text-zinc-200">
+            <span className="size-3 shrink-0 rounded-full" style={{ backgroundColor: colors[index % colors.length] }} />
+            {segment.name} ({formatShare(segment.share)})
+          </li>
+        ))}
+      </ul>
     </div>
-  )
-}
-
-// 4.3.1 Pie Chart Graphic
-function PieGraphic({
-  segments,
-  palette,
-}: {
-  segments?: DonutSegment[]
-  palette?: ChartPalette
-}) {
-  const colors = palette?.donutColors || ["#4a7ff7", "#e99842", "#94a3b8", "#cbd5e1"]
-
-  const defaultSegments: DonutSegment[] = [
-    { name: "Direct Share", share: 52, color: colors[0], isPrimary: true },
-    { name: "Marketplace", share: 28, color: colors[1], isWarm: true },
-    { name: "Wholesale", share: 14, color: colors[2] || "#94a3b8" },
-    { name: "Other", share: 6, color: colors[3] || "#cbd5e1" },
-  ]
-
-  const activeSegments = segments && segments.length > 0 ? segments : defaultSegments
-  let cumulativePercent = 0
-
-  return (
-    <div className="flex flex-col sm:flex-row items-center justify-center gap-8 py-3">
-      <svg viewBox="0 0 180 180" className="size-40 drop-shadow-xs overflow-visible">
-        {activeSegments.map((seg, idx) => {
-          const sliceColor = colors[idx % colors.length] || seg.color
-          const sharePercent = seg.share / 100
-          const startAngle = (cumulativePercent * 360 - 90) * (Math.PI / 180)
-          cumulativePercent += sharePercent
-          const endAngle = (cumulativePercent * 360 - 90) * (Math.PI / 180)
-
-          const r = 70
-          const cx = 90
-          const cy = 90
-
-          const x1 = cx + r * Math.cos(startAngle)
-          const y1 = cy + r * Math.sin(startAngle)
-          const x2 = cx + r * Math.cos(endAngle)
-          const y2 = cy + r * Math.sin(endAngle)
-          const largeArc = sharePercent > 0.5 ? 1 : 0
-
-          const pathD = `M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`
-
-          return (
-            <path
-              key={seg.name}
-              d={pathD}
-              fill={sliceColor}
-              stroke="currentColor"
-              strokeWidth="2"
-              className="text-white dark:text-zinc-900 transition-all duration-200 hover:opacity-90 cursor-pointer"
-            />
-          )
-        })}
-      </svg>
-
-      <div className="space-y-3 text-xs">
-        {activeSegments.map((seg, idx) => {
-          const sliceColor = colors[idx % colors.length] || seg.color
-          return (
-            <div key={seg.name} className="flex items-center gap-2.5">
-              <span
-                className="size-3 rounded-full shrink-0 shadow-2xs"
-                style={{ backgroundColor: sliceColor }}
-              />
-              <span className="font-semibold text-slate-700 dark:text-zinc-200">
-                {seg.name} ({seg.share}%)
-              </span>
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
-// 4.3.2 Lollipop Chart Graphic
-function LollipopGraphic({
-  bars,
-  palette,
-}: {
-  bars?: BarItem[]
-  palette?: ChartPalette
-}) {
-  const pColor = palette?.primary || "#4a7ff7"
-  const sColor = palette?.secondary || "#e99842"
-  const tColor = palette?.textHighlight || "#b86b1c"
-
-  const defaultBars: BarItem[] = [
-    { name: "Group A", val: 82, displayVal: "82%", isWarm: true },
-    { name: "Group B", val: 64, displayVal: "64%", isWarm: false },
-    { name: "Group C", val: 45, displayVal: "45%", isWarm: false },
-    { name: "Group D", val: 32, displayVal: "32%", isWarm: false },
-  ]
-  const activeBars = bars && bars.length > 0 ? bars : defaultBars
-
-  return (
-    <svg viewBox="0 0 460 210" className="w-full h-44 sm:h-48 overflow-visible">
-      <line x1="30" y1="165" x2="430" y2="165" stroke="currentColor" className="text-slate-200 dark:text-zinc-800" strokeWidth="1" />
-      {activeBars.map((b, idx) => {
-        const x = 60 + idx * 105
-        const h = Math.min(130, Math.max(25, (b.val / 100) * 140))
-        const y = 165 - h
-        return (
-          <g key={b.name}>
-            <line
-              x1={x}
-              y1="165"
-              x2={x}
-              y2={y}
-              stroke={b.isWarm ? sColor : pColor}
-              strokeWidth="2.5"
-            />
-            <circle cx={x} cy={y} r="9" fill={b.isWarm ? sColor : pColor} />
-            <circle cx={x} cy={y} r="4" fill="currentColor" className="text-white dark:text-zinc-900" />
-            <text
-              x={x}
-              y={y - 12}
-              textAnchor="middle"
-              fontSize="10"
-              fill={b.isWarm ? tColor : pColor}
-              fontWeight="bold"
-            >
-              {b.displayVal}
-            </text>
-            <text
-              x={x}
-              y="185"
-              textAnchor="middle"
-              fontSize="10"
-              fill="currentColor"
-              className="text-slate-500 dark:text-zinc-400"
-              fontWeight="600"
-            >
-              {b.name.length > 12 ? b.name.slice(0, 11) + "…" : b.name}
-            </text>
-          </g>
-        )
-      })}
-    </svg>
   )
 }
 
@@ -1224,214 +868,275 @@ function ScatterGraphic({
   isBubble,
   palette,
   data,
+  view,
 }: {
   isBubble?: boolean
   palette?: ChartPalette
-  data?: ScatterPoint[]
+  data?: ScatterChartData
+  view?: ChartWindow
 }) {
-  const pColor = palette?.primary || "#4a7ff7"
-  const sColor = palette?.secondary || "#e99842"
-  const tColor = palette?.textHighlight || "#b86b1c"
+  const [selectedPoint, setSelectedPoint] = useState<ScatterChartData["points"][number] | null>(null)
+  if (!data?.points?.length || (isBubble && !data.sizeColumn)) {
+    return <p className="px-4 text-center text-xs text-slate-500 dark:text-zinc-400">No valid observations to display.</p>
+  }
 
-  // Real data (0-100 scaled) mapped into the SVG plotting area
-  const dataPoints: { x: number; y: number; r: number; label: string; isWarm?: boolean }[] | null =
-    data && data.length > 0
-      ? data.map((p, i) => ({
-          x: 55 + (p.x / 100) * 355,
-          y: 160 - (p.y / 100) * 130,
-          r: 6 + (i % 5) * 2,
-          label: p.name,
-        }))
-      : null
+  const primary = palette?.primary || "#4a7ff7"
+  const accent = palette?.secondary || "#e99842"
+  const { points, xColumn, yColumn, sizeColumn } = data
+  const left = 66
+  const right = 425
+  const top = 25
+  const bottom = 163
 
-  const points = dataPoints || [
-    { x: 65, y: 145, r: 7, label: "P1" },
-    { x: 110, y: 130, r: 10, label: "P2" },
-    { x: 155, y: 110, r: 8, label: "P3" },
-    { x: 200, y: 95, r: 13, label: "P4" },
-    { x: 250, y: 80, r: 9, label: "P5" },
-    { x: 300, y: 65, r: 15, isWarm: true, label: "Key Peak" },
-    { x: 350, y: 48, r: 11, label: "P7" },
-    { x: 395, y: 35, r: 8, label: "P8" },
-  ]
+  let minX = points[0].x
+  let maxX = minX
+  let minY = points[0].y
+  let maxY = minY
+  let maxSize = 0
+  for (const point of points) {
+    minX = Math.min(minX, point.x)
+    maxX = Math.max(maxX, point.x)
+    minY = Math.min(minY, point.y)
+    maxY = Math.max(maxY, point.y)
+    maxSize = Math.max(maxSize, point.size ?? 0)
+  }
+
+  let fittedStart: number | undefined
+  let fittedEnd: number | undefined
+  if (!isBubble && data.trendline) {
+    const { slope, intercept } = data.trendline
+    const start = slope * minX + intercept
+    const end = slope * maxX + intercept
+    if (Number.isFinite(start) && Number.isFinite(end)) {
+      fittedStart = start
+      fittedEnd = end
+      minY = Math.min(minY, start, end)
+      maxY = Math.max(maxY, start, end)
+    }
+  }
+
+  const viewMin = view && view.start > 0 ? minX + (maxX - minX) * view.start : minX
+  const viewMax = view && view.start + view.width < 1 ? minX + (maxX - minX) * (view.start + view.width) : maxX
+  const visiblePoints = view ? points.filter((point) => point.x >= viewMin && point.x <= viewMax) : points
+  const toX = (value: number) => viewMin === viewMax ? (left + right) / 2 : left + (value - viewMin) / (viewMax - viewMin) * (right - left)
+  const toY = (value: number) => minY === maxY ? (top + bottom) / 2 : bottom - (value - minY) / (maxY - minY) * (bottom - top)
+  const xTicks = viewMin === viewMax ? [viewMin] : [viewMin, viewMin / 2 + viewMax / 2, viewMax]
+  const yTicks = minY === maxY ? [minY] : [minY, minY / 2 + maxY / 2, maxY]
+  const pointRadius = visiblePoints.length >= 2000 ? 1.3 : visiblePoints.length >= 300 ? 2.5 : 4.5
+  const pointOpacity = visiblePoints.length >= 2000 ? 0.24 : visiblePoints.length >= 300 ? 0.48 : 0.85
+  const label = isBubble ? `Bubble chart of ${xColumn} and ${yColumn}, sized by ${sizeColumn}` : `Scatter plot of ${xColumn} and ${yColumn}`
+  const selected = selectedPoint && selectedPoint.x >= viewMin && selectedPoint.x <= viewMax ? selectedPoint : null
 
   return (
-    <svg viewBox="0 0 460 210" className="w-full h-44 sm:h-48 overflow-visible">
-      {/* Background grid */}
-      <line x1="40" y1="170" x2="420" y2="170" stroke="currentColor" className="text-slate-200 dark:text-zinc-800" strokeWidth="1" />
-      <line x1="40" y1="20" x2="40" y2="170" stroke="currentColor" className="text-slate-200 dark:text-zinc-800" strokeWidth="1" />
+    <>
+    <svg role="img" aria-label={label} viewBox="0 0 460 210" className="h-44 w-full text-slate-600 dark:text-zinc-300 sm:h-48">
+      <path d="M 48 12 V 178 H 445" fill="none" stroke="currentColor" className="text-slate-300 dark:text-zinc-600" />
+      {visiblePoints.map((point, index) => {
+        const size = point.size ?? 0
+        // Circle area is proportional to size, so the radius uses its square root.
+        const radius = isBubble ? (maxSize > 0 ? 14 * Math.sqrt(size / maxSize) : 0) : pointRadius
+        if (radius === 0) return null
 
-      {/* Regression / Trend direction line */}
-      <line
-        x1="55"
-        y1="155"
-        x2="410"
-        y2="30"
-        stroke={sColor}
-        strokeWidth="2.5"
-        strokeDasharray="5 5"
-      />
-
-      {/* Scatter points and bubbles */}
-      {points.map((p, i) => (
-        <g key={i}>
-          <circle
-            cx={p.x}
-            cy={p.y}
-            r={isBubble ? p.r : 5.5}
-            fill={p.isWarm ? sColor : pColor}
-            fillOpacity={isBubble ? 0.75 : 0.9}
-            stroke="currentColor"
-            className="text-white dark:text-zinc-900"
-            strokeWidth={1.5}
-          />
-          {p.isWarm && (
-            <text
-              x={p.x}
-              y={p.y - (isBubble ? p.r + 5 : 10)}
-              textAnchor="middle"
-              fontSize="9"
-              fill={tColor}
-              fontWeight="bold"
-            >
-              Peak Correlation (r = 0.89)
-            </text>
-          )}
-        </g>
+        return (
+          <circle key={index} cx={toX(point.x)} cy={toY(point.y)} r={radius} fill={primary} fillOpacity={isBubble ? 0.7 : pointOpacity}
+            onClick={view ? () => setSelectedPoint(point) : undefined}>
+            <title>{`${xColumn}: ${point.x}\n${yColumn}: ${point.y}${isBubble ? `\n${sizeColumn}: ${size}` : ""}`}</title>
+          </circle>
+        )
+      })}
+      {fittedStart !== undefined && fittedEnd !== undefined && data.trendline && (
+        <line x1={toX(viewMin)} x2={toX(viewMax)}
+          y1={toY(data.trendline.slope * viewMin + data.trendline.intercept)} y2={toY(data.trendline.slope * viewMax + data.trendline.intercept)}
+          stroke={accent} strokeWidth="2" strokeDasharray="5 5" vectorEffect="non-scaling-stroke" pointerEvents="none" />
+      )}
+      {xTicks.map((value) => (
+        <text key={value} x={toX(value)} y="190" textAnchor="middle" fontSize="9" fill="currentColor">{chartNumberLabel(value)}</text>
       ))}
+      {yTicks.map((value) => (
+        <text key={value} x="44" y={toY(value) + 3} textAnchor="end" fontSize="9" fill="currentColor">{chartNumberLabel(value)}</text>
+      ))}
+      <text x="248" y="205" textAnchor="middle" fontSize="11" fontWeight="600" fill="currentColor">{xColumn}</text>
+      <text x="13" y="95" transform="rotate(-90 13 95)" textAnchor="middle" fontSize="11" fontWeight="600" fill="currentColor">{yColumn}</text>
+      {isBubble && (
+        <text x="248" y={maxSize === 0 ? 99 : 13} textAnchor="middle" fontSize="9" fill="currentColor">
+          {maxSize === 0 ? `All valid ${sizeColumn} values are zero.` : `Bubble area: ${sizeColumn} (zero sizes are invisible)`}
+        </text>
+      )}
+    </svg>
+    {view && <p className="min-h-5 text-center text-xs text-slate-600 dark:text-zinc-300">
+      {visiblePoints.length === 0 ? "No observations in this range." : selected
+        ? `${xColumn}: ${selected.x} · ${yColumn}: ${selected.y}`
+        : "Hover or tap a point to inspect its values."}
+    </p>}
+    </>
+  )
+}
 
-      <text x="230" y="195" textAnchor="middle" fontSize="10" fill="currentColor" className="text-slate-400 dark:text-zinc-500" fontWeight="600">
-        Primary Independent Metric (X Axis)
-      </text>
+// 4.4 Distribution chart graphics
+function chartNumberLabel(value: number): string {
+  // Keep axis labels compact. The tooltips show the exact backend values.
+  return String(Number(value.toPrecision(5)))
+}
+
+function HistogramGraphic({ histogram, palette }: { histogram: HistogramData; palette?: ChartPalette }) {
+  const { column, bins } = histogram
+  const left = 48
+  const right = 436
+  const top = 16
+  const bottom = 125
+  const firstBoundary = bins[0].start
+  const lastBoundary = bins[bins.length - 1].end
+  const boundaries = [firstBoundary, ...bins.map((bin) => bin.end)]
+  const maxCount = Math.max(1, ...bins.map((bin) => bin.count))
+  const totalCount = bins.reduce((total, bin) => total + bin.count, 0)
+  const toX = (value: number) => left + (value - firstBoundary) / (lastBoundary - firstBoundary) * (right - left)
+  const primary = palette?.primary || "#4a7ff7"
+
+  return (
+    <svg role="img" aria-label={`Histogram of ${column}, ${totalCount} observations`} viewBox="0 0 460 174" className="h-44 w-full text-slate-600 dark:text-zinc-300 sm:h-48">
+      <path d={`M ${left} ${top} V ${bottom} H ${right}`} fill="none" stroke="currentColor" className="text-slate-300 dark:text-zinc-600" />
+      <text x="13" y="72" transform="rotate(-90 13 72)" textAnchor="middle" fontSize="10" fill="currentColor">Frequency</text>
+      <text x={left - 5} y={top + 3} textAnchor="end" fontSize="9" fill="currentColor">{maxCount}</text>
+      <text x={left - 5} y={bottom + 3} textAnchor="end" fontSize="9" fill="currentColor">0</text>
+      {bins.map((bin, index) => {
+        const x = toX(bin.start)
+        const height = bin.count / maxCount * (bottom - top)
+        const width = toX(bin.end) - x
+        return (
+          <g key={`${bin.start}-${bin.end}`}>
+            <title>{`[${bin.start}, ${bin.end}${index === bins.length - 1 ? "]" : ")"}: ${bin.count} observations`}</title>
+            <rect x={x} y={bottom - height} width={width} height={height} fill={primary} fillOpacity="0.75" stroke={primary} strokeWidth="0.5" />
+            <text x={x + width / 2} y={bottom - height - 3} textAnchor="middle" fontSize="9" fill="currentColor">{bin.count}</text>
+          </g>
+        )
+      })}
+      {boundaries.map((value, index) => (
+        <text key={index} x={toX(value)} y={138 + (index % 2) * 10} textAnchor="middle" fontSize="8" fill="currentColor">
+          {chartNumberLabel(value)}
+        </text>
+      ))}
+      <text x="242" y="168" textAnchor="middle" fontSize="11" fontWeight="600" fill="currentColor">{column}</text>
     </svg>
   )
 }
 
-// 4.4 Box Plot, Histogram, and Density Curve Graphic
-function BoxPlotGraphic({
-  isBox,
-  isDensity,
-  data,
-  histogramBars,
-  palette,
-}: {
-  isBox: boolean
-  isDensity?: boolean
-  data?: BoxPlotData
-  histogramBars?: number[]
-  palette?: ChartPalette
-}) {
-  const pColor = palette?.primary || "#4a7ff7"
-  const sColor = palette?.secondary || "#e99842"
-  const tColor = palette?.textHighlight || "#b86b1c"
-
-  const defaultData: BoxPlotData = {
-    min: 45,
-    q1: 112,
-    median: 138,
-    q3: 176,
-    max: 270,
-    outlierValue: 395,
-    outlierLabel: "Outlier Value",
-    unit: "$",
+function BoxPlotGraphic({ box, palette }: { box: BoxPlotData; palette?: ChartPalette }) {
+  const primary = palette?.primary || "#4a7ff7"
+  const accent = palette?.secondary || "#e99842"
+  const label = box.category ? `${box.column} (${box.category})` : box.column
+  let minimum = box.minimum
+  let maximum = box.maximum
+  for (const outlier of box.outliers) {
+    minimum = Math.min(minimum, outlier)
+    maximum = Math.max(maximum, outlier)
   }
-
-  const activeData = data || defaultData
-
-  if (isDensity) {
-    const curveD = "M 40 155 C 110 155, 150 40, 230 40 C 310 40, 350 155, 420 155"
-    const fillD = `${curveD} L 420 160 L 40 160 Z`
-    return (
-      <svg viewBox="0 0 460 195" className="w-full h-44 sm:h-48 overflow-visible">
-        <defs>
-          <linearGradient id="densityGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={pColor} stopOpacity="0.28" />
-            <stop offset="100%" stopColor={pColor} stopOpacity="0.03" />
-          </linearGradient>
-        </defs>
-        <line x1="30" y1="160" x2="430" y2="160" stroke="currentColor" className="text-slate-200 dark:text-zinc-800" strokeWidth="1" />
-        <path d={fillD} fill="url(#densityGrad)" />
-        <path d={curveD} fill="none" stroke={pColor} strokeWidth="2.5" strokeLinecap="round" />
-        <line x1="230" y1="40" x2="230" y2="160" stroke={sColor} strokeWidth="2" strokeDasharray="3 3" />
-        <circle cx="230" cy="40" r="4.5" fill={sColor} stroke="currentColor" className="text-white dark:text-zinc-900" strokeWidth="1.5" />
-        <text x="230" y="28" textAnchor="middle" fontSize="10" fill={tColor} fontWeight="bold">Mode / Density Peak</text>
-        <text x="230" y="180" textAnchor="middle" fontSize="10" fill="currentColor" className="text-slate-500 dark:text-zinc-400" fontWeight="600">Continuous Probability Density Curve</text>
-      </svg>
-    )
-  }
-
-  if (isBox) {
-    return (
-      <svg viewBox="0 0 440 170" className="w-full h-44 sm:h-48">
-        <line x1="50" y1="80" x2="360" y2="80" stroke="currentColor" className="text-slate-300 dark:text-zinc-600" strokeWidth="1.5" strokeDasharray="4 4" />
-        <line x1="50" y1="62" x2="50" y2="98" stroke="currentColor" className="text-slate-400 dark:text-zinc-500" strokeWidth="2.5" />
-        <line x1="360" y1="62" x2="360" y2="98" stroke="currentColor" className="text-slate-400 dark:text-zinc-500" strokeWidth="2.5" />
-
-        <rect
-          x="130"
-          y="52"
-          width="150"
-          height="56"
-          rx="6"
-          fill={pColor}
-          fillOpacity="0.08"
-          stroke={pColor}
-          strokeWidth="2"
-        />
-
-        {/* Median indicator */}
-        <line x1="195" y1="52" x2="195" y2="108" stroke={sColor} strokeWidth="3.5" />
-
-        {/* Outlier point */}
-        <circle cx="395" cy="80" r="5" fill={sColor} stroke="currentColor" className="text-white dark:text-zinc-900" strokeWidth="1.5" />
-        <text x="395" y="65" textAnchor="middle" fontSize="9" fill={tColor} fontWeight="bold">
-          {activeData.outlierLabel}
-        </text>
-
-        <text x="50" y="125" textAnchor="middle" fontSize="10" fill="currentColor" className="text-slate-500 dark:text-zinc-400" fontWeight="600">
-          Min ({activeData.unit}{activeData.min})
-        </text>
-        <text x="130" y="125" textAnchor="middle" fontSize="10" fill="currentColor" className="text-slate-500 dark:text-zinc-400" fontWeight="600">
-          Q1 ({activeData.unit}{activeData.q1})
-        </text>
-        <text x="195" y="125" textAnchor="middle" fontSize="10" fill={tColor} fontWeight="bold">
-          Median ({activeData.unit}{activeData.median})
-        </text>
-        <text x="280" y="125" textAnchor="middle" fontSize="10" fill="currentColor" className="text-slate-500 dark:text-zinc-400" fontWeight="600">
-          Q3 ({activeData.unit}{activeData.q3})
-        </text>
-        <text x="360" y="125" textAnchor="middle" fontSize="10" fill="currentColor" className="text-slate-500 dark:text-zinc-400" fontWeight="600">
-          Upper Fence ({activeData.unit}{activeData.max})
-        </text>
-      </svg>
-    )
-  }
-
-  const bars = histogramBars || [14, 28, 68, 92, 80, 44, 20, 8]
+  const toX = (value: number) => minimum === maximum ? 230 : 40 + (value - minimum) / (maximum - minimum) * 380
+  const values = [
+    { label: "Lower whisker", value: box.minimum },
+    { label: "Q1", value: box.q1 },
+    { label: "Median", value: box.median },
+    { label: "Q3", value: box.q3 },
+    { label: "Upper whisker", value: box.maximum },
+  ]
 
   return (
-    <svg viewBox="0 0 420 180" className="w-full h-44 sm:h-48">
-      <line x1="30" y1="150" x2="390" y2="150" stroke="currentColor" className="text-slate-200 dark:text-zinc-800" strokeWidth="1" />
-      {bars.map((v, i) => {
-        const x = 45 + i * 42
-        const h = v * 1.25
-        const y = 150 - h
-        const isCenter = i === 3
-        return (
-          <rect
-            key={i}
-            x={x}
-            y={y}
-            width="34"
-            height={h}
-            rx="4"
-            fill={isCenter ? sColor : pColor}
-            fillOpacity={isCenter ? 1 : 0.75}
-          />
-        )
-      })}
+    <svg role="img" aria-label={`Box plot of ${label}, ${box.outliers.length} outliers`} viewBox="0 0 460 174" className="h-44 w-full text-slate-600 dark:text-zinc-300 sm:h-48">
+      <text x="230" y="25" textAnchor="middle" fontSize="11" fontWeight="600" fill="currentColor">{label}</text>
+      <line x1={toX(box.minimum)} x2={toX(box.maximum)} y1="77" y2="77" stroke="currentColor" strokeDasharray="4 4" />
+      {[box.minimum, box.maximum].map((value, index) => (
+        <line key={index} x1={toX(value)} x2={toX(value)} y1="61" y2="93" stroke="currentColor" strokeWidth="2" />
+      ))}
+      <rect x={toX(box.q1)} y="52" width={toX(box.q3) - toX(box.q1)} height="50" rx="5" fill={primary} fillOpacity="0.12" stroke={primary} strokeWidth="2" />
+      <line x1={toX(box.median)} x2={toX(box.median)} y1="52" y2="102" stroke={accent} strokeWidth="3.5" />
+      {box.outliers.map((value, index) => (
+        <circle key={index} cx={toX(value)} cy="77" r="4" fill={accent}>
+          <title>{`Outlier: ${value}`}</title>
+        </circle>
+      ))}
+      {values.map(({ label, value }, index) => (
+        <text key={label} x={54 + index * 88} y="130" textAnchor="middle" fontSize="10" fill="currentColor">
+          <title>{`${label}: ${value}`}</title>
+          {label}
+          <tspan x={54 + index * 88} dy="14" fontWeight="600">{chartNumberLabel(value)}</tspan>
+        </text>
+      ))}
+      <text x="230" y="164" textAnchor="middle" fontSize="9" fill="currentColor">{box.outliers.length} outliers</text>
     </svg>
   )
+}
+
+function DensityCurveGraphic({ curve, palette }: { curve: DensityCurveData; palette?: ChartPalette }) {
+  const { column, data } = curve
+  const left = 48
+  const right = 436
+  const top = 16
+  const bottom = 132
+  const minX = data[0].x
+  const maxX = data[data.length - 1].x
+  const maxDensity = Math.max(...data.map((point) => point.density))
+  const primary = palette?.primary || "#4a7ff7"
+
+  if (minX === maxX || maxDensity <= 0) {
+    return <p className="p-4 text-center text-xs text-slate-500 dark:text-zinc-400">A density curve is unavailable for {column}.</p>
+  }
+
+  const points = data.map(({ x, density }) => {
+    const plotX = left + (x - minX) / (maxX - minX) * (right - left)
+    const plotY = bottom - density / maxDensity * (bottom - top)
+    return `${plotX},${plotY}`
+  }).join(" ")
+
+  return (
+    <svg role="img" aria-label={`Density curve of ${column}`} viewBox="0 0 460 174" className="h-44 w-full text-slate-600 dark:text-zinc-300 sm:h-48">
+      <path d={`M ${left} ${top} V ${bottom} H ${right}`} fill="none" stroke="currentColor" className="text-slate-300 dark:text-zinc-600" />
+      <polygon points={`${left},${bottom} ${points} ${right},${bottom}`} fill={primary} fillOpacity="0.18" />
+      <polyline points={points} fill="none" stroke={primary} strokeWidth="2.5" strokeLinejoin="round" />
+      {data.map(({ x, density }) => {
+        const plotX = left + (x - minX) / (maxX - minX) * (right - left)
+        return (
+          <circle key={x} cx={plotX} cy={bottom - density / maxDensity * (bottom - top)} r="4" fill="transparent">
+            <title>{`${column}: ${x} · Estimated density: ${density}`}</title>
+          </circle>
+        )
+      })}
+      <text x="13" y="74" transform="rotate(-90 13 74)" textAnchor="middle" fontSize="10" fill="currentColor">Density</text>
+      <text x={left - 5} y={top + 3} textAnchor="end" fontSize="8" fill="currentColor">{chartNumberLabel(maxDensity)}</text>
+      <text x={left - 5} y={bottom + 3} textAnchor="end" fontSize="9" fill="currentColor">0</text>
+      <text x={left} y="146" textAnchor="middle" fontSize="9" fill="currentColor">{chartNumberLabel(minX)}</text>
+      <text x={right} y="146" textAnchor="middle" fontSize="9" fill="currentColor">{chartNumberLabel(maxX)}</text>
+      <text x="242" y="168" textAnchor="middle" fontSize="11" fontWeight="600" fill="currentColor">{column}</text>
+    </svg>
+  )
+}
+
+function DistributionCharts({
+  activeChartId,
+  storyConfig,
+  palette,
+}: {
+  activeChartId: string
+  storyConfig: ReturnType<typeof getDashboardStory>
+  palette?: ChartPalette
+}) {
+  const histograms = storyConfig.histograms?.filter((histogram) => histogram.bins.length > 0) || []
+  const boxes = storyConfig.boxPlots || []
+  const curves = storyConfig.densityCurves?.filter((curve) => curve.data.length >= 2) || []
+
+  let charts: React.ReactNode[] = []
+  let emptyMessage = "No valid numeric data to display."
+  if (activeChartId === "histogram") {
+    charts = histograms.map((histogram) => <HistogramGraphic key={histogram.column} histogram={histogram} palette={palette} />)
+  } else if (activeChartId === "box") {
+    charts = boxes.map((box) => <BoxPlotGraphic key={`${box.column}-${box.category ?? ""}`} box={box} palette={palette} />)
+  } else if (activeChartId === "density") {
+    charts = curves.map((curve) => <DensityCurveGraphic key={curve.column} curve={curve} palette={palette} />)
+    emptyMessage = "A density curve needs at least two different numeric values."
+  }
+
+  if (!charts.length) {
+    return <p className="px-4 text-center text-xs text-slate-500 dark:text-zinc-400">{emptyMessage}</p>
+  }
+  return <div className="h-full w-full overflow-y-auto">{charts}</div>
 }
 
 // 4.0 Standalone Compact Chart Canvas
@@ -1440,59 +1145,109 @@ function ChartCanvas({
   activeChartId,
   storyConfig,
   palette,
+  view,
+  onViewChange,
 }: {
   analysisTypeId: string
   activeChartId: string
   storyConfig: ReturnType<typeof getDashboardStory>
   palette?: ChartPalette
+  view?: ChartWindow
+  onViewChange?: (view: ChartWindow) => void
 }) {
   return (
-    <div className="flex items-center justify-center h-44 sm:h-48 w-full overflow-hidden">
+    <div className="flex flex-col items-center justify-center min-h-44 w-full">
       {analysisTypeId === "trend" && (
         <LineAreaGraphic
           isArea={activeChartId === "area"}
           isStep={activeChartId === "stepline"}
           points={storyConfig.trendData}
           palette={palette}
+          interval={storyConfig.trendInterval}
+          measureLabel={storyConfig.trendMeasureLabel}
+          view={view}
+          onViewChange={onViewChange}
         />
       )}
 
-      {analysisTypeId === "comparison" && (
-        activeChartId === "lollipop" ? (
-          <LollipopGraphic bars={storyConfig.barData} palette={palette} />
-        ) : (
-          <BarGraphic
-            isHorizontal={activeChartId === "horizontal_bar"}
-            bars={storyConfig.barData}
-            palette={palette}
-          />
-        )
+      {(activeChartId === "stacked" || activeChartId === "pie" || activeChartId === "donut") && (
+        <ProportionGraphic chart={activeChartId} segments={storyConfig.donutData} palette={palette} />
       )}
 
-      {analysisTypeId === "desc_freq" && (
-        activeChartId === "pie" ? (
-          <PieGraphic segments={storyConfig.donutData} palette={palette} />
-        ) : activeChartId === "bar" ? (
-          <BarGraphic isHorizontal={false} bars={storyConfig.barData} palette={palette} />
-        ) : (
-          <DonutGraphic segments={storyConfig.donutData} palette={palette} />
-        )
-      )}
-
-      {analysisTypeId === "desc_numeric" && (
-        <BoxPlotGraphic
-          isBox={activeChartId === "box"}
-          isDensity={activeChartId === "density"}
-          data={storyConfig.boxPlotData}
-          histogramBars={storyConfig.histogramBars}
+      {((analysisTypeId === "comparison" && activeChartId !== "stacked") || activeChartId === "bar") && (
+        <BarGraphic
+          isHorizontal={activeChartId === "horizontal_bar"}
+          isLollipop={activeChartId === "lollipop"}
+          bars={storyConfig.barData}
           palette={palette}
         />
       )}
 
-      {analysisTypeId === "correlation" && (
-        <ScatterGraphic isBubble={activeChartId === "bubble"} palette={palette} data={storyConfig.scatterData} />
+      {analysisTypeId === "desc_numeric" && (
+        <DistributionCharts activeChartId={activeChartId} storyConfig={storyConfig} palette={palette} />
       )}
+
+      {analysisTypeId === "correlation" && (
+        <ScatterGraphic isBubble={activeChartId === "bubble"} palette={palette} data={storyConfig.scatterData} view={view} />
+      )}
+      {["vertical_bar", "horizontal_bar", "lollipop", "bar"].includes(activeChartId) &&
+        (storyConfig.barCategoryCount ?? 0) > (storyConfig.barData?.length ?? 0) && (
+          <p className="mt-2 text-xs text-slate-500 dark:text-zinc-400">
+            Showing {storyConfig.barData?.length} of {storyConfig.barCategoryCount} categories by highest value.
+          </p>
+        )}
     </div>
+  )
+}
+
+function ExpandedChartView(props: React.ComponentProps<typeof ChartCanvas>) {
+  const [view, setView] = useState(FULL_CHART_WINDOW)
+  const { storyConfig, analysisTypeId, activeChartId } = props
+  const trend = analysisTypeId === "trend" ? storyConfig.trendData : undefined
+  const scatter = activeChartId === "scatter" ? storyConfig.scatterData?.points : undefined
+  const count = trend?.length ?? scatter?.length ?? 0
+  const canPan = count > 2 && (trend ? trend[0].x !== trend[count - 1].x : !!scatter?.some((point) => point.x !== scatter[0].x))
+  const bars = ["vertical_bar", "horizontal_bar", "lollipop", "bar"].includes(activeChartId) ? storyConfig.barData : undefined
+  const minimumWidth = Math.max(1 / 2048, 2 / Math.max(count, 2))
+  const controlStyle = "rounded-md border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 dark:border-zinc-600 dark:hover:bg-zinc-700"
+
+  return (
+    <>
+      {canPan && (
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <button type="button" className={controlStyle} disabled={view.width <= minimumWidth}
+            onClick={() => setView((current) => zoomChartWindow(current, 0.5, minimumWidth))}>Zoom In</button>
+          <button type="button" className={controlStyle} disabled={view.width === 1}
+            onClick={() => setView((current) => zoomChartWindow(current, 2, minimumWidth))}>Zoom Out</button>
+          <button type="button" className={controlStyle} disabled={view.width === 1}
+            onClick={() => setView(FULL_CHART_WINDOW)}>Reset Zoom</button>
+          {view.width < 1 && (
+            <label className="flex min-w-36 flex-1 items-center gap-2 text-xs text-slate-600 dark:text-zinc-300">
+              Pan horizontally
+              <input className="min-w-16 flex-1 accent-purple-600" type="range" min={0} max={1000}
+                value={Math.round(1000 * view.start / (1 - view.width))}
+                onChange={(event) => setView(moveChartWindow(view, event.target.valueAsNumber / 1000 * (1 - view.width)))} />
+            </label>
+          )}
+        </div>
+      )}
+      <div className="[&_.max-w-lg]:max-w-none [&_svg]:h-auto! [&_svg]:max-h-[60vh] [&_svg.size-40]:w-[min(65vw,320px)]">
+        <ChartCanvas {...props} view={trend || scatter ? view : undefined} onViewChange={trend ? setView : undefined} />
+      </div>
+      {!!bars?.length && (
+        <details className="mt-3 border-t border-slate-200 pt-2 text-sm dark:border-zinc-700">
+          <summary className="cursor-pointer font-medium">View category values</summary>
+          <dl className="mt-2 space-y-1">
+            {bars.map((bar) => (
+              <div key={bar.name} className="flex justify-between gap-4">
+                <dt className="min-w-0 break-words">{bar.name}</dt>
+                <dd className="shrink-0 font-mono">{bar.val}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+    </>
   )
 }
 
@@ -1587,6 +1342,7 @@ function FormattedNarrativeText({ text }: { text: string }) {
 // 5. Plain-Language Story & What The Data Means
 interface StoryStage {
   id: string
+  goalId?: string
   stepNumber: string
   stageLabel: string
   title: string
@@ -1774,8 +1530,6 @@ function inferStageMeta(text: string, idx: number, confirmedCols?: string[]): {
 
 function getPipelineStoryData(
   datasetName?: string,
-  multiGoalStories?: Array<{ goal: QuickGoalExample; story: ReturnType<typeof getDashboardStory> }>,
-  synergyMessage?: string,
   takeawayMessage?: string,
   insights?: any[],
   confirmedColumns?: string[],
@@ -1791,6 +1545,7 @@ function getPipelineStoryData(
         const fallbackMeta = inferStageMeta(item.takeaway || item.finding || "", idx, confirmedColumns)
         stages.push({
           id: `insight-${idx}`,
+          goalId: item.goal_id,
           stepNumber: String(idx + 1).padStart(2, "0"),
           stageLabel: item.stageLabel || item.stage_label || item.label || fallbackMeta.stageLabel,
           title: item.title || fallbackMeta.title,
@@ -1830,30 +1585,16 @@ function getPipelineStoryData(
       accentColor: "amber",
       takeaway: chartExplanation,
     })
-  } else if (multiGoalStories && multiGoalStories.length >= 2) {
-    multiGoalStories.forEach((item, idx) => {
-      stages.push({
-        id: `goal-${idx}`,
-        stepNumber: String(idx + 1).padStart(2, "0"),
-        stageLabel: `GOAL ${idx + 1}`,
-        title: item.goal.label.trim(),
-        highlightMetric: item.story.metrics[0]?.value || `Result #${idx + 1}`,
-        highlightSub: item.goal.columns.slice(0, 2).join(" & "),
-        iconType: "activity",
-        accentColor: colors[idx % colors.length],
-        takeaway: item.story.insights[0] || "Key patterns observed across your selected columns.",
-      })
-    })
   }
 
-  const defaultBottomLine = "Your dataset demonstrates clear, consistent patterns across the verified analytical dimensions."
-  const defaultAction = "Review key areas and baseline distributions to prioritize ongoing data-backed decisions."
+  const defaultBottomLine = "No explanation is available for this analysis yet."
+  const defaultAction = "Review the calculated results in the charts and cards."
 
   return {
     title: "What Your Data Reveals",
     subtitle: "Clear insights to help you understand your results.",
     stages,
-    bottomLine: synergyMessage || takeawayMessage || defaultBottomLine,
+    bottomLine: takeawayMessage || defaultBottomLine,
     actionRecommendation: actionRecommendation || defaultAction,
   }
 }
@@ -1884,8 +1625,6 @@ function InsightsBox({
   takeawayMessage,
   insights,
   confirmedColumns,
-  multiGoalStories,
-  synergyMessage,
   actionRecommendation,
   isLoading,
   explanationSource,
@@ -1895,8 +1634,6 @@ function InsightsBox({
   takeawayMessage?: string
   insights: (string | any)[]
   confirmedColumns?: string[]
-  multiGoalStories?: Array<{ goal: QuickGoalExample; story: ReturnType<typeof getDashboardStory> }>
-  synergyMessage?: string
   actionRecommendation?: string
   isLoading?: boolean
   explanationSource?: string
@@ -1948,8 +1685,6 @@ function InsightsBox({
 
   const story = getPipelineStoryData(
     datasetName,
-    multiGoalStories,
-    synergyMessage,
     takeawayMessage,
     insights,
     confirmedColumns,
@@ -2166,9 +1901,9 @@ export function StoryDashboard({
   onBack: () => void
   onNewProject?: () => void
 }) {
-  const compatibleList =
-    COMPATIBLE_CHARTS_BY_ANALYSIS[analysisTypeId] ||
-    COMPATIBLE_CHARTS_BY_ANALYSIS.trend
+  const compatibleList = (
+    COMPATIBLE_CHARTS_BY_ANALYSIS[analysisTypeId] || COMPATIBLE_CHARTS_BY_ANALYSIS.trend
+  ).filter((option) => option.id !== "stacked")
 
   const initialChartId =
     selectedChartId && compatibleList.some((c) => c.id === selectedChartId)
@@ -2208,15 +1943,33 @@ export function StoryDashboard({
   const [backendError, setBackendError] = useState<string | null>(null)
   const [isInsightsLoading, setIsInsightsLoading] = useState(false)
   const [extraVisualizations, setExtraVisualizations] = useState<Record<string, any>>({})
+  const [densityErrors, setDensityErrors] = useState<Record<string, string | null>>({})
   const [runCounter, setRunCounter] = useState(0)
+  const [trendOverride, setTrendOverride] = useState<{ scope: string; intervals: Record<string, string> }>({ scope: "", intervals: {} })
+  const [isRegrouping, setIsRegrouping] = useState(false)
+  const [expandedChartKey, setExpandedChartKey] = useState<string | null>(null)
+  const [pngExporting, setPngExporting] = useState<string | null>(null)
+  const [pngError, setPngError] = useState("")
+  const pngRequest = React.useRef(false)
+  const expandedDialog = useRef<HTMLDialogElement>(null)
+  const analysisScope = JSON.stringify([backendId, analysisTypeId, confirmedColumns, selectedGoals])
+  const trendIntervals = trendOverride.scope === analysisScope ? trendOverride.intervals : undefined
+  const previousScope = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (expandedChartKey && !expandedDialog.current?.open) expandedDialog.current?.showModal()
+  }, [expandedChartKey])
 
   // Track active session and abort controller to prevent duplicate AI requests and stale results
   const activeSessionIdRef = useRef<number | null>(null)
   const abortControllerRef = useRef<AbortController | null>(null)
+  const chartRequests = useRef<Record<string, symbol>>({})
 
   useEffect(() => {
     if (!backendId || confirmedColumns.length === 0) return
     let cancelled = false
+    const keepCharts = previousScope.current === analysisScope && activeSessionIdRef.current !== null
+    previousScope.current = analysisScope
 
     // Abort previous in-flight AI insight requests to prevent duplicate requests
     if (abortControllerRef.current) {
@@ -2224,23 +1977,26 @@ export function StoryDashboard({
     }
     const abortCtrl = new AbortController()
     abortControllerRef.current = abortCtrl
-    activeSessionIdRef.current = null
-
-    setBackendStatus("loading")
+    setIsRegrouping(keepCharts)
     setIsInsightsLoading(false)
     setBackendError(null)
-    setBackendResult(null)
-    setExtraVisualizations({})
-    setCardSelections({})
+    if (!keepCharts) {
+      activeSessionIdRef.current = null
+      setBackendStatus("loading")
+      setBackendResult(null)
+      setExtraVisualizations({})
+      setDensityErrors({})
+      setCardSelections({})
+    }
 
     const requested = ANALYSIS_TYPE_MAP[analysisTypeId] || "descriptive"
     analysisApi
-      .execute(backendId, confirmedColumns, requested, selectedGoals, true)
+      .execute(backendId, confirmedColumns, requested, selectedGoals, true, analysisTypeId, trendIntervals)
       .catch((err: any) => {
         // Retry with a type the backend supports for these columns
         const supported: string[] = err instanceof ApiError ? err.data?.supported_analysis_types || [] : []
-        if (supported.length && !supported.includes(requested)) {
-          return analysisApi.execute(backendId, confirmedColumns, supported[0], selectedGoals, true)
+        if (selectedGoals.length === 0 && supported.length && !supported.includes(requested)) {
+          return analysisApi.execute(backendId, confirmedColumns, supported[0], selectedGoals, true, undefined, trendIntervals)
         }
         throw err
       })
@@ -2249,6 +2005,7 @@ export function StoryDashboard({
         // Display charts, KPIs, and statistical results as soon as they are ready
         setBackendResult(result)
         setBackendStatus("done")
+        setIsRegrouping(false)
 
         const sessionId = result?.analysis_session_id
         if (sessionId) {
@@ -2257,13 +2014,7 @@ export function StoryDashboard({
 
           // Generate AI insights asynchronously in background
           analysisApi
-            .generateInsights(
-              sessionId,
-              result.result,
-              result.charts,
-              selectedGoals,
-              abortCtrl.signal
-            )
+            .generateInsights(sessionId, abortCtrl.signal)
             .then((insightsData) => {
               if (cancelled || abortCtrl.signal.aborted) return
               if (activeSessionIdRef.current !== sessionId) return // Prevent stale results
@@ -2293,26 +2044,27 @@ export function StoryDashboard({
         if (cancelled) return
         setBackendError(err?.message || "The analysis could not be completed.")
         setBackendStatus("error")
+        setIsRegrouping(false)
         setIsInsightsLoading(false)
       })
     return () => {
       cancelled = true
       abortCtrl.abort()
+      chartRequests.current = {}
     }
-  }, [backendId, analysisTypeId, confirmedColumns.join("|"), JSON.stringify(selectedGoals), runCounter])
+  }, [analysisScope, trendIntervals, runCounter])
 
   // Helper to map a chart type id to its analytical family
   const getAnalysisTypeForChartId = (chartId: string, fallback: string): string => {
     if (["line", "area", "stepline"].includes(chartId)) return "trend"
-    if (["vertical_bar", "horizontal_bar", "lollipop"].includes(chartId)) return "comparison"
+    if (["vertical_bar", "horizontal_bar", "lollipop", "stacked"].includes(chartId)) return "comparison"
     if (["donut", "pie", "bar"].includes(chartId)) return "desc_freq"
     if (["histogram", "box", "density"].includes(chartId)) return "desc_numeric"
     if (["scatter", "bubble"].includes(chartId)) return "correlation"
     return fallback
   }
 
-  // Final Storyboard purple and pink styling (isolated to storyboard, preserving global defaults)
-  const activePalette = CHART_PALETTES.purple
+  const activePalette = CHART_PALETTES[paletteKey]
 
   // Per-card chart selection state
   const [cardSelections, setCardSelections] = useState<Record<string, string>>({})
@@ -2346,21 +2098,42 @@ export function StoryDashboard({
   }
 
   // Handle switching visualization on any chart card
-  const handleSelectCardChart = (cardKey: string, optionId: string, backendChartId?: number) => {
-    setCardSelections((prev) => ({ ...prev, [cardKey]: optionId }))
+  const handleSelectCardChart = async (card: StoryboardCard, optionId: string) => {
+    const cardKey = card.key
+    const cacheKey = `${cardKey}_${optionId}`
+    const sessionId = backendResult?.analysis_session_id
+    delete chartRequests.current[cardKey]
+    if (densityErrors[cardKey]) setDensityErrors((prev) => ({ ...prev, [cardKey]: null }))
+
+    // The original payload and cached charts can be displayed immediately.
+    if (!card.backendChartId || card.analysisType === "trend" || optionId === card.originalChartId || extraVisualizations[cacheKey]) {
+      setCardSelections((prev) => ({ ...prev, [cardKey]: optionId }))
+      return
+    }
+
     const vizType = CHART_ID_TO_VISUALIZATION[optionId]
-    if (backendResult?.analysis_session_id && backendChartId && vizType) {
-      if (!extraVisualizations[`${cardKey}_${optionId}`]) {
-        analysisApi
-          .visualization(backendResult.analysis_session_id, backendChartId, vizType)
-          .then((res: any) => {
-            setExtraVisualizations((prev) => ({
-              ...prev,
-              [`${cardKey}_${optionId}`]: res.visualization,
-            }))
-          })
-          .catch(() => {})
+    if (!sessionId || !vizType) return
+
+    // A later click on this card takes priority over any earlier response.
+    const requestId = Symbol()
+    chartRequests.current[cardKey] = requestId
+    try {
+      const response: any = await analysisApi.visualization(sessionId, card.backendChartId, vizType)
+      if (chartRequests.current[cardKey] !== requestId || activeSessionIdRef.current !== sessionId) return
+      if (response.visualization?.visualization_type !== vizType) return
+
+      setExtraVisualizations((prev) => ({ ...prev, [cacheKey]: response.visualization }))
+      setCardSelections((prev) => ({ ...prev, [cardKey]: optionId }))
+    } catch (error) {
+      // Keep the current chart and its selected option if generation fails.
+      if (optionId === "density" && chartRequests.current[cardKey] === requestId && activeSessionIdRef.current === sessionId) {
+        const message = error instanceof ApiError && typeof error.data?.details === "string"
+          ? error.data.details
+          : "The density curve could not be generated."
+        setDensityErrors((prev) => ({ ...prev, [cardKey]: message }))
       }
+    } finally {
+      if (chartRequests.current[cardKey] === requestId) delete chartRequests.current[cardKey]
     }
   }
 
@@ -2386,6 +2159,9 @@ export function StoryDashboard({
     analysisType: string
     story: ReturnType<typeof getDashboardStory>
     backendChartId?: number
+    originalChartId?: string
+    trendKey?: string
+    trendOptions?: string[]
   }
 
   // Build the storyboard cards dynamically: from backend charts or goal stories
@@ -2411,11 +2187,11 @@ export function StoryDashboard({
         const activeOptId = cardSelections[cardKey] || defaultOptId
         const cardAnalysisType = getAnalysisTypeForChartId(activeOptId, analysisTypeId)
 
-        const activeViz =
-          extraVisualizations[`${cardKey}_${activeOptId}`] ||
-          (c.selected_visualization === CHART_ID_TO_VISUALIZATION[activeOptId] ? c.visualization : c.visualization)
+        const activeViz = activeOptId === defaultOptId || cardAnalysisType === "trend"
+          ? c.visualization
+          : extraVisualizations[`${cardKey}_${activeOptId}`]
 
-        let cardStory = getDashboardStory(datasetMeta || null, cardAnalysisType, confirmedColumns)
+        let cardStory = getDashboardStory(datasetMeta || null, cardAnalysisType, c.selected_columns ?? confirmedColumns)
         if (activeViz) {
           cardStory = mergeVisualization(cardStory, activeViz)
         }
@@ -2430,11 +2206,16 @@ export function StoryDashboard({
           chartNumber: idx + 1,
           title: c.purpose || `Insight #${idx + 1}`,
           subtitle: c.reason || "Analytical metric breakdown",
-          options: options.length > 0 ? options : compatibleList,
+          options,
           activeChartId: activeOptId,
           analysisType: cardAnalysisType,
           story: cardStory,
           backendChartId: numChartId,
+          originalChartId: defaultOptId,
+          trendKey: c.visualization?.time_interval
+            ? JSON.stringify([c.visualization.x_column, c.visualization.y_column])
+            : undefined,
+          trendOptions: c.visualization?.time_intervals,
         }
       })
     }
@@ -2444,7 +2225,7 @@ export function StoryDashboard({
       return goalStories.map((item, idx) => {
         const cardKey = `goal_${idx}`
         const goalCompatible =
-          COMPATIBLE_CHARTS_BY_ANALYSIS[item.analysisType] || COMPATIBLE_CHARTS_BY_ANALYSIS.trend
+          (COMPATIBLE_CHARTS_BY_ANALYSIS[item.analysisType] || COMPATIBLE_CHARTS_BY_ANALYSIS.trend).filter((option) => option.id !== "stacked")
         const activeChart = cardSelections[cardKey] || goalCompatible[0]?.id || "line"
         const cardAnalysisType = getAnalysisTypeForChartId(activeChart, item.analysisType)
 
@@ -2490,26 +2271,95 @@ export function StoryDashboard({
   ])
 
   // Synergy message for multi-goal demo mode
-  const synergyMessage =
-    !backendResult && activeGoals.length >= 2
-      ? getSynergySummary(datasetMeta?.name, activeGoals[0], activeGoals[1])
-      : undefined
+  const expandedCard = storyboardCards.find((card) => card.key === expandedChartKey)
 
-  // Export configuration wired to the first / active backend chart
-  const firstBackendChart = backendResult?.charts?.[0]
-  const backendExport =
-    backendResult?.analysis_session_id && firstBackendChart
-      ? {
-          sessionId: backendResult.analysis_session_id,
-          chartId:
-            typeof firstBackendChart.chart_id === "number"
-              ? firstBackendChart.chart_id
-              : parseInt(String(firstBackendChart.chart_id).replace(/\D/g, "")) || 1,
-          visualizationType: firstBackendChart.selected_visualization,
-        }
-      : null
+  function renderTrendInterval(card: StoryboardCard) {
+    const { trendKey, trendOptions, story } = card
+    if (!trendKey) return null
+    return (
+      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-zinc-300">
+        Group by
+        <select value={story.trendInterval} disabled={isRegrouping || trendOptions?.length === 1}
+          onChange={(event) => {
+            setTrendOverride({ scope: analysisScope, intervals: { ...trendIntervals, [trendKey]: event.target.value } })
+          }}
+          className="rounded-md border border-slate-200 bg-white px-1.5 py-1 dark:border-zinc-600 dark:bg-zinc-800">
+          {trendOptions?.map((interval) => (
+            <option key={interval} value={interval}>{interval[0].toUpperCase() + interval.slice(1)}</option>
+          ))}
+        </select>
+      </label>
+    )
+  }
 
-  const displayMetrics = storyConfig.metrics
+  const exportCharts = storyboardCards.flatMap((card) => {
+    const visualization = CHART_ID_TO_VISUALIZATION[card.activeChartId]
+    return card.backendChartId && visualization ? [{ chart_id: card.backendChartId, visualization_type: visualization }] : []
+  })
+  const displayedNarrative = getPipelineStoryData(datasetMeta?.name, storyConfig.takeawayMessage, storyConfig.insights,
+    confirmedColumns, storyConfig.chartExplanation, storyConfig.actionRecommendation)
+  const backendExport: StoryboardExport | null = backendResult?.analysis_session_id && exportCharts.length && !isRegrouping
+    ? {
+        analysis_session_id: backendResult.analysis_session_id,
+        record_count: datasetMeta?.rowCount,
+        charts: exportCharts,
+        metrics: (backendResult.result?.goal_results?.length
+          ? buildUnifiedGoalKpis(backendResult.result.goal_results, true)
+          : storyConfig.metrics).map((metric) => ({
+          label: simplifyMetricLabel(metric.label), value: metric.value, badge: simplifyMetricBadge(metric.badge),
+          group: "group" in metric && typeof metric.group === "number" ? metric.group : undefined,
+        })),
+        narrative: {
+          source: storyConfig.explanationSource,
+          summary: displayedNarrative.bottomLine,
+          next_step: displayedNarrative.actionRecommendation,
+          findings: displayedNarrative.stages.map((stage, index) => ({
+            title: stage.title, takeaway: stage.takeaway, meaning: stage.whatItMeans,
+            scope: storyConfig.insights[index]?.highlight_sub,
+            goal_id: stage.goalId,
+          })),
+        },
+      }
+    : null
+
+  async function downloadCharts(card?: StoryboardCard) {
+    if (!backendExport || pngRequest.current) return
+    const charts = card
+      ? backendExport.charts.filter((chart) => chart.chart_id === card.backendChartId)
+      : backendExport.charts
+    if (!charts.length) return
+    const datasetName = (datasetMeta?.name || "DataNarrator").replace(/\.[^/.]+$/, "")
+    const chartName = card?.title || "charts"
+    const fileName = `${datasetName}-${chartName}`.replace(/[^\p{L}\p{N}._-]+/gu, "-").slice(0, 150) + ".png"
+    const { primary, secondary, donutColors } = activePalette
+    pngRequest.current = true
+    setPngExporting(card?.key || "all")
+    setPngError("")
+    try {
+      await analysisApi.exportPng({
+        analysis_session_id: backendExport.analysis_session_id,
+        charts,
+        palette: { primary, secondary, series: donutColors },
+      }, fileName, Boolean(card))
+    } catch (error) {
+      setPngError(error instanceof Error ? `Could not download PNG. ${error.message}` : "Could not download PNG. Please try again.")
+    } finally {
+      pngRequest.current = false
+      setPngExporting(null)
+    }
+  }
+
+  function renderChartDownload(card: StoryboardCard) {
+    const busy = pngExporting === card.key
+    return (
+      <button type="button" title="Download Chart (.png)" aria-label={`Download chart as PNG: ${card.title}`}
+        disabled={!backendExport || !card.backendChartId || pngExporting !== null} aria-busy={busy}
+        onClick={() => downloadCharts(card)}
+        className="shrink-0 rounded-md p-1.5 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-700">
+        {busy ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+      </button>
+    )
+  }
 
   return (
     <div className="w-full rounded-2xl border border-slate-200/80 dark:border-zinc-700 bg-white/85 dark:bg-[#22252c]/90 backdrop-blur-md p-6 sm:p-8 lg:p-9 shadow-sm relative">
@@ -2519,21 +2369,23 @@ export function StoryDashboard({
         onBack={onBack}
         onNewProject={onNewProject}
         backendExport={backendExport}
+        reportPending={isInsightsLoading}
+        pngExporting={pngExporting !== null}
+        onDownloadCharts={() => downloadCharts()}
+        palette={activePalette}
       />
+      {pngError && !expandedCard && <p role="alert" className="mb-3 text-sm text-rose-700 dark:text-rose-300">{pngError}</p>}
 
       <div className="mb-6">
         <h2 className="text-2xl font-bold text-slate-800 dark:text-zinc-100 tracking-tight">
-          {storyboardCards.length >= 2
-            ? storyboardCards.length === 2
-              ? "Dual-Objective Visual Storyboard"
-              : "Multi-Objective Visual Storyboard"
-            : "Automated Visual Storyboard"}
+          Visual Storyboard
         </h2>
         {backendStatus === "loading" && (
           <p className="mt-2 text-sm text-[#7c3aed] font-medium animate-pulse">
             Calculating statistical results and preparing charts...
           </p>
         )}
+        {isRegrouping && <p role="status" className="mt-2 text-sm text-purple-700 dark:text-purple-300">Updating trend grouping…</p>}
         {backendStatus === "error" && (
           <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 text-sm text-rose-700 dark:text-rose-300">
             <span>{backendError}</span>
@@ -2548,9 +2400,8 @@ export function StoryDashboard({
         )}
       </div>
 
-      {/* 1. Dynamic KPI Cards Row (2-4 cards, generated from real analytical calculations) */}
       <StatsCardsRow
-        metrics={displayMetrics}
+        metrics={storyConfig.metrics}
         palette={activePalette}
         isLoading={backendStatus === "loading"}
       />
@@ -2586,6 +2437,14 @@ export function StoryDashboard({
                     </p>
                   </div>
                 </div>
+                <div className="flex items-center gap-1">
+                  {renderChartDownload(card)}
+                  <button type="button" aria-label={`Expand ${card.title}`} title="Expand chart"
+                    onClick={() => setExpandedChartKey(card.key)}
+                    className="shrink-0 rounded-md p-1.5 text-slate-600 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-zinc-700">
+                    <Maximize2 className="size-4" />
+                  </button>
+                </div>
               </div>
 
               {/* Pill-shaped Chart Type Radio Selectors */}
@@ -2603,7 +2462,7 @@ export function StoryDashboard({
                       role="radio"
                       aria-checked={isSelected}
                       onClick={() =>
-                        handleSelectCardChart(card.key, opt.id, (card as any).backendChartId)
+                        handleSelectCardChart(card, opt.id)
                       }
                       style={isSelected ? { backgroundColor: activePalette.primary } : undefined}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
@@ -2628,6 +2487,7 @@ export function StoryDashboard({
                     </button>
                   )
                 })}
+                {card.trendKey && <div className="ml-auto">{renderTrendInterval(card)}</div>}
               </div>
             </div>
 
@@ -2663,10 +2523,48 @@ export function StoryDashboard({
                   palette={activePalette}
                 />
               )}
+              {densityErrors[card.key] && (
+                <p role="status" className="mt-2 text-xs text-slate-600 dark:text-zinc-300">{densityErrors[card.key]}</p>
+              )}
             </div>
           </div>
         ))}
       </div>
+
+      <dialog ref={expandedDialog} onClose={() => setExpandedChartKey(null)} aria-labelledby="expanded-chart-title"
+        className="m-auto max-h-[90vh] w-[94vw] max-w-6xl overflow-auto rounded-2xl border border-slate-200 bg-white p-5 text-slate-800 shadow-xl backdrop:bg-slate-950/60 dark:border-zinc-700 dark:bg-[#22252c] dark:text-zinc-100 sm:p-8">
+        {expandedCard && (
+          <>
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div>
+                <h3 id="expanded-chart-title" className="text-lg font-bold">{expandedCard.title}</h3>
+                <p className="text-sm text-slate-500 dark:text-zinc-400">
+                  {expandedCard.options.find((option) => option.id === expandedCard.activeChartId)?.title}
+                  {expandedCard.story.trendInterval && ` · ${expandedCard.story.trendInterval} grouping`}
+                </p>
+              </div>
+              <div className="flex items-center gap-1">
+                {renderChartDownload(expandedCard)}
+                <button type="button" aria-label="Close expanded chart" onClick={() => expandedDialog.current?.close()}
+                  className="rounded-md p-2 hover:bg-slate-100 dark:hover:bg-zinc-700">
+                  <X className="size-5" />
+                </button>
+              </div>
+            </div>
+            {pngError && <p role="alert" className="mb-3 text-sm text-rose-700 dark:text-rose-300">{pngError}</p>}
+            {expandedCard.trendKey && (
+              <div className="mb-3 flex flex-wrap items-center gap-3">
+                {renderTrendInterval(expandedCard)}
+                {isRegrouping && <span role="status" className="text-xs text-slate-600 dark:text-zinc-300">Updating time grouping…</span>}
+                {backendError && <span role="alert" className="text-xs text-rose-700 dark:text-rose-300">{backendError}</span>}
+              </div>
+            )}
+            <ExpandedChartView key={JSON.stringify([analysisScope, expandedCard.key, expandedCard.activeChartId, expandedCard.story.trendInterval])}
+              analysisTypeId={expandedCard.analysisType} activeChartId={expandedCard.activeChartId}
+              storyConfig={expandedCard.story} palette={activePalette} />
+          </>
+        )}
+      </dialog>
 
       {/* 3. Plain English Explanation, In Simple Words, and Recommended Next Step */}
       <InsightsBox
@@ -2675,8 +2573,6 @@ export function StoryDashboard({
         takeawayMessage={storyConfig.takeawayMessage}
         insights={storyConfig.insights}
         confirmedColumns={confirmedColumns}
-        multiGoalStories={!backendResult && goalStories.length >= 2 ? goalStories : undefined}
-        synergyMessage={synergyMessage}
         actionRecommendation={storyConfig.actionRecommendation}
         isLoading={backendStatus === "loading" || isInsightsLoading}
         explanationSource={storyConfig.explanationSource}

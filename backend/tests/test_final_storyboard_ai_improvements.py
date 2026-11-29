@@ -7,6 +7,7 @@ Verifies:
 4. Accurate source tracking ('AI' vs 'Rule-Based Fallback').
 5. Dynamic insight extraction accepting 1 to 4 insights.
 """
+import json
 import sys
 import os
 
@@ -43,16 +44,13 @@ def test_build_verified_analytical_evidence_comparative_parity():
     }
     evidence = build_verified_analytical_evidence("comparative", ["Category", "Price"], analysis_result)
 
-    assert "Grouping / Categorical Column: Category" in evidence
-    assert "Measure / Value Column: Price" in evidence
-    assert "Average (mean)" in evidence
-    assert "Electronics" in evidence
-    assert "Books" in evidence
-    assert "HIGH PARITY" in evidence
-    # Ensure NO pre-written narrative paragraphs or banned jargon in evidence
-    assert "performance parity" not in evidence.lower()
-    assert "statistically meaningful dominance" not in evidence.lower()
-    assert "maintain balanced operational allocation" not in evidence.lower()
+    group = json.loads(evidence)[0]
+    assert group["columns"] == ["Category", "Price"]
+    assert group["analysis"] == "comparative"
+    assert group["findings"][0]["stage_label"] == "SIMILAR RESULTS"
+    assert "Electronics" in group["findings"][0]["takeaway"]
+    assert "Books" in group["findings"][0]["takeaway"]
+    assert "average Price" in group["findings"][0]["takeaway"]
     print("✓ Passed!")
 
 
@@ -81,13 +79,12 @@ def test_build_verified_analytical_evidence_temporal():
     }
     evidence = build_verified_analytical_evidence("trend", ["Date", "Sales"], analysis_result)
 
-    assert "Timeline Column: Date" in evidence
-    assert "Measure Column: Sales" in evidence
-    assert "2024-01 to 2024-12" in evidence
-    assert "+14.5%" in evidence
-    assert "STRONG UPWARD GROWTH" in evidence
-    # Ensure NO narrative template paragraphs
-    assert "Across the observed timeline" not in evidence
+    group = json.loads(evidence)[0]
+    assert group["columns"] == ["Date", "Sales"]
+    assert group["analysis"] == "trend"
+    assert "between 2024-01 and 2024-12" in group["findings"][0]["takeaway"]
+    assert "14.5%" in group["findings"][0]["takeaway"]
+    assert group["findings"][0]["stage_label"] == "INCREASING TREND"
     print("✓ Passed!")
 
 
@@ -108,16 +105,13 @@ def test_build_ai_explanation_prompt_structure():
     }
     prompt = build_ai_explanation_prompt("comparative", ["Product_Line", "Revenue"], analysis_result)
 
-    # Check audience instructions
-    assert "Target Audience & Tone" in prompt
-    assert "students, beginners, and non-technical stakeholders" in prompt
-    assert "INSIGHT HEADLINES (STATEMENTS, NEVER QUESTIONS)" in prompt
-    assert "DYNAMIC INSIGHT COUNT & AVOID DUPLICATE INSIGHTS" in prompt
-    assert "STRUCTURE OF EACH INSIGHT:" in prompt
-    assert "EXPLANATION:" in prompt
-    assert "MEANING:" in prompt
-    assert "AVOID EXAGGERATING SMALL DIFFERENCES & UNSUPPORTED CLAIMS" in prompt
-    assert "NEVER claim 'statistical significance'" in prompt
+    assert "seeing a data report for the first time" in prompt
+    assert "a short title that states the finding" in prompt
+    assert "a single short paragraph for The Bottom Line" in prompt
+    assert "to see whether" in prompt
+    assert "evidence_ids" in prompt
+    assert "next_step" in prompt
+    assert "cover every goal" in prompt
     print("✓ Passed!")
 
 
@@ -143,11 +137,11 @@ def test_generate_deterministic_insights_parity_returns_single_insight():
     # In parity, there must be EXACTLY 1 unified insight
     assert len(comp["insights"]) == 1, f"Expected 1 insight in parity, got {len(comp['insights'])}"
     ins = comp["insights"][0]
-    assert ins["title"] == "Category Categories Have Very Similar Averages"
+    assert "values were close" in ins["title"]
     assert ins["stage_label"] == "SIMILAR RESULTS"
-    assert ins["highlight_metric"] == "2.7% Spread"
+    assert ins["highlight_metric"] == "1.2"
     assert "what_it_means" in ins
-    assert len(ins["what_it_means"]) > 20
+    assert "2.7%" in ins["takeaway"]
 
     # Ensure forbidden jargon is absent
     full_text = f"{comp['summary']} {ins['takeaway']} {ins['what_it_means']} {comp['recommended_action']}"
@@ -179,29 +173,18 @@ def test_generate_deterministic_insights_large_gap_returns_multiple_distinct_ins
     comp = generate_deterministic_insights("comparative", ["Department", "Salary"], analysis_result)
 
     assert len(comp["insights"]) >= 2
-    assert any("Leads All" in i["title"] for i in comp["insights"])
-    assert any("Wide Gap" in i["title"] for i in comp["insights"])
+    assert any("highest average Salary" in i["title"] for i in comp["insights"])
+    assert any("40,000" in i["takeaway"] for i in comp["insights"])
     for i in comp["insights"]:
         assert not i["title"].endswith("?")
         assert "what_it_means" in i
-        assert len(i["what_it_means"]) > 10
+        assert i["takeaway"]
     print("✓ Passed!")
 
 
 def test_extract_explanation_components_dynamic_single_insight():
     print("Testing extract_explanation_components accepts 1 insight for parity...")
-    gemini_single_insight_response = """
-SUMMARY: All product categories recorded nearly identical average prices within a narrow 2.7% spread.
-
-INSIGHT:
-TITLE: Product Categories Have Very Similar Averages
-LABEL: SIMILAR RESULTS
-METRIC: 2.7% Spread
-EXPLANATION: All 4 categories in Category show nearly identical average prices, spanning from 44.0 in Books to 45.2 in Electronics around the benchmark of 44.5.
-MEANING: Differences across categories are minimal, indicating that product category does not significantly alter pricing.
-
-RECOMMENDED_ACTION: Treat all categories as having comparable pricing levels and look into product volume or discounts for further differentiation.
-"""
+    gemini_single_insight_response = '{"summary": {"text": "Average Price values were similar.", "evidence_ids": ["1.1"]}, "insights": [{"title": "Average Price values were similar", "text": "The gap was 1.2.", "meaning": "The groups were close on this measure.", "evidence_ids": ["1.1"]}], "next_step": {"text": "Check how many records are in each group.", "evidence_ids": ["1.1"]}}'
     result = {
         "analysis_type": "comparative",
         "grouping_column": "Category",
@@ -211,6 +194,7 @@ RECOMMENDED_ACTION: Treat all categories as having comparable pricing levels and
         "top_group": {"name": "Electronics", "mean": 45.2},
         "bottom_group": {"name": "Books", "mean": 44.0},
         "gap_percent": 2.7,
+        "gap_value": 1.2,
         "is_parity": True,
     }
 
@@ -219,35 +203,14 @@ RECOMMENDED_ACTION: Treat all categories as having comparable pricing levels and
     assert comp["explanation_source"] == "AI"
     assert len(comp["insights"]) == 1, f"Expected 1 insight, got {len(comp['insights'])}"
     ins = comp["insights"][0]
-    assert ins["title"] == "Product Categories Have Very Similar Averages"
-    assert ins["stage_label"] == "SIMILAR RESULTS"
-    assert ins["highlight_metric"] == "2.7% Spread"
-    assert "what_it_means" in ins
-    assert "Differences across categories are minimal" in ins["what_it_means"]
+    assert ins["title"] == "Average Price values were similar"
+    assert ins["takeaway"] == "The gap was 1.2."
     print("✓ Passed!")
 
 
 def test_extract_explanation_components_dynamic_multi_insights():
     print("Testing extract_explanation_components with multi-insight response...")
-    gemini_multi_response = """
-SUMMARY: Sales expanded significantly by 25.4% over the observation period with peak performance in Q4.
-
-INSIGHT:
-TITLE: Average Sales Increased Steadily Over Time
-LABEL: INCREASING TREND
-METRIC: +25.4% Growth
-EXPLANATION: Average Sales rose from 1,000 in January to 1,254 in December, representing a net gain of 254 units.
-MEANING: The business experienced sustained growth in sales volume across the entire calendar year.
-
-INSIGHT:
-TITLE: Sales Reached an All-Time High in November
-LABEL: PEAK VALUE
-METRIC: 1,320 Units
-EXPLANATION: The highest sales level occurred in November at 1,320 units, outperforming the year-start baseline by 32%.
-MEANING: November represented the highest seasonal demand period in the dataset.
-
-RECOMMENDED_ACTION: Analyze the marketing campaigns active in November to determine if peak sales can be replicated in other quarters.
-"""
+    gemini_multi_response = '{"summary": {"text": "Sales finished higher.", "evidence_ids": ["1.1"]}, "insights": [{"title": "Sales finished higher", "text": "Sales increased by 25.4%.", "meaning": "This compares the first and last periods.", "evidence_ids": ["1.1"]}, {"title": "Sales reached a peak", "text": "The peak was 1,320 in November.", "meaning": "Take a closer look at that period.", "evidence_ids": ["1.1"]}], "next_step": {"text": "Review the intervening periods.", "evidence_ids": ["1.1"]}}'
     result = {
         "analysis_type": "trend",
         "grouping_column": "Date",
@@ -266,11 +229,9 @@ RECOMMENDED_ACTION: Analyze the marketing campaigns active in November to determ
 
     assert comp["explanation_source"] == "AI"
     assert len(comp["insights"]) == 2
-    assert comp["insights"][0]["title"] == "Average Sales Increased Steadily Over Time"
-    assert comp["insights"][0]["stage_label"] == "INCREASING TREND"
-    assert comp["insights"][0]["what_it_means"] == "The business experienced sustained growth in sales volume across the entire calendar year."
-    assert comp["insights"][1]["title"] == "Sales Reached an All-Time High in November"
-    assert comp["insights"][1]["stage_label"] == "PEAK VALUE"
+    assert comp["insights"][0]["title"] == "Sales finished higher"
+    assert comp["insights"][0]["what_it_means"] == "This compares the first and last periods."
+    assert "1,320 in November" in comp["insights"][1]["takeaway"]
     print("✓ Passed!")
 
 
@@ -286,6 +247,7 @@ def test_extract_explanation_components_fallback_tracking():
         "top_group": {"name": "Electronics", "mean": 45.2},
         "bottom_group": {"name": "Books", "mean": 44.0},
         "gap_percent": 2.7,
+        "gap_value": 1.2,
         "is_parity": True,
     }
 
@@ -293,7 +255,7 @@ def test_extract_explanation_components_fallback_tracking():
 
     assert comp["explanation_source"] == "Rule-Based Fallback"
     assert len(comp["insights"]) == 1
-    assert "Have Very Similar Averages" in comp["insights"][0]["title"]
+    assert "values were close" in comp["insights"][0]["title"]
     print("✓ Passed!")
 
 

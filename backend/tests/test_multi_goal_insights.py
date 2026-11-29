@@ -54,7 +54,7 @@ class TestMultiGoalInsightsAndStatisticalLabels(unittest.TestCase):
         
         # In evidence text, it must say "with average of", NEVER "Total Sales: 450.0"
         evidence = build_verified_analytical_evidence("comparative", ["Category", "Sales"], result)
-        self.assertIn("with average of", evidence.lower())
+        self.assertIn("average sales at 450", evidence.lower())
         self.assertNotIn("total sales: 450", evidence.lower())
 
     def test_visualization_aggregation_labels(self):
@@ -111,7 +111,7 @@ class TestMultiGoalInsightsAndStatisticalLabels(unittest.TestCase):
         # Check that the recommended action does NOT suggest Profit Trends or Sales
         rec_action = insights_res.get("recommended_action", "")
         self.assertNotIn("Profit Trends", rec_action)
-        self.assertIn("Region", rec_action) # suggests unselected column
+        self.assertNotIn("Region", rec_action)
 
     def test_dynamic_goal_count_support(self):
         """Verify dynamic execution for 1 goal, 2 goals, and 0 goals."""
@@ -149,14 +149,14 @@ class TestMultiGoalInsightsAndStatisticalLabels(unittest.TestCase):
         prompt = build_ai_explanation_prompt(
             "comparative",
             ["Order Date", "Profit", "Ship Mode"],
-            analysis_result,
-            selected_goals=selected_goals
+            analysis_result
         )
         
-        self.assertIn("=== SELECTED GOAL #1", prompt)
-        self.assertIn("=== SELECTED GOAL #2", prompt)
-        self.assertIn("MULTI-GOAL COVERAGE", prompt)
-        self.assertIn("NEVER recommend exploring a goal or column combination that is ALREADY part", prompt)
+        self.assertIn("Profit Trends", prompt)
+        self.assertIn("Compare Profit by Ship Mode", prompt)
+        self.assertIn('"1.1"', prompt)
+        self.assertIn('"2.1"', prompt)
+        self.assertIn("cover every goal", prompt)
 
 if __name__ == "__main__":
     unittest.main()

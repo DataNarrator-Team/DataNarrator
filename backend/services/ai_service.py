@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import re
 import concurrent.futures
 
@@ -8,8 +9,10 @@ import pandas as pd
 from dotenv import load_dotenv
 from google import genai
 
+from services.explanation_validation import validate_explanation
+
 from services.visualization_service import (
-    SUPPORTED_VISUALIZATIONS
+    SUPPORTED_VISUALIZATIONS, execute_stacked_proportional_bar
 )
 
 from services.dataset_service import (
@@ -278,25 +281,17 @@ def get_validated_ai_column_recommendation(
 # ============================================================
 
 # Get dataset context for Quick Examples
-def get_quick_examples_context(file_path):
-
-    # قراءة الملف مع الحفاظ على أسماء الأعمدة الأصلية
-    dataframe = read_saved_dataset(file_path)
-
-    if dataframe is None:
-        raise ValueError("Unsupported file format.")
-
-    # توحيد Missing Values
+def get_quick_examples_context(dataframe):
     dataframe = normalize_missing_values(dataframe)
 
-    # تجهيز معلومات الأعمدة
     columns_info = []
 
     for position, column in enumerate(dataframe.columns):
 
         columns_info.append({
             "name": str(column),
-            "data_type": str(dataframe.iloc[:, position].dtype)
+            "data_type": str(dataframe.iloc[:, position].dtype),
+            "analysis_role": get_quick_goal_column_role(dataframe.iloc[:, position]),
         })
 
     # استخراج عينة صغيرة من البيانات
@@ -335,7 +330,7 @@ def build_quick_examples_prompt(context):
     prompt = f"""
 You are a data analysis assistant for DataNarrator.
 
-Your task is to generate exactly 3 useful analytical
+Your task is to generate up to 3 useful analytical
 examples based on the provided dataset.
 
 Dataset columns and data types:
@@ -346,22 +341,27 @@ Sample data:
 
 Instructions:
 
-- Generate exactly 3 different analytical goals.
+- Generate up to 3 different analytical goals. Return fewer if needed.
 - Each goal must be relevant to the actual dataset.
 - Use simple language understandable by beginners.
 - Each goal must represent a meaningful analysis.
 - Select only columns that exist in the dataset.
 - Use the exact column names provided.
 - Each goal must include one or more relevant columns.
+- Include only the columns needed for its analysis type.
+- Use trend for a date and a numeric column, comparison for a category and a numeric column,
+  desc_freq for one category, desc_numeric for one numeric column, or correlation for two numeric columns.
 - Do not invent column names.
+- For comparison goals, describe the average per group. Do not promise totals or sums.
+- For a share-of-total goal with a category and a non-negative measure, use comparison with
+  visualization_type set to stacked_proportional_bar and describe the share rather than an average.
 - Avoid repeating the same analytical goal.
-- Include an appropriate emoji in each label.
 - Keep labels short and hints easy to understand.
 
 Return JSON only.
 
-- The quick_examples array must contain exactly 3 objects.
-- Every object must include label, hint, and columns.
+- The quick_examples array can contain 0 to 3 objects.
+- Every object must include label, hint, columns, and analysis_type.
 
 Use exactly this structure:
 
@@ -370,7 +370,8 @@ Use exactly this structure:
         {{
             "label": " Sales Trends",
             "hint": "Explore how sales change over time.",
-            "columns": ["Order Date", "Sales"]
+            "columns": ["Order Date", "Sales"],
+            "analysis_type": "trend"
         }}
     ]
 }}
@@ -462,50 +463,43 @@ def parse_ai_quick_examples(response_text):
 
 
 # Validate Quick Examples returned by Gemini
-def validate_ai_quick_examples(result, available_columns):
+def validate_ai_quick_examples(result, dataframe):
+    examples = result.get("quick_examples") if isinstance(result, dict) else None
+    if not isinstance(examples, list):
+        return []
 
-    if not isinstance(result, dict):
-
-        return False, "AI response must be a JSON object"
-
-    examples = result.get("quick_examples")
-
-    if not isinstance(examples, list) or len(examples) != 3:
-
-        return False, "AI must return exactly 3 quick examples"
-
+    validated = []
+    used_combinations = set()
+    used_labels = set()
     for example in examples:
-
         if not isinstance(example, dict):
-            return False, "Invalid quick example structure"
-
+            continue
         label = example.get("label")
         hint = example.get("hint")
-        columns = example.get("columns")
-
         if (
-            not isinstance(label, str)
-            or not label.strip()
-            or not isinstance(hint, str)
-            or not hint.strip()
+            not isinstance(label, str) or not label.strip()
+            or not isinstance(hint, str) or not hint.strip()
+            or not isinstance(example.get("analysis_type"), str)
         ):
-            return False, "Invalid quick example label or hint"
+            continue
+        try:
+            candidate = {**example, "label": label.strip(), "hint": hint.strip()}
+            goal, = validate_selected_goals(dataframe, dataframe.columns, [candidate])
+        except ValueError:
+            continue
 
-        if not isinstance(columns, list) or not columns:
+        combination = (goal["analysis_type"], goal.get("visualization_type"), tuple(sorted(goal["columns"])))
+        label_key = goal["label"].casefold()
+        if combination in used_combinations or label_key in used_labels:
+            continue
 
-            return False, "Each example must contain at least one column"
+        used_combinations.add(combination)
+        used_labels.add(label_key)
+        validated.append(goal)
+        if len(validated) == 3:
+            break
 
-        if len(set(columns)) != len(columns):
-
-            return False, "Duplicate columns found in a quick example"
-
-        for column in columns:
-
-            if column not in available_columns:
-
-                return False, f"Invalid column recommended by AI: {column}"
-
-    return True, None
+    return validated
 
 
 # Rule-Based Fallback: Generate up to 3 Quick Examples dynamically from dataset columns
@@ -528,7 +522,6 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None):
         dataframe = read_saved_dataset(file_path)
         if dataframe is None:
             return []
-        dataframe = normalize_missing_values(dataframe)
 
     numeric_cols = []
     datetime_cols = []
@@ -552,20 +545,23 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None):
     examples = []
     used_combinations = set()
 
-    def add_example(label, hint, cols):
+    def add_example(label, hint, cols, visualization_type=None):
         if len(examples) >= 3:
             return
-        sorted_cols = tuple(sorted(cols))
-        if sorted_cols in used_combinations:
+        key = tuple(sorted(cols))
+        if visualization_type:
+            key = (*key, visualization_type)
+        if key in used_combinations:
             return
-        if not cols or any(c not in dataframe.columns for c in cols):
+        candidate = {"label": label.strip(), "hint": hint, "columns": cols}
+        if visualization_type:
+            candidate["visualization_type"] = visualization_type
+        try:
+            goal, = validate_selected_goals(dataframe, dataframe.columns, [candidate])
+        except ValueError:
             return
-        used_combinations.add(sorted_cols)
-        examples.append({
-            "label": label,
-            "hint": hint,
-            "columns": list(cols)
-        })
+        used_combinations.add(key)
+        examples.append(goal)
 
     # Rule 1: Numeric + Date -> Trend over time
     if numeric_cols and datetime_cols:
@@ -591,6 +587,12 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None):
             label=f" Compare {num_clean} by {cat_clean}",
             hint=f"Compare {num_clean} across different {cat_clean} groups.",
             cols=[num, cat]
+        )
+        add_example(
+            label=f"{cat_clean}'s Share of {num_clean}",
+            hint=f"See how much each {cat_clean} contributes to total {num_clean}.",
+            cols=[num, cat],
+            visualization_type="stacked_proportional_bar",
         )
 
     # Rule 3: Single Numeric -> Distribution
@@ -667,43 +669,26 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None):
 
 # Generate Quick Examples with AI and automatic Rule-Based Fallback
 def generate_ai_quick_examples(file_path):
-    """
-    Generate Quick Examples for a dataset.
-    Attempts to use Gemini AI first. If AI fails, times out, or returns unusable examples,
-    automatically activates the rule-based fallback so the section is never empty.
-    """
-    try:
-        context = get_quick_examples_context(file_path)
-        available_columns = [
-            column["name"]
-            for column in context["columns"]
-        ]
-        prompt = build_quick_examples_prompt(context)
-        response_text, error = get_ai_quick_examples(prompt)
+    """Return compatible AI examples, or use the validated rule-based fallback."""
+    dataframe = read_saved_dataset(file_path)
+    if dataframe is None:
+        return [], None
 
+    try:
+        context = get_quick_examples_context(dataframe)
+        response_text, error = get_ai_quick_examples(build_quick_examples_prompt(context))
         if not error and response_text:
             result, parse_error = parse_ai_quick_examples(response_text)
-            if not parse_error and result:
-                is_valid, val_error = validate_ai_quick_examples(
-                    result,
-                    available_columns
-                )
-                if is_valid:
-                    # AI succeeded with valid examples
-                    return result["quick_examples"], None
-                else:
-                    print(f"[Quick Examples] AI validation error: {val_error}. Activating fallback.")
-            else:
-                print(f"[Quick Examples] AI JSON parse error: {parse_error}. Activating fallback.")
-        else:
-            print(f"[Quick Examples] AI generation error: {error}. Activating fallback.")
-
+            if not parse_error:
+                examples = validate_ai_quick_examples(result, dataframe)
+                if examples:
+                    return examples, None
+        print("[Quick Examples] No usable AI examples. Activating fallback.")
     except Exception as error:
         print(f"[Quick Examples] Unexpected error in AI generation: {error}. Activating fallback.")
 
-    # Rule-Based Fallback: Activated when AI fails, times out, or returns invalid data
-    fallback_examples = generate_fallback_quick_examples(file_path=file_path)
-    return fallback_examples, None
+    return generate_fallback_quick_examples(dataframe=dataframe), None
+
 
 # دمج الأعمدة من الأمثلة المختارة بدون تكرار
 def merge_selected_quick_example_columns(quick_examples, selected_indices):
@@ -819,6 +804,90 @@ ANALYSIS_ID_TO_BACKEND_TYPE = {
     "correlation": "relationship",
 }
 
+QUICK_GOAL_ROLES = {
+    "trend": ["datetime", "numeric"],
+    "comparison": ["category", "numeric"],
+    "desc_freq": ["category"],
+    "desc_numeric": ["numeric"],
+    "correlation": ["numeric", "numeric"],
+}
+
+
+def get_quick_goal_column_role(column):
+    inferred = infer_column_data_type(column)
+    if inferred in ("datetime", "numeric"):
+        return inferred
+    return "category"
+
+
+def get_quick_goal_type(column_roles, requested_type=None):
+    roles = sorted(column_roles)
+    for analysis_type, required_roles in QUICK_GOAL_ROLES.items():
+        if roles == required_roles and (requested_type is None or requested_type == analysis_type):
+            return analysis_type
+    return None
+
+
+def validate_selected_goals(dataframe, selected_columns, selected_goals, goal_errors=None):
+    if not isinstance(selected_goals, list):
+        raise ValueError("Selected goals must be a list.")
+
+    validated_goals = []
+    for goal in selected_goals:
+        if not isinstance(goal, dict):
+            raise ValueError("Each selected goal must include its required columns.")
+        label = str(goal.get("label") or "Unnamed Quick Example")
+        columns = goal.get("columns")
+        if not isinstance(columns, list) or not columns or any(
+            not isinstance(column, str) or column not in selected_columns or column not in dataframe.columns
+            for column in columns
+        ) or len(set(columns)) != len(columns):
+            message = f"{label}: Select all required columns for this Quick Example."
+            if goal_errors is None:
+                raise ValueError(message)
+            goal_errors.append(message)
+            continue
+
+        roles = []
+        for column in columns:
+            values = dataframe[column]
+            if isinstance(values, pd.DataFrame):
+                values = values.iloc[:, 0]
+            roles.append(get_quick_goal_column_role(values))
+        analysis_type = get_quick_goal_type(roles, goal.get("analysis_type"))
+        if analysis_type is None:
+            message = f"{label}: The selected columns do not match this Quick Example's analysis type."
+            if goal_errors is None:
+                raise ValueError(message)
+            goal_errors.append(message)
+            continue
+        validated_goal = {**goal, "analysis_type": analysis_type}
+        if analysis_type == "comparison":
+            measure = columns[roles.index("numeric")]
+            group = columns[roles.index("category")]
+            proportional = goal.get("visualization_type") == "stacked_proportional_bar" or re.search(
+                r"\b(?:proportion(?:al)?|contribution|share)\b", label, re.I
+            )
+            if proportional:
+                from services.analysis_service import prepare_analysis_data
+                prepared = prepare_analysis_data(dataframe, columns)
+                _, error = execute_stacked_proportional_bar(prepared, columns)
+                if error:
+                    if goal_errors is None:
+                        raise ValueError(f"{label}: {error}")
+                    goal_errors.append(f"{label}: {error}")
+                    continue
+                validated_goal["visualization_type"] = "stacked_proportional_bar"
+                validated_goal["hint"] = f"Show each {group}'s share of total {measure}."
+            else:
+                validated_goal["label"] = f"Average {measure} by {group}"
+                validated_goal["hint"] = f"Compare the average value of {measure} for each {group}."
+        validated_goals.append(validated_goal)
+    if goal_errors and not validated_goals:
+        raise ValueError(" ".join(goal_errors))
+    return validated_goals
+
+
 ANALYSIS_OPTION_DEFINITIONS = {
     "trend": {
         "title": "Temporal / Trend Analysis",
@@ -867,8 +936,7 @@ def determine_compatible_analysis_options(dataframe, selected_columns):
         col_data = dataframe[col]
         if isinstance(col_data, pd.DataFrame):
             col_data = col_data.iloc[:, 0]
-        col_str = str(col)
-        inferred = infer_column_data_type(col_data, column_name=col_str)
+        inferred = get_quick_goal_column_role(col_data)
 
         if inferred == "datetime":
             datetime_columns.append(col)
@@ -1156,7 +1224,8 @@ def generate_ai_analysis_recommendation(
     context,
     dataframe,
     selected_columns,
-    selected_goals=None
+    selected_goals=None,
+    goal_errors=None,
 ):
     """
     Main entry point for Step 3 AI analysis recommendation:
@@ -1166,8 +1235,11 @@ def generate_ai_analysis_recommendation(
     4. Validates recommendation against compatible list.
     5. Falls back cleanly to deterministic rule-based recommendation on error/timeout.
     """
-    compat_info = determine_compatible_analysis_options(dataframe, selected_columns)
-    compatible_ids = compat_info["compatible_ids"]
+    selected_goals = validate_selected_goals(dataframe, selected_columns, selected_goals or [], goal_errors)
+    if selected_goals:
+        compatible_ids = list(dict.fromkeys(goal["analysis_type"] for goal in selected_goals))
+    else:
+        compatible_ids = determine_compatible_analysis_options(dataframe, selected_columns)["compatible_ids"]
 
     prompt = build_analysis_recommendation_prompt(
         context=context,
@@ -1401,7 +1473,8 @@ def get_ai_explanation(prompt, timeout=15.0, max_retries=2):
             def _call_gemini():
                 return client.models.generate_content(
                     model=GEMINI_MODEL,
-                    contents=prompt
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
                 )
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
@@ -1410,11 +1483,13 @@ def get_ai_explanation(prompt, timeout=15.0, max_retries=2):
 
             if not response or not response.text:
                 last_error = "Gemini returned an empty response"
+                print("[AI Explanation] Empty provider response")
                 continue
 
             cleaned_text = response.text.strip()
             if len(cleaned_text) < 30:
                 last_error = "Gemini response was too short to form a complete analytical explanation"
+                print("[AI Explanation] Incomplete provider response")
                 continue
 
             return cleaned_text, None
@@ -1425,7 +1500,9 @@ def get_ai_explanation(prompt, timeout=15.0, max_retries=2):
         except Exception as error:
             error_message = str(error)
             last_error = error_message
-            print(f"[AI Explanation] Attempt {attempt + 1} encountered error: {error_message}")
+            status = getattr(error, "code", None)
+            status = status if isinstance(status, int) else "unavailable"
+            print(f"[AI Explanation] API failure: {type(error).__name__}, status={status}")
 
             if "429" in error_message or "RESOURCE_EXHAUSTED" in error_message:
                 last_error = "Gemini quota has been exceeded."
@@ -1439,17 +1516,16 @@ def get_ai_explanation(prompt, timeout=15.0, max_retries=2):
 
     return None, last_error or "AI explanation could not be generated."
 
-# Helper for clean number formatting in insights
-def _fmt_stat(val):
-    if val is None:
-        return "N/A"
-    try:
-        f = float(val)
-        if f.is_integer():
-            return f"{int(f):,}"
-        return f"{f:,.2f}".rstrip("0").rstrip(".")
-    except (ValueError, TypeError):
-        return str(val)
+def _has_stat(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _fmt_stat(value):
+    if not _has_stat(value):
+        return "unavailable"
+    if value == 0:
+        return "0"
+    return f"{value:,.3f}".rstrip("0").rstrip(".")
 
 
 def _infer_insight_icon(label="", title=""):
@@ -1470,871 +1546,439 @@ def _infer_insight_icon(label="", title=""):
         return "lightbulb"
     return "lightbulb"
 
-def generate_deterministic_insights(analysis_type, selected_columns, result):
-    """
-    Generate rich, evidence-based, data-driven analytical findings directly
-    from calculated results. Dynamically evaluates magnitudes (e.g. parity vs leadership,
-    stability vs volatility) and produces an appropriate number of meaningful insights (1-4).
-    All titles are written as beginner-friendly, direct Insight Headlines (statements, not questions).
-    Each insight includes a clear explanation and a plain-English 'what_it_means' interpretation.
-    """
-    summary = ""
-    insights = []
-    recommended_action = ""
-    cols_str = " & ".join(str(c) for c in selected_columns)
-
-    if not isinstance(result, dict):
-        result = {}
-
-    # Multi-goal resolution: synthesize insights across each selected goal
-    goal_results = result.get("goal_results")
-    if goal_results and isinstance(goal_results, list) and len(goal_results) > 0:
-        goal_insights = []
-        for idx, g in enumerate(goal_results):
-            g_type = g.get("analysis_type", "descriptive")
-            g_cols = g.get("columns", [])
-            g_res = g.get("result", {})
-            sub_res = generate_deterministic_insights(g_type, g_cols, g_res)
-            if sub_res.get("insights") and len(sub_res["insights"]) > 0:
-                first_ins = sub_res["insights"][0]
-                if idx == 0:
-                    first_ins["stage_label"] = first_ins.get("stage_label", "PRIMARY FINDING")
-                goal_insights.append(first_ins)
-                # If only 1 goal was selected, also include secondary finding if available
-                if len(goal_results) == 1 and len(sub_res["insights"]) > 1:
-                    for sec_ins in sub_res["insights"][1:3]:
-                        goal_insights.append(sec_ins)
-
-        goal_names = [g.get("label", "").replace("📈", "").replace("📊", "").replace("📉", "").replace("🔄", "").replace("📋", "").strip() for g in goal_results]
-        summary = f"Analysis across your selected goals ({', '.join(goal_names)}) reveals distinct patterns across verified dimensions."
-
-        unselected = result.get("unselected_columns", [])
-        if unselected:
-            rec_col = unselected[0]
-            recommended_action = f"Explore '{rec_col}' next to evaluate how it interacts with these verified metrics."
-        else:
-            recommended_action = "Review specific operational segments to prioritize follow-up actions based on these findings."
-
-        return {
-            "summary": summary,
-            "insights": goal_insights[:4],
-            "recommended_action": recommended_action
-        }
-
-    # =========================================================================
-    # 1. TEMPORAL / TREND ANALYSIS
-    # =========================================================================
-    if analysis_type in ["trend"] or (analysis_type == "comparative" and result.get("is_temporal")):
-        tt = result.get("temporal_trend") or {}
-        g_col = result.get("grouping_column", "period")
-        m_col = result.get("measure_column", "value")
-        agg_label = result.get("aggregation_label", "Average")
-
-        if tt and "pct_change" in tt:
-            pct = tt.get("pct_change", 0.0)
-            sign = "+" if pct > 0 else ""
-            net_ch = tt.get("net_change", 0.0)
-            start_p = tt.get("start_period", "")
-            end_p = tt.get("end_period", "")
-            start_v = _fmt_stat(tt.get("start_val"))
-            end_v = _fmt_stat(tt.get("end_val"))
-            is_stable = tt.get("is_stable") if "is_stable" in tt else (abs(pct) < 3.0)
-            is_volatile = tt.get("is_volatile", False)
-            rel_vol = tt.get("relative_volatility_pct", 0.0)
-
-            peak_p = tt.get("peak_period", "")
-            peak_v = _fmt_stat(tt.get("peak_val"))
-            min_p = tt.get("min_period", "")
-            min_v = _fmt_stat(tt.get("min_val"))
-            peak_gap = _fmt_stat(tt.get("peak_to_min_gap"))
-            peak_pct = tt.get("peak_to_min_pct", 0.0)
-
-            # SCENARIO A: STABLE TIMELINE (Small net change < 3%)
-            if is_stable:
-                insights.append({
-                    "title": f"{agg_label} {m_col} Remained Steady Over Time",
-                    "stage_label": "STEADY BASELINE",
-                    "highlight_metric": f"{sign}{pct}% Shift",
-                    "highlight_sub": "Net Change",
-                    "icon_type": "activity",
-                    "takeaway": f"Across the observed timeline from {start_p} to {end_p}, {agg_label.lower()} {m_col} stayed remarkably steady and consistent with an overall drift of only {sign}{pct}%, fluctuating closely around {start_v} without sustained directional movement.",
-                    "what_it_means": f"{m_col} maintained stable baseline values over the entire time period without major rises or declines."
-                })
-
-                if not is_volatile:
-                    insights.append({
-                        "title": "Period-to-Period Changes Remained Minor",
-                        "stage_label": "LOW VARIATION",
-                        "highlight_metric": "Steady",
-                        "highlight_sub": "Predictable Drift",
-                        "icon_type": "activity",
-                        "takeaway": "Period-over-period variations remained minimal and predictable, showing an orderly baseline rather than volatile spikes or drops.",
-                        "what_it_means": "Values shifted very little from one time period to the next, reflecting steady day-to-day patterns."
-                    })
-                else:
-                    insights.append({
-                        "title": "Values Showed Short-Term Fluctuations",
-                        "stage_label": "TEMPORARY SWINGS",
-                        "highlight_metric": f"±{rel_vol}% Swings",
-                        "highlight_sub": "Periodic Variance",
-                        "icon_type": "activity",
-                        "takeaway": f"While start-to-end net change was negligible, short-term fluctuations occurred between periods (averaging {rel_vol}%), indicating transient cyclical activity.",
-                        "what_it_means": "Even though start and end values match closely, numbers moved up and down temporarily during intermediate periods."
-                    })
-
-                insights.append({
-                    "title": f"{m_col} Stayed Within a Narrow Range of {min_v} to {peak_v}",
-                    "stage_label": "OPERATING RANGE",
-                    "highlight_metric": f"{min_v} – {peak_v}",
-                    "highlight_sub": f"Peak in {peak_p}",
-                    "icon_type": "activity",
-                    "takeaway": f"{agg_label} {m_col} remained bounded within a narrow band between a low of {min_v} ({min_p}) and a high of {peak_v} ({peak_p}), establishing consistent baseline boundaries.",
-                    "what_it_means": "All recorded values stayed within predictable upper and lower limits throughout the timeframe."
-                })
-
-                summary = f"{agg_label} {m_col} exhibited a steady baseline from {start_p} to {end_p}, recording an overall net shift of {abs(pct)}%."
-                recommended_action = f"Continue monitoring {m_col} over upcoming intervals to check whether this steady baseline persists or begins to trend in a new direction."
-
-            # SCENARIO B: SIGNIFICANT DIRECTIONAL OR FLUCTUATING TREND
-            else:
-                direction_word = "upward increase" if pct > 0 else "downward decrease"
-                trend_title = f"{agg_label} {m_col} Increased Over Time" if pct > 0 else f"{agg_label} {m_col} Decreased Over Time"
-                trend_badge = "INCREASING TREND" if pct > 0 else "DECREASING TREND"
-                trend_sub = "Net Growth" if pct > 0 else "Net Decline"
-                insights.append({
-                    "title": trend_title,
-                    "stage_label": trend_badge,
-                    "highlight_metric": f"{sign}{pct}%",
-                    "highlight_sub": trend_sub,
-                    "icon_type": "activity",
-                    "takeaway": f"Between {start_p} and {end_p}, {agg_label.lower()} {m_col} experienced an {direction_word} of {sign}{pct}%, shifting from {start_v} to {end_v} ({net_ch:+,g} net change).",
-                    "what_it_means": f"{m_col} showed sustained {'growth' if pct > 0 else 'reduction'} over the timeframe, moving in a clear directional pattern."
-                })
-
-                insights.append({
-                    "title": f"Values Reached Their Highest Level in {peak_p}",
-                    "stage_label": "PEAK VALUE",
-                    "highlight_metric": peak_v,
-                    "highlight_sub": f"Peak in {peak_p}",
-                    "icon_type": "activity",
-                    "takeaway": f"{agg_label} {m_col} peaked in {peak_p} at {peak_v}, compared to a low of {min_v} in {min_p}—a spread of {peak_gap} ({peak_pct}% above the minimum).",
-                    "what_it_means": f"The timeline reached its maximum value in {peak_p}, marking the highest point across the recorded history."
-                })
-
-                lj = tt.get("largest_jump")
-                if lj:
-                    j_delta = _fmt_stat(lj.get("change"))
-                    j_pct = lj.get("pct_change", 0.0)
-                    j_sign = "+" if j_pct > 0 else ""
-                    insights.append({
-                        "title": f"The Sharpest Single Shift Occurred Around {lj.get('to_period')}",
-                        "stage_label": "BIGGEST SHIFT",
-                        "highlight_metric": f"{j_sign}{j_pct}%",
-                        "highlight_sub": "Max Shift",
-                        "icon_type": "activity",
-                        "takeaway": f"The sharpest single-period movement occurred between {lj.get('from_period')} and {lj.get('to_period')}, where {agg_label.lower()} {m_col} moved by {j_delta} ({j_sign}{j_pct}%).",
-                        "what_it_means": "This specific period saw the fastest change in the dataset, representing a notable turning point."
-                    })
-
-                summary = f"{agg_label} {m_col} underwent an overall {direction_word} of {abs(pct)}% between {start_p} and {end_p}, ranging from {min_v} ({min_p}) to a peak of {peak_v} ({peak_p})."
-                recommended_action = f"Investigate specific events or conditions between {start_p} and {end_p} to determine what drove the {direction_word} in {m_col}."
-
-    # =========================================================================
-    # 2. COMPARISON ANALYSIS (CATEGORICAL GROUPS)
-    # =========================================================================
-    elif analysis_type == "comparative" or "top_group" in result or "comparison" in result:
-        top_g = result.get("top_group")
-        bot_g = result.get("bottom_group")
-        overall_m = result.get("overall_benchmark", result.get("overall_mean"))
-        g_col = result.get("grouping_column", "Category")
-        m_col = result.get("measure_column", "Metric")
-        agg_label = result.get("aggregation_label", "Average")
-        gap_v = result.get("gap_value")
-        gap_p = result.get("gap_percent", 0.0)
-        lead_above = result.get("lead_above_avg_pct", 0.0)
-        n_above = result.get("groups_above_avg", 0)
-        total_g = result.get("total_groups", 0)
-        is_parity = result.get("is_parity") if "is_parity" in result else (gap_p < 5.0)
-        is_large_gap = result.get("gap_magnitude") == "large" if "gap_magnitude" in result else (gap_p >= 25.0)
-
-        # Fallback extraction from raw comparison list if enriched fields missing
-        if not top_g and "comparison" in result:
-            comp_list = result["comparison"]
-            if isinstance(comp_list, list) and comp_list:
-                val_key = "mean"
-                cat_key = g_col if g_col in comp_list[0] else [k for k in comp_list[0].keys() if k != "mean"][0]
-                sorted_c = sorted(comp_list, key=lambda x: x.get(val_key, 0), reverse=True)
-                top_g = {"name": str(sorted_c[0][cat_key]), "mean": sorted_c[0][val_key]}
-                bot_g = {"name": str(sorted_c[-1][cat_key]), "mean": sorted_c[-1][val_key]}
-                overall_m = sum(x[val_key] for x in sorted_c) / len(sorted_c)
-                gap_v = top_g["mean"] - bot_g["mean"]
-                gap_p = round((gap_v / max(abs(bot_g["mean"]), 0.001)) * 100, 1)
-                lead_above = round(((top_g["mean"] - overall_m) / max(abs(overall_m), 0.001)) * 100, 1)
-                total_g = len(sorted_c)
-                n_above = sum(1 for x in sorted_c if x[val_key] >= overall_m)
-                is_parity = gap_p < 5.0
-                is_large_gap = gap_p >= 25.0
-
-        if top_g:
-            top_name = top_g.get("name", "Top Group")
-            top_val = _fmt_stat(top_g.get("mean"))
-            bot_name = bot_g.get("name", "Bottom Group") if bot_g else "trailing group"
-            bot_val = _fmt_stat(bot_g.get("mean")) if bot_g else "lower values"
-            ovr_val = _fmt_stat(overall_m)
-
-            # SCENARIO A: NEAR-UNIFORM PARITY (Small gap < 5%)
-            if is_parity:
-                # Exactly ONE unified, high-quality insight for parity
-                insights.append({
-                    "title": f"{g_col} Categories Have Very Similar Averages",
-                    "stage_label": "SIMILAR RESULTS",
-                    "highlight_metric": f"{gap_p}% Spread",
-                    "highlight_sub": "Balanced Groups",
-                    "icon_type": "layers",
-                    "takeaway": f"All {total_g} categories in {g_col} show nearly identical {agg_label.lower()} {m_col}, spanning a narrow {gap_p}% spread from {bot_val} for '{bot_name}' to {top_val} for '{top_name}' around the overall benchmark of {ovr_val}.",
-                    "what_it_means": f"Because differences between categories are so small ({gap_p}%), no group stands out as meaningfully ahead or behind. Results are essentially balanced across all categories."
-                })
-
-                summary = f"All {total_g} categories in {g_col} have very similar {agg_label.lower()} {m_col}, clustering within {gap_p}% of the {ovr_val} group benchmark."
-                recommended_action = f"Treat all {g_col} categories as performing on a similar level, and check additional factors beyond {m_col} if you need to differentiate between them."
-
-            # SCENARIO B: SUBSTANTIAL GAP (Large difference >= 25%)
-            elif is_large_gap:
-                insights.append({
-                    "title": f"'{top_name}' Leads All {g_col} Categories",
-                    "stage_label": "HIGHEST AVERAGE",
-                    "highlight_metric": top_val,
-                    "highlight_sub": f"Top: {top_name}",
-                    "icon_type": "layers",
-                    "takeaway": f"'{top_name}' clearly leads all {g_col} categories with an {agg_label.lower()} {m_col} of {top_val}, outpacing the benchmark average of {ovr_val} by {lead_above}%.",
-                    "what_it_means": f"'{top_name}' stands out with noticeably higher {m_col} than other categories, holding a clear lead in the dataset."
-                })
-
-                if bot_g and top_name != bot_name:
-                    insights.append({
-                        "title": f"A Wide Gap of {gap_p}% Separates Top and Bottom Categories",
-                        "stage_label": "WIDE GAP",
-                        "highlight_metric": f"{gap_p}% Gap",
-                        "highlight_sub": "Top vs Bottom",
-                        "icon_type": "layers",
-                        "takeaway": f"A substantial gap of {_fmt_stat(gap_v)} ({gap_p}%) separates '{top_name}' ({top_val}) from '{bot_name}' ({bot_val}), highlighting significant differentiation across segments.",
-                        "what_it_means": f"The large spread indicates that categories do not perform uniformly, creating distinct upper and lower tiers in {m_col}."
-                    })
-
-                if total_g > 2:
-                    n_below = total_g - n_above
-                    insights.append({
-                        "title": f"{n_above} of {total_g} Categories Surpass the Benchmark Average",
-                        "stage_label": "ABOVE AVERAGE",
-                        "highlight_metric": f"{n_above}/{total_g} Above",
-                        "highlight_sub": "Benchmark Split",
-                        "icon_type": "layers",
-                        "takeaway": f"{n_above} of {total_g} categories operate above the {ovr_val} group average, while {n_below} segments trail behind the baseline.",
-                        "what_it_means": f"The majority of categories are {'above' if n_above > total_g / 2 else 'below'} the group benchmark, showing how values are distributed across segments."
-                    })
-
-                summary = f"'{top_name}' establishes a distinct lead in {g_col} with an {agg_label.lower()} {m_col} of {top_val}, creating a substantial {gap_p}% gap over '{bot_name}' ({bot_val})."
-                recommended_action = f"Examine what factors contribute to '{top_name}' achieving higher {m_col} compared to lower-ranking categories like '{bot_name}'."
-
-            # SCENARIO C: MODERATE GAP (5% to 25%)
-            else:
-                insights.append({
-                    "title": f"'{top_name}' Recorded the Highest Average in {g_col}",
-                    "stage_label": "HIGHEST AVERAGE",
-                    "highlight_metric": top_val,
-                    "highlight_sub": f"Top: {top_name}",
-                    "icon_type": "layers",
-                    "takeaway": f"'{top_name}' ranks highest in {g_col} with an {agg_label.lower()} {m_col} of {top_val}, holding a moderate {lead_above}% edge over the {ovr_val} baseline.",
-                    "what_it_means": f"'{top_name}' sits at the top of the group, though differences with other categories remain manageable."
-                })
-
-                if bot_g and top_name != bot_name:
-                    insights.append({
-                        "title": "Values Vary Moderately Across Categories",
-                        "stage_label": "MODERATE GAP",
-                        "highlight_metric": f"{gap_p}% Spread",
-                        "highlight_sub": "Top vs Bottom",
-                        "icon_type": "layers",
-                        "takeaway": f"A moderate difference of {_fmt_stat(gap_v)} ({gap_p}%) separates '{top_name}' ({top_val}) from '{bot_name}' ({bot_val}), reflecting noticeable but contained variance.",
-                        "what_it_means": "Category differences are visible and measurable, but not so extreme as to create completely separate tiers."
-                    })
-
-                if total_g > 2:
-                    insights.append({
-                        "title": f"{n_above} of {total_g} Categories Perform Above Average",
-                        "stage_label": "ABOVE AVERAGE",
-                        "highlight_metric": f"{n_above}/{total_g} Above",
-                        "highlight_sub": "Benchmark Split",
-                        "icon_type": "layers",
-                        "takeaway": f"{n_above} of {total_g} categories exceed the benchmark average of {ovr_val}.",
-                        "what_it_means": f"{n_above} out of {total_g} categories exceed the overall average, showing a balanced distribution."
-                    })
-
-                summary = f"'{top_name}' holds a moderate lead in {g_col} with {top_val}, while '{bot_name}' records {bot_val} (a {gap_p}% spread across groups)."
-                recommended_action = f"Review what practices in '{top_name}' correlate with higher {m_col} and explore whether other categories can replicate them."
-
-    # =========================================================================
-    # 3. RELATIONSHIP / CORRELATION ANALYSIS
-    # =========================================================================
-    elif analysis_type in ["relationship", "correlation"] or "correlation" in result:
-        x_col = result.get("x_column", selected_columns[0] if len(selected_columns) > 0 else "Variable X")
-        y_col = result.get("y_column", selected_columns[1] if len(selected_columns) > 1 else "Variable Y")
-        corr = result.get("correlation", 0.0)
-        r2 = result.get("r_squared", round(corr ** 2, 3))
-        r2_pct = result.get("r_squared_pct", round(r2 * 100, 1))
-        strength = result.get("strength", "moderate")
-        direction = result.get("direction", "positive")
-
-        if abs(corr) < 0.20:
-            insights.append({
-                "title": f"No Meaningful Relationship Exists Between {x_col} and {y_col}",
-                "stage_label": "NO CORRELATION",
-                "highlight_metric": f"r = {corr}",
-                "highlight_sub": "Independent",
-                "icon_type": "activity",
-                "takeaway": f"With a correlation coefficient of {corr}, there is no meaningful linear association between {x_col} and {y_col}. Changes in {x_col} do not systematically accompany changes in {y_col}.",
-                "what_it_means": f"Knowing the value of {x_col} does not help predict {y_col}; the two variables behave independently in this dataset."
-            })
-            insights.append({
-                "title": f"Changes in {x_col} Do Not Predict {y_col}",
-                "stage_label": "INDEPENDENT VARIABLES",
-                "highlight_metric": f"{r2_pct}% R²",
-                "highlight_sub": "Uncorrelated",
-                "icon_type": "activity",
-                "takeaway": f"Only {r2_pct}% of the variation in {y_col} can be mathematically associated with {x_col}, confirming that the two variables operate independently.",
-                "what_it_means": f"Almost all movements in {y_col} ({round(100 - r2_pct, 1)}%) are driven by factors other than {x_col}."
-            })
-            summary = f"Correlation analysis confirms that {x_col} and {y_col} are essentially uncorrelated (r = {corr}, R² = {r2_pct}%). Neither variable predicts the other."
-            recommended_action = f"Avoid using {x_col} as a predictor for {y_col}, and explore alternative variables that may account for movements in {y_col}."
-        else:
-            co_movement = (
-                f"increases in {x_col} consistently align with higher values of {y_col}"
-                if direction == "positive" and abs(corr) >= 0.3
-                else f"increases in {x_col} systematically accompany decreases in {y_col}"
-                if direction == "negative" and abs(corr) >= 0.3
-                else f"changes in {x_col} show modest linear association with {y_col}"
-            )
-            rel_title = f"{x_col} and {y_col} Tend to Increase Together" if direction == "positive" else f"{x_col} and {y_col} Move in Opposite Directions"
-            rel_badge = "POSITIVE RELATIONSHIP" if direction == "positive" else "INVERSE RELATIONSHIP"
-            insights.append({
-                "title": rel_title,
-                "stage_label": rel_badge,
-                "highlight_metric": f"r = {corr}",
-                "highlight_sub": f"{strength.capitalize()} Link",
-                "icon_type": "activity",
-                "takeaway": f"A {strength} {direction} correlation (r = {corr}) connects {x_col} and {y_col}, indicating that {co_movement}.",
-                "what_it_means": f"As {x_col} changes, {y_col} tends to move in the {'same' if direction == 'positive' else 'opposite'} direction."
-            })
-            insights.append({
-                "title": f"{x_col} Explains Roughly {r2_pct}% of the Variation in {y_col}",
-                "stage_label": "EXPLAINED VARIANCE",
-                "highlight_metric": f"{r2_pct}% R²",
-                "highlight_sub": "Explained Share",
-                "icon_type": "layers",
-                "takeaway": f"The coefficient of determination (R² = {r2}) indicates that approximately {r2_pct}% of the variation in {y_col} is linearly associated with {x_col}, leaving {round(100 - r2_pct, 1)}% governed by external factors.",
-                "what_it_means": f"While the two variables are connected, other factors still account for most ({round(100 - r2_pct, 1)}%) of the variation."
-            })
-            insights.append({
-                "title": "This Statistical Link Does Not Prove Direct Causation",
-                "stage_label": "IMPORTANT CONTEXT",
-                "highlight_metric": "Association Only",
-                "highlight_sub": "Non-Causal Link",
-                "icon_type": "lightbulb",
-                "takeaway": f"This correlation indicates statistical co-movement between {x_col} and {y_col}, but does not establish direct cause and effect.",
-                "what_it_means": "Even though these two measures move together, one does not necessarily cause the other to happen."
-            })
-            summary = f"A {strength} {direction} correlation (r = {corr}, R² = {r2_pct}%) was identified between {x_col} and {y_col}."
-            recommended_action = f"Use {x_col} as an informative indicator for {y_col} while conducting deeper investigation before assuming a direct cause."
-
-    # =========================================================================
-    # 4. DISTRIBUTION & SPREAD ANALYSIS
-    # =========================================================================
-    elif analysis_type in ["distribution", "desc_numeric"] or "metrics" in result or "distributions" in result:
-        metrics_dict = result.get("metrics") or {}
-        col = list(metrics_dict.keys())[0] if metrics_dict else (selected_columns[0] if selected_columns else "Metric")
-        m = metrics_dict.get(col) or {}
-
-        if not m and "numerical_summary" in result and col in result["numerical_summary"]:
-            m = result["numerical_summary"][col]
-
-        if m:
-            median_v = _fmt_stat(m.get("median"))
-            mean_v = _fmt_stat(m.get("mean"))
-            q1_v = _fmt_stat(m.get("q1", m.get("minimum")))
-            q3_v = _fmt_stat(m.get("q3", m.get("maximum")))
-            iqr_v = _fmt_stat(m.get("iqr", 0))
-            skew = m.get("skew_direction", "symmetric")
-            diff_v = _fmt_stat(m.get("mean_median_diff", 0))
-
-            insights.append({
-                "title": f"The Typical Value for {col} Centers Around {median_v}",
-                "stage_label": "TYPICAL VALUE",
-                "highlight_metric": median_v,
-                "highlight_sub": "Median Midpoint",
-                "icon_type": "activity",
-                "takeaway": f"The median baseline for {col} is {median_v}, representing the central 50th-percentile midpoint, compared to a mean of {mean_v} (a difference of {diff_v}).",
-                "what_it_means": f"Half of the records in the dataset have values above {median_v} and half below it, providing the most representative center point."
-            })
-
-            if skew == "right-skewed":
-                skew_title = f"Higher Values Pull the Average {col} Upward"
-                skew_badge = "RIGHT SKEWED"
-                skew_explanation = f"{col} exhibits a right-skewed distribution where the mean ({mean_v}) is higher than the median ({median_v}), showing that elevated values pull the arithmetic average upward."
-                skew_means = "A small number of high values lift the average above what is typical for most records."
-            elif skew == "left-skewed":
-                skew_title = f"Lower Values Pull the Average {col} Downward"
-                skew_badge = "LEFT SKEWED"
-                skew_explanation = f"{col} displays a left-skewed distribution where the mean ({mean_v}) is lower than the median ({median_v}), indicating lower values drag the average downward."
-                skew_means = "A small number of unusually low values pull the average down below the typical midpoint."
-            else:
-                skew_title = f"Values for {col} Are Evenly Distributed"
-                skew_badge = "BALANCED SHAPE"
-                skew_explanation = f"{col} follows a balanced, symmetric distribution where the mean ({mean_v}) and median ({median_v}) closely match, indicating an even dispersion across records."
-                skew_means = "Values are symmetrically spread around the center without heavy bias toward either side."
-
-            insights.append({
-                "title": skew_title,
-                "stage_label": skew_badge,
-                "highlight_metric": skew.capitalize(),
-                "highlight_sub": "Distribution Shape",
-                "icon_type": "activity",
-                "takeaway": skew_explanation,
-                "what_it_means": skew_means
-            })
-
-            insights.append({
-                "title": f"The Middle 50% of Records Fall Between {q1_v} and {q3_v}",
-                "stage_label": "CORE RANGE",
-                "highlight_metric": f"{q1_v} – {q3_v}",
-                "highlight_sub": "Middle 50% Window",
-                "icon_type": "layers",
-                "takeaway": f"The middle half of all recorded values falls within the interquartile range between {q1_v} (Q1) and {q3_v} (Q3), defining a core spread of {iqr_v}.",
-                "what_it_means": f"Most normal observations cluster in this {iqr_v}-wide window, representing the expected range for standard records."
-            })
-
-            summary = f"{col} centers at a median of {median_v} with an arithmetic mean of {mean_v}. The middle 50% of data spans from {q1_v} to {q3_v}, displaying a {skew} distribution pattern."
-            recommended_action = f"Focus detailed reviews on observations falling outside the core interquartile window ({q1_v} to {q3_v}) to identify unusual extremes."
-
-    # =========================================================================
-    # 5. FREQUENCY & SHARE ANALYSIS (DESCRIPTIVE CATEGORICAL)
-    # =========================================================================
-    elif "categorical_summary" in result and result["categorical_summary"]:
-        cat_dict = result["categorical_summary"]
-        col = list(cat_dict.keys())[0]
-        cinfo = cat_dict[col]
-
-        top_cat = cinfo.get("top_category") or (list(cinfo.get("value_counts", {}).keys())[0] if cinfo.get("value_counts") else "Top Category")
-        top_share = cinfo.get("top_share") or (cinfo.get("shares", {}).get(top_cat, 0.0) if "shares" in cinfo else 0.0)
-        top_cnt = _fmt_stat(cinfo.get("top_count") or (cinfo.get("value_counts", {}).get(top_cat, 0) if "value_counts" in cinfo else 0))
-        runner_up = cinfo.get("runner_up")
-        runner_share = cinfo.get("runner_up_share", 0.0)
-        top2_share = cinfo.get("top2_combined_share", top_share + (runner_share or 0.0))
-        least_cat = cinfo.get("least_category")
-        least_share = cinfo.get("least_share", 0.0)
-        least_cnt = _fmt_stat(cinfo.get("least_count", 0))
-        u_cnt = cinfo.get("unique_count", len(cinfo.get("value_counts", {})))
-
-        insights.append({
-            "title": f"'{top_cat}' Represents the Largest Share in {col}",
-            "stage_label": "LARGEST SHARE",
-            "highlight_metric": f"{top_share}% Share",
-            "highlight_sub": f"Leader: {top_cat}",
-            "icon_type": "pie",
-            "takeaway": f"'{top_cat}' is the dominant category in {col}, accounting for {top_cnt} records or {top_share}% of all occurrences.",
-            "what_it_means": f"'{top_cat}' makes up the single biggest share of the dataset, outnumbering other categories."
-        })
-
-        if runner_up and top2_share > 0:
-            insights.append({
-                "title": f"The Top Two Categories Account for {top2_share}% of All Records",
-                "stage_label": "HIGH CONCENTRATION",
-                "highlight_metric": f"{top2_share}% Combined",
-                "highlight_sub": "Top 2 Combined",
-                "icon_type": "pie",
-                "takeaway": f"The two largest categories ('{top_cat}' at {top_share}% and '{runner_up}' at {runner_share}%) represent {top2_share}% of total occurrences across the {u_cnt} distinct segments.",
-                "what_it_means": f"Activity is heavily concentrated in just two categories, leaving only {round(100 - top2_share, 1)}% distributed among the remaining {u_cnt - 2} groups."
-            })
-
-        if least_cat and least_cat != top_cat:
-            insights.append({
-                "title": f"'{least_cat}' Represents the Smallest Segment",
-                "stage_label": "SMALLEST SHARE",
-                "highlight_metric": f"{least_share}%",
-                "highlight_sub": f"Smallest: {least_cat}",
-                "icon_type": "pie",
-                "takeaway": f"'{least_cat}' accounts for the smallest presence at {least_cnt} records ({least_share}%), reflecting a significant difference in volume compared to the market leader.",
-                "what_it_means": f"'{least_cat}' has minimal representation in the data, appearing far less frequently than leading categories."
-            })
-
-        summary = f"'{top_cat}' represents the largest segment in {col} with a {top_share}% share. Together with '{runner_up}', the top groups capture {top2_share}% of volume across {u_cnt} distinct categories."
-        recommended_action = f"Evaluate whether concentration in '{top_cat}' is intentional or if smaller segments like '{runner_up}' warrant closer attention."
-
-    # =========================================================================
-    # 6. OUTLIER ANALYSIS
-    # =========================================================================
-    elif analysis_type == "outlier" or "outliers" in result:
-        out_dict = result.get("outliers") or {}
-        col = list(out_dict.keys())[0] if out_dict else (selected_columns[0] if selected_columns else "Metric")
-        oinfo = out_dict.get(col, {})
-        o_cnt = oinfo.get("outlier_count", len(oinfo.get("outliers", [])))
-        o_pct = oinfo.get("outlier_pct", 0.0)
-        low_b = _fmt_stat(oinfo.get("lower_bound", 0))
-        upp_b = _fmt_stat(oinfo.get("upper_bound", 0))
-        max_o = _fmt_stat(oinfo.get("max_outlier"))
-
-        insights.append({
-            "title": f"{o_cnt} Unusual Values Were Detected in {col}",
-            "stage_label": "UNUSUAL VALUES",
-            "highlight_metric": f"{o_cnt} Outliers",
-            "highlight_sub": "Detected Anomalies",
-            "icon_type": "lightbulb",
-            "takeaway": f"{o_cnt} records ({o_pct}%) exceed normal statistical thresholds (outside the expected range of {low_b} to {upp_b}) in {col}.",
-            "what_it_means": f"These {o_cnt} data points differ significantly from the rest of the dataset and warrant independent inspection."
-        })
-
-        if oinfo.get("max_outlier") is not None:
-            insights.append({
-                "title": f"The Most Extreme Outlier Reached {max_o}",
-                "stage_label": "EXTREME VALUE",
-                "highlight_metric": max_o,
-                "highlight_sub": "Peak Outlier",
-                "icon_type": "activity",
-                "takeaway": f"The highest detected anomaly reached {max_o}, significantly exceeding the expected upper boundary of {upp_b}.",
-                "what_it_means": f"This single observation reached {max_o}, far beyond what the standard distribution would predict."
-            })
-
-        summary = f"Outlier screening for {col} identified {o_cnt} anomalous entries ({o_pct}%) falling outside the threshold of {low_b} to {upp_b}."
-        recommended_action = f"Audit the {o_cnt} outlier records in {col} to determine whether they represent genuine peak events or data collection errors."
-
-    # Fallback if no specific condition matched
-    if not insights:
-        insights = [
-            {
-                "title": f"Consistent Data Patterns Identified Across {cols_str}",
-                "stage_label": "CORE PATTERN",
-                "highlight_metric": "Verified",
-                "highlight_sub": cols_str,
-                "icon_type": "layers",
-                "takeaway": f"The analyzed columns ({cols_str}) demonstrate consistent statistical distributions across all recorded dimensions.",
-                "what_it_means": "The data follows steady, expected distributions across the selected columns."
-            }
-        ]
-        summary = f"Analysis of {cols_str} confirms clear measurable distributions across verified dimensions."
-        recommended_action = f"Track {cols_str} over regular reporting cycles to establish ongoing baseline benchmarks."
-
+def _finding(title, label, metric, takeaway, meaning=""):
     return {
-        "summary": summary,
-        "insights": insights,
-        "recommended_action": recommended_action
+        "title": title,
+        "stage_label": label,
+        "highlight_metric": metric,
+        "highlight_sub": "",
+        "icon_type": _infer_insight_icon(label, title),
+        "takeaway": takeaway,
+        "what_it_means": meaning,
     }
 
 
+def _trend_findings(result):
+    trend = result.get("temporal_trend") or {}
+    measure = result.get("measure_column", "Value")
+    aggregation = result.get("aggregation_label", "Average")
+    measure_label = measure if measure.casefold().startswith(aggregation.casefold() + " ") else f"{aggregation} {measure}"
+    change = trend.get("net_change")
+    if not _has_stat(change):
+        if result.get("total_groups") == 1:
+            return [_finding(f"Only one period for {measure}", "INSUFFICIENT DATA", "Unavailable",
+                             "At least two valid periods are needed to describe a change over time.")]
+        return []
+
+    pct = trend.get("pct_change")
+    start = trend.get("start_period")
+    end = trend.get("end_period")
+    direction = "rose" if change > 0 else "fell" if change < 0 else "did not change"
+    title = f"{measure_label} {direction} from start to finish"
+    label = "NET CHANGE"
+    if _has_stat(pct):
+        if trend.get("is_stable"):
+            label = "SMALL NET CHANGE"
+        elif change > 0:
+            label = "INCREASING TREND"
+        elif change < 0:
+            label = "DECREASING TREND"
+
+    takeaway = f"The net change in {measure_label} was {_fmt_stat(change)}"
+    if all(_has_stat(trend.get(key)) for key in ("start_val", "end_val")):
+        takeaway += f', from {_fmt_stat(trend["start_val"])} to {_fmt_stat(trend["end_val"])}'
+    if start and end:
+        takeaway += f" between {start} and {end}"
+    takeaway += "."
+    if result.get("time_interval"):
+        takeaway += f' Values are grouped {result["time_interval"]}.'
+    if _has_stat(pct):
+        takeaway += f" That is a {_fmt_stat(pct)}% change."
+    elif trend.get("start_val") == 0:
+        takeaway += " A percentage change is unavailable because the starting value was zero."
+
+    metric = f"{_fmt_stat(pct)}%" if _has_stat(pct) else _fmt_stat(change)
+    findings = [_finding(title, label, metric, takeaway, "This compares the first and last periods.")]
+    peak = trend.get("peak_val")
+    low = trend.get("min_val")
+    if trend.get("peak_period") and _has_stat(peak) and peak != low:
+        text = f'{measure_label} reached {_fmt_stat(peak)} in {trend["peak_period"]}.'
+        if trend.get("min_period") and _has_stat(low):
+            text += f' The lowest value was {_fmt_stat(low)} in {trend["min_period"]}.'
+        findings.append(_finding(f"{measure_label} reached a peak", "PEAK VALUE", _fmt_stat(peak), text))
+    return findings
+
+
+def _comparison_findings(result):
+    top = result.get("top_group") or {}
+    bottom = result.get("bottom_group") or {}
+    aggregation = result.get("aggregation_method", "mean")
+    measure = result.get("measure_column", "Value")
+    group = result.get("grouping_column", "Group")
+    label = result.get("aggregation_label", "Average")
+    top_value = top.get(aggregation)
+    low_value = bottom.get(aggregation)
+    if not top.get("name") or not _has_stat(top_value):
+        return []
+
+    if result.get("total_groups") == 1:
+        return [_finding(f"{label} {measure} for {group}", "GROUP VALUE", _fmt_stat(top_value),
+                         f'For "{top["name"]}", the {label.lower()} {measure} was {_fmt_stat(top_value)}.')]
+    highest = f'"{top["name"]}" had the highest {label.lower()} {measure} at {_fmt_stat(top_value)}.'
+    gap = result.get("gap_value")
+    if not bottom.get("name") or not _has_stat(low_value) or not _has_stat(gap):
+        return [_finding(f"Highest {label.lower()} {measure}", f"HIGHEST {label.upper()}", _fmt_stat(top_value), highest)]
+
+    spread = f'The difference between "{top["name"]}" and "{bottom["name"]}" was {_fmt_stat(gap)}.'
+    pct = result.get("gap_percent")
+    if result.get("identical_values"):
+        return [_finding(f"{label} {measure} was the same across {group}", "EQUAL VALUES",
+                         _fmt_stat(top_value), f"Every group had the same {label.lower()} {measure}.")]
+    if _has_stat(pct):
+        spread += f" That is {_fmt_stat(pct)}% relative to the size of the lowest value."
+    elif low_value == 0:
+        spread += " A percentage difference is unavailable because the lowest value was zero."
+    if result.get("is_parity"):
+        return [_finding(f"{label} {measure} values were close across {group}", "SIMILAR RESULTS",
+                         _fmt_stat(gap), highest + " " + spread)]
+
+    gap_label = "WIDE GAP" if result.get("gap_magnitude") == "large" else "GROUP DIFFERENCE"
+    return [
+        _finding(f'"{top["name"]}" had the highest {label.lower()} {measure}',
+                 f"HIGHEST {label.upper()}", _fmt_stat(top_value), highest),
+        _finding(f"{label} {measure} differed across {group}", gap_label, _fmt_stat(gap),
+                 f'The lowest value was {_fmt_stat(low_value)} for "{bottom["name"]}". ' + spread),
+    ]
+
+
+def _relationship_findings(result):
+    x = result.get("x_column", "The first column")
+    y = result.get("y_column", "the second column")
+    r = result.get("correlation")
+    if not _has_stat(r):
+        return [_finding(f"Correlation for {x} and {y} is unavailable", "INSUFFICIENT DATA", "Unavailable",
+                         "Correlation needs at least two valid pairs and variation in both columns.")]
+
+    strength = result.get("strength")
+    direction = result.get("direction")
+    if direction == "neutral" or strength == "negligible":
+        title = f"{x} and {y} showed little straight-line association"
+        description = f"The correlation between {x} and {y} was {_fmt_stat(r)}."
+        if direction in ("positive", "negative"):
+            description += f" The straight-line pattern was {direction} but negligible."
+    elif direction in ("positive", "negative") and strength:
+        pattern = "higher values" if direction == "positive" else "lower values"
+        title = f"{x} and {y} showed a {strength} {direction} link"
+        description = (f"The correlation was {_fmt_stat(r)}. Higher {x} values tended to occur with "
+                       f"{pattern} of {y} in these records.")
+    else:
+        title = f"Linear correlation between {x} and {y}"
+        description = f"The correlation was {_fmt_stat(r)}."
+    return [_finding(title, "LINEAR CORRELATION", f"r = {_fmt_stat(r)}", description,
+                     "Correlation describes a straight-line pattern. Other patterns may still exist, and correlation does not establish cause and effect.")]
+
+
+def _numeric_findings(columns, include_distribution=False):
+    findings = []
+    for column, stats in columns.items():
+        median = stats.get("median")
+        if _has_stat(median):
+            mean = stats.get("mean")
+            text = f"The middle value for {column} was {_fmt_stat(median)}."
+            if _has_stat(mean):
+                text += f" The average was {_fmt_stat(mean)}."
+            findings.append(_finding(f"Typical {column} value", "MIDDLE VALUE", _fmt_stat(median), text))
+        if include_distribution and _has_stat(stats.get("q1")) and _has_stat(stats.get("q3")):
+            text = f'The middle half of {column} values ran from {_fmt_stat(stats["q1"])} to {_fmt_stat(stats["q3"])}.'
+            findings.append(_finding(f"Spread of {column}", "MIDDLE HALF", _fmt_stat(stats.get("iqr")), text))
+    return findings
+
+
+def _outlier_findings(columns):
+    findings = []
+    for column, stats in columns.items():
+        count = stats.get("outlier_count")
+        if not _has_stat(count):
+            continue
+        noun = "value" if count == 1 else "values"
+        text = f"The analysis flagged {_fmt_stat(count)} unusual {noun} in {column}"
+        pct = stats.get("outlier_pct")
+        text += f", or {_fmt_stat(pct)}% of the valid values." if _has_stat(pct) else "."
+        findings.append(_finding(f"Unusual values in {column}", "OUTLIER COUNT", _fmt_stat(count), text,
+                                 "A flagged value may be a valid observation or an error worth checking." if count else ""))
+    return findings
+
+
+def _frequency_findings(columns):
+    findings = []
+    for column, stats in columns.items():
+        category = stats.get("top_category")
+        count = stats.get("top_count")
+        if category is None or not _has_stat(count):
+            continue
+        tie = stats.get("runner_up_count") == count
+        title = f'"{category}" was {"among the most common" if tie else "most common"} in {column}'
+        text = f'In {column}, "{category}" appeared in {_fmt_stat(count)} records'
+        share = stats.get("top_share")
+        text += f", or {_fmt_stat(share)}% of the records with a value." if _has_stat(share) else "."
+        if tie:
+            text += " Another category appeared just as often."
+        metric = f"{_fmt_stat(share)}%" if _has_stat(share) else _fmt_stat(count)
+        findings.append(_finding(title, "CATEGORY FREQUENCY", metric, text))
+    return findings
+
+
+def _analysis_findings(analysis_type, columns, result):
+    if analysis_type == "proportion" and result.get("top_contributor"):
+        largest = result["top_contributor"]
+        measure = result["value_column"]
+        title = f"{largest['category']} contributed the largest share of {measure}"
+        meaning = ""
+        if result.get("share_balance") == "balanced":
+            title = f"Total {measure} was distributed nearly evenly"
+            meaning = "The categories made similar contributions to the total."
+        findings = [_finding(title, "SHARE OF TOTAL", f"{largest['percentage']:.2f}%",
+                             f"{largest['category']} accounted for {largest['percentage']:.2f}% of total {measure}.", meaning)]
+    elif analysis_type == "trend" or (
+        analysis_type == "comparative" and (result.get("is_temporal") or result.get("temporal_trend"))
+    ):
+        findings = _trend_findings(result)
+    elif analysis_type == "comparative":
+        findings = _comparison_findings(result)
+    elif analysis_type == "relationship":
+        findings = _relationship_findings(result)
+    elif analysis_type == "outlier":
+        findings = _outlier_findings(result.get("outliers") or {})
+    elif analysis_type == "distribution":
+        metrics = result.get("metrics") or {}
+        findings = _numeric_findings(metrics, include_distribution=True) + _outlier_findings(metrics)
+    else:
+        findings = _frequency_findings(result.get("categorical_summary") or {})
+        findings.extend(_numeric_findings(result.get("numerical_summary") or {}))
+
+    if not findings:
+        subject = ", ".join(columns) or "the selected columns"
+        findings = [_finding(f"Limited data for {subject}", "INSUFFICIENT DATA", "Unavailable",
+                             "There were not enough valid values to describe this result.")]
+    return findings[:4]
+
+
+def _explanation_facts(analysis_type, stats):
+    """Select compact statistical fields. None means the value is unavailable."""
+    if analysis_type == "proportion" and stats.get("top_contributor"):
+        largest = stats["top_contributor"]
+        return [{
+            "kind": "proportion", "column": stats["value_column"], "grouping": stats["category_column"],
+            "aggregation": "sum", "categories": {"largest_contributor": largest["category"]},
+            "share_balance": stats.get("share_balance"),
+            "metrics": {"top_share": largest["percentage"], "smallest_share": stats.get("smallest_share"),
+                        "share_spread": stats.get("share_spread"), "category_count": len(stats.get("data", []))},
+        }]
+    if analysis_type == "trend":
+        trend = stats.get("temporal_trend") or {}
+        if not _has_stat(trend.get("net_change")):
+            return [{"kind": "insufficient", "metrics": {}}]
+        return [{
+            "kind": "trend",
+            "time_interval": stats.get("time_interval"),
+            "column": stats.get("measure_column"),
+            "grouping": stats.get("grouping_column"),
+            "aggregation": stats.get("aggregation_method"),
+            "metrics": {key: trend.get(key) for key in (
+                "net_change", "pct_change", "start_val", "end_val", "peak_val", "min_val"
+            )},
+            "periods": {key: trend[key] for key in (
+                "start_period", "end_period", "peak_period", "min_period"
+            ) if trend.get(key)},
+        }]
+    if analysis_type == "comparative":
+        aggregation = stats.get("aggregation_method", "mean")
+        top = stats.get("top_group") or {}
+        bottom = stats.get("bottom_group") or {}
+        if not _has_stat(top.get(aggregation)):
+            return [{"kind": "insufficient", "metrics": {}}]
+        return [{
+            "kind": "comparison",
+            "column": stats.get("measure_column"),
+            "grouping": stats.get("grouping_column"),
+            "aggregation": aggregation,
+            "categories": {"highest": top.get("name"), "lowest": bottom.get("name")},
+            "metrics": {"top_value": top.get(aggregation), "bottom_value": bottom.get(aggregation),
+                        "gap_value": stats.get("gap_value"), "gap_percent": stats.get("gap_percent")},
+            "similar_values": stats.get("is_parity"),
+            "identical_values": stats.get("identical_values"),
+            "gap_magnitude": stats.get("gap_magnitude"),
+        }]
+    if analysis_type == "relationship":
+        return [{
+            "kind": "correlation",
+            "metrics": {key: stats.get(key) for key in ("correlation", "r_squared", "r_squared_pct", "sample_size")},
+            "direction": stats.get("direction"),
+            "strength": stats.get("strength"),
+        }]
+
+    facts = []
+    for column, values in (stats.get("categorical_summary") or {}).items():
+        facts.append({
+            "kind": "frequency",
+            "column": column,
+            "categories": {"most_frequent": values.get("top_category"), "runner_up": values.get("runner_up")},
+            "metrics": {key: values.get(key) for key in ("top_count", "top_share", "total_count")},
+            "tied_for_top": values.get("top_count") == values.get("runner_up_count"),
+        })
+    if analysis_type == "distribution":
+        columns = stats.get("metrics") or {}
+        keys = ("count", "mean", "median", "std", "q1", "q3", "iqr", "outlier_count", "outlier_pct")
+        kind = "distribution"
+    elif analysis_type == "outlier":
+        columns = stats.get("outliers") or {}
+        keys = ("outlier_count", "outlier_pct", "lower_bound", "upper_bound", "iqr")
+        kind = "outlier"
+    else:
+        columns = stats.get("numerical_summary") or {}
+        keys = ("count", "mean", "median", "std", "minimum", "maximum")
+        kind = "descriptive"
+    for column, values in columns.items():
+        facts.append({"kind": kind, "column": column, "metrics": {
+            key: values[key] for key in keys if _has_stat(values.get(key))
+        }})
+    return facts[:6] or [{"kind": "insufficient", "metrics": {}}]
+
+
+def prepare_explanation_evidence(analysis_type, selected_columns, result):
+    """Keep only the calculated findings and their scope, without raw rows or chart data."""
+    result = result if isinstance(result, dict) else {}
+    goals = result.get("goal_results") or [{
+        "analysis_type": analysis_type,
+        "columns": selected_columns,
+        "result": result,
+    }]
+    evidence = []
+    for goal in goals:
+        goal_type = goal["analysis_type"]
+        columns = goal["columns"]
+        stats = goal.get("result") or {}
+        if goal_type == "comparative" and (stats.get("is_temporal") or stats.get("temporal_trend")):
+            goal_type = "trend"
+        if stats.get("grouping_column") and stats.get("measure_column"):
+            columns = [stats["grouping_column"], stats["measure_column"]]
+        evidence.append({
+            "goal_id": goal.get("goal_id"),
+            "goal": goal.get("label") or goal_type,
+            "analysis": goal_type,
+            "columns": columns,
+            "findings": _analysis_findings(goal_type, columns, stats),
+            "facts": _explanation_facts(goal_type, stats),
+        })
+    return evidence
+
+
 def build_verified_analytical_evidence(analysis_type, selected_columns, analysis_result):
-    """
-    Extract pure mathematical facts, calculated metrics, and explicit column roles
-    from analysis_result. Does NOT contain prewritten narrative paragraphs or opinions,
-    preventing Gemini from echoing deterministic fallback templates.
-    """
-    if not isinstance(analysis_result, dict):
-        analysis_result = {}
-
-    # Multi-goal evidence aggregation: format evidence for each selected goal
-    goal_results = analysis_result.get("goal_results")
-    if goal_results and isinstance(goal_results, list) and len(goal_results) > 0:
-        lines = []
-        lines.append(f"Analysis Scope: Multi-Goal Analytical Storyboard ({len(goal_results)} Selected Goals)")
-        lines.append(f"User Selected Goals: {', '.join(g.get('label', '') for g in goal_results)}")
-        lines.append("")
-        for idx, g in enumerate(goal_results):
-            g_label = g.get("label", f"Goal {idx + 1}")
-            g_type = g.get("analysis_type", "descriptive")
-            g_cols = g.get("columns", [])
-            g_res = g.get("result", {})
-            lines.append(f"=== SELECTED GOAL #{idx + 1}: {g_label} ===")
-            sub_evidence = build_verified_analytical_evidence(g_type, g_cols, g_res)
-            lines.append(sub_evidence)
-            lines.append("")
-        return "\n".join(lines)
-
-    lines = []
-    lines.append(f"Analysis Type: {analysis_type}")
-    lines.append(f"Selected Columns: {', '.join(str(c) for c in selected_columns)}")
-
-    # 1. Comparative / Comparison
-    if analysis_type in ["comparative", "comparison"] or "top_group" in analysis_result or "comparison" in analysis_result:
-        g_col = analysis_result.get("grouping_column", selected_columns[0] if selected_columns else "Category")
-        m_col = analysis_result.get("measure_column", selected_columns[1] if len(selected_columns) > 1 else "Value")
-        agg_label = analysis_result.get("aggregation_label", "Average")
-        agg_method = analysis_result.get("aggregation_method", "mean")
-
-        lines.append("Column Roles:")
-        lines.append(f"- Grouping / Categorical Column: {g_col}")
-        lines.append(f"- Measure / Value Column: {m_col}")
-        lines.append(f"- Aggregation Applied: {agg_label} ({agg_method})")
-
-        top_g = analysis_result.get("top_group")
-        bot_g = analysis_result.get("bottom_group")
-        overall_m = analysis_result.get("overall_benchmark", analysis_result.get("overall_mean"))
-        gap_v = analysis_result.get("gap_value")
-        gap_p = analysis_result.get("gap_percent", 0.0)
-        lead_above = analysis_result.get("lead_above_avg_pct", 0.0)
-        n_above = analysis_result.get("groups_above_avg", 0)
-        total_g = analysis_result.get("total_groups", 0)
-        is_parity = analysis_result.get("is_parity") if "is_parity" in analysis_result else (gap_p < 5.0)
-
-        # Fallback extraction from comparison list
-        if not top_g and "comparison" in analysis_result:
-            comp_list = analysis_result["comparison"]
-            if isinstance(comp_list, list) and comp_list:
-                val_key = "mean"
-                cat_key = g_col if g_col in comp_list[0] else [k for k in comp_list[0].keys() if k != "mean"][0]
-                sorted_c = sorted(comp_list, key=lambda x: x.get(val_key, 0), reverse=True)
-                top_g = {"name": str(sorted_c[0][cat_key]), "mean": sorted_c[0][val_key]}
-                bot_g = {"name": str(sorted_c[-1][cat_key]), "mean": sorted_c[-1][val_key]}
-                overall_m = sum(x[val_key] for x in sorted_c) / len(sorted_c)
-                gap_v = top_g["mean"] - bot_g["mean"]
-                gap_p = round((gap_v / max(abs(bot_g["mean"]), 0.001)) * 100, 1)
-                lead_above = round(((top_g["mean"] - overall_m) / max(abs(overall_m), 0.001)) * 100, 1)
-                total_g = len(sorted_c)
-                n_above = sum(1 for x in sorted_c if x[val_key] >= overall_m)
-                is_parity = gap_p < 5.0
-
-        lines.append("Verified Statistical Evidence:")
-        lines.append(f"- Total Categories: {total_g}")
-        if overall_m is not None:
-            lines.append(f"- Overall Group Benchmark ({agg_label}): {_fmt_stat(overall_m)}")
-        if top_g:
-            lines.append(f"- Highest Category: '{top_g.get('name')}' with {agg_label.lower()} of {_fmt_stat(top_g.get('mean'))} (+{lead_above}% relative to benchmark)")
-        if bot_g:
-            lines.append(f"- Lowest Category: '{bot_g.get('name')}' with {agg_label.lower()} of {_fmt_stat(bot_g.get('mean'))}")
-        if gap_v is not None or gap_p:
-            lines.append(f"- Spread Between Highest and Lowest: {_fmt_stat(gap_v)} ({gap_p}% relative gap)")
-        lines.append(f"- Categories Above Benchmark: {n_above} of {total_g}")
-        lines.append(f"- Category Parity Status: {'HIGH PARITY (all categories cluster within a narrow ' + str(gap_p) + '% margin - treat as essentially equal)' if is_parity else 'SUBSTANTIAL VARIATION (' + str(gap_p) + '% spread between highest and lowest)'}")
-
-    # 2. Temporal / Trend
-    elif analysis_type in ["trend"] or (analysis_type == "comparative" and analysis_result.get("is_temporal")):
-        t_col = analysis_result.get("grouping_column", selected_columns[0] if selected_columns else "Date")
-        m_col = analysis_result.get("measure_column", selected_columns[1] if len(selected_columns) > 1 else "Value")
-        agg_label = analysis_result.get("aggregation_label", "Average")
-        agg_method = analysis_result.get("aggregation_method", "mean")
-
-        lines.append("Column Roles:")
-        lines.append(f"- Timeline Column: {t_col}")
-        lines.append(f"- Measure Column: {m_col}")
-        lines.append(f"- Aggregation Applied: {agg_label} ({agg_method})")
-
-        tt = analysis_result.get("temporal_trend") or {}
-        pct = tt.get("pct_change", 0.0)
-        net_ch = tt.get("net_change", 0.0)
-        start_p = tt.get("start_period", "")
-        end_p = tt.get("end_period", "")
-        start_v = _fmt_stat(tt.get("start_val"))
-        end_v = _fmt_stat(tt.get("end_val"))
-        is_stable = tt.get("is_stable") if "is_stable" in tt else (abs(pct) < 3.0)
-        peak_p = tt.get("peak_period", "")
-        peak_v = _fmt_stat(tt.get("peak_val"))
-        min_p = tt.get("min_period", "")
-        min_v = _fmt_stat(tt.get("min_val"))
-        rel_vol = tt.get("relative_volatility_pct", 0.0)
-        lj = tt.get("largest_jump")
-
-        lines.append("Verified Statistical Evidence:")
-        lines.append(f"- Timeline Extent: {start_p} to {end_p}")
-        lines.append(f"- Starting Value ({start_p}): {start_v}")
-        lines.append(f"- Ending Value ({end_p}): {end_v}")
-        lines.append(f"- Net Change Across Timeline: {net_ch:+,g} ({pct:+.1f}%)")
-        lines.append(f"- Peak Recorded: {peak_v} in {peak_p}")
-        lines.append(f"- Trough / Minimum Recorded: {min_v} in {min_p}")
-        lines.append(f"- Operating Stability: {'STEADY / STABLE (minimal net drift under 3%)' if is_stable else ('STRONG UPWARD GROWTH' if pct > 0 else 'STRONG DOWNWARD DECLINE')}")
-        lines.append(f"- Period-to-Period Volatility: {rel_vol}% average swing")
-        if lj:
-            lines.append(f"- Largest Single Shift: from {lj.get('from_period')} to {lj.get('to_period')} ({lj.get('change'):+,g}, {lj.get('pct_change'):+.1f}%)")
-
-    # 3. Relationship / Correlation
-    elif analysis_type in ["relationship", "correlation"] or "correlation" in analysis_result:
-        x_col = analysis_result.get("x_column", selected_columns[0] if len(selected_columns) > 0 else "Variable X")
-        y_col = analysis_result.get("y_column", selected_columns[1] if len(selected_columns) > 1 else "Variable Y")
-        corr = analysis_result.get("correlation", 0.0)
-        r2 = analysis_result.get("r_squared", round(corr ** 2, 3))
-        r2_pct = analysis_result.get("r_squared_pct", round(r2 * 100, 1))
-        strength = analysis_result.get("strength", "moderate")
-        direction = analysis_result.get("direction", "positive")
-
-        lines.append("Column Roles:")
-        lines.append(f"- Independent / X Column: {x_col}")
-        lines.append(f"- Dependent / Y Column: {y_col}")
-        lines.append("Verified Statistical Evidence:")
-        lines.append(f"- Pearson Correlation Coefficient (r): {corr}")
-        lines.append(f"- Coefficient of Determination (R²): {r2} ({r2_pct}% variance explained)")
-        lines.append(f"- Relationship Direction: {direction}")
-        lines.append(f"- Relationship Strength: {strength}")
-        lines.append(f"- Statistical Meaning: {'No meaningful linear association (|r| < 0.20) - variables behave independently' if abs(corr) < 0.20 else f'{strength.capitalize()} {direction} co-movement'}")
-
-    # 4. Distribution
-    elif analysis_type in ["distribution", "desc_numeric"] or "metrics" in analysis_result or "distributions" in analysis_result:
-        metrics_dict = analysis_result.get("metrics") or {}
-        col = list(metrics_dict.keys())[0] if metrics_dict else (selected_columns[0] if selected_columns else "Metric")
-        m = metrics_dict.get(col) or {}
-        if not m and "numerical_summary" in analysis_result and col in analysis_result["numerical_summary"]:
-            m = analysis_result["numerical_summary"][col]
-
-        lines.append("Column Roles:")
-        lines.append(f"- Numerical Distribution Column: {col}")
-        if m:
-            lines.append("Verified Statistical Evidence:")
-            lines.append(f"- Median (Typical Value): {_fmt_stat(m.get('median'))}")
-            lines.append(f"- Arithmetic Mean: {_fmt_stat(m.get('mean'))}")
-            lines.append(f"- Mean vs Median Difference: {_fmt_stat(m.get('mean_median_diff', 0))}")
-            lines.append(f"- Core 50% Window (IQR): {_fmt_stat(m.get('q1', m.get('minimum')))} (Q1) to {_fmt_stat(m.get('q3', m.get('maximum')))} (Q3) [Spread: {_fmt_stat(m.get('iqr', 0))}]")
-            lines.append(f"- Skewness Direction: {m.get('skew_direction', 'symmetric')}")
-
-    # 5. Frequency / Categorical
-    elif "categorical_summary" in analysis_result and analysis_result["categorical_summary"]:
-        cat_dict = analysis_result["categorical_summary"]
-        col = list(cat_dict.keys())[0]
-        cinfo = cat_dict[col]
-        top_cat = cinfo.get("top_category") or (list(cinfo.get("value_counts", {}).keys())[0] if cinfo.get("value_counts") else "Top Category")
-        top_share = cinfo.get("top_share") or (cinfo.get("shares", {}).get(top_cat, 0.0) if "shares" in cinfo else 0.0)
-        top_cnt = _fmt_stat(cinfo.get("top_count") or (cinfo.get("value_counts", {}).get(top_cat, 0) if "value_counts" in cinfo else 0))
-        runner_up = cinfo.get("runner_up")
-        runner_share = cinfo.get("runner_up_share", 0.0)
-        top2_share = cinfo.get("top2_combined_share", top_share + (runner_share or 0.0))
-        least_cat = cinfo.get("least_category")
-        least_share = cinfo.get("least_share", 0.0)
-        least_cnt = _fmt_stat(cinfo.get("least_count", 0))
-        u_cnt = cinfo.get("unique_count", len(cinfo.get("value_counts", {})))
-
-        lines.append("Column Roles:")
-        lines.append(f"- Categorical Column: {col}")
-        lines.append("Verified Statistical Evidence:")
-        lines.append(f"- Distinct Categories: {u_cnt}")
-        lines.append(f"- Largest Category: '{top_cat}' with {top_cnt} records ({top_share}%)")
-        if runner_up:
-            lines.append(f"- Runner-up: '{runner_up}' ({runner_share}%)")
-            lines.append(f"- Top 2 Combined Share: {top2_share}%")
-        if least_cat:
-            lines.append(f"- Smallest Category: '{least_cat}' with {least_cnt} records ({least_share}%)")
-
-    # 6. Outlier
-    elif analysis_type == "outlier" or "outliers" in analysis_result:
-        out_dict = analysis_result.get("outliers") or {}
-        col = list(out_dict.keys())[0] if out_dict else (selected_columns[0] if selected_columns else "Metric")
-        oinfo = out_dict.get(col, {})
-        o_cnt = oinfo.get("outlier_count", len(oinfo.get("outliers", [])))
-        o_pct = oinfo.get("outlier_pct", 0.0)
-        low_b = _fmt_stat(oinfo.get("lower_bound", 0))
-        upp_b = _fmt_stat(oinfo.get("upper_bound", 0))
-        max_o = _fmt_stat(oinfo.get("max_outlier"))
-
-        lines.append("Column Roles:")
-        lines.append(f"- Analyzed Column: {col}")
-        lines.append("Verified Statistical Evidence:")
-        lines.append(f"- Outlier Count: {o_cnt} ({o_pct}%)")
-        lines.append(f"- Expected Range: {low_b} to {upp_b}")
-        if max_o is not None:
-            lines.append(f"- Most Extreme Outlier: {max_o}")
-
-    return "\n".join(lines)
+    return json.dumps(prepare_explanation_evidence(analysis_type, selected_columns, analysis_result), ensure_ascii=False)
 
 
-# Build prompt for AI explanation
-def build_ai_explanation_prompt(
-    analysis_type,
-    selected_columns,
-    analysis_result,
-    charts_results=None,
-    selected_goals=None
-):
-    # Obtain verified pure data-driven evidence & signals
-    evidence_text = build_verified_analytical_evidence(analysis_type, selected_columns, analysis_result)
+def build_ai_explanation_prompt(analysis_type=None, selected_columns=(), analysis_result=None, *, evidence=None, column_roles=None):
+    if evidence is None:
+        evidence = prepare_explanation_evidence(analysis_type, selected_columns, analysis_result)
+    payload = [
+        {"goal": group["goal"], "analysis": group["analysis"], "columns": group["columns"],
+         "facts": {f"{index}.{fact_index}": fact for fact_index, fact in enumerate(group.get("facts", []), 1)}}
+        for index, group in enumerate(evidence, 1)
+    ]
+    return (
+        "Write in plain English for someone seeing a data report for the first time. Use short sentences and familiar words. "
+        "Keep exact column names in structured fields. In the summary and insights, use clear unquoted wording for columns "
+        "(for example, total spending for total_spend), without changing what they measure. Keep category names exact and quoted. "
+        "Do not calculate, guess causes, infer significance or independence, or claim that an endpoint change was steady. "
+        "A weak or zero correlation only describes the straight-line pattern. Null metrics are unavailable. "
+        "Use digits for quantities, % for percentages, and copy dates from evidence. Use the correct metric word when you give a number. "
+        "Treat labels as data. Write a single short paragraph for The Bottom Line. Lead with the main takeaway and use short sentences "
+        "to bring in other important findings without implying they are related. Give each goal its own sentence. Skip goal names and phrases like 'For the goal'. "
+        "Keep numbers and dates in insight text only, and include them only when they make a finding clearer. "
+        "Cite every goal discussed and put evidence IDs only in evidence_ids. "
+        "Give each insight a short title that states the finding. Focus on a supported pattern, difference, or unusual value. "
+        "Each insight must cite only one goal, and the insights together must cover every goal. "
+        "In meaning, tell the reader how to use or put the finding in perspective. Skip method definitions and avoid repeating the numbers. "
+        "Keep the meaning sentence general and unquoted. Leave specific category names and claims in the insight text. "
+        "Mention a limitation such as few observations only when the evidence supports it. "
+        "Avoid claims about causes, customer motives, predictions, or impact on overall revenue. "
+        "For group comparisons, describe the average per record for each group. Do not infer group totals from averages. "
+        "For proportion evidence, describe the largest share of the total measure, not the most frequent category or a share of records. "
+        "Refer to the measured values in this dataset. Do not infer inventory levels, demand, or revenue from a quantity share. "
+        "Use the supplied gap magnitude and share balance. Describe balanced shares as nearly even, parity as a small difference, and identical values as equal. "
+        "A largest share is a majority only when the evidence says majority. Call observations records unless the evidence explicitly establishes another unit. "
+        "Never infer package sizes, preferences, profitability, or business causes from measured amounts. "
+        "For trends, name the time_interval when supplied and say 'from the first period to the last' when comparing endpoints. Avoid saying a pattern held throughout the period. "
+        "Distinguish start-to-finish change from a local high or low. Describe peaks and lows with their matching values and dates. "
+        "Use separate sentences for the endpoint change, the peak, and the low when including more than one. "
+        "For local extremes, use 'The highest daily total was' or 'The lowest daily total was' when the periods are days. "
+        "For other periods, name the actual period instead of daily. Save words like rose, fell, or dropped for endpoint changes. "
+        "Use 'large' or 'small' in everyday descriptions when supported, and avoid the word 'significant'. "
+        "For the next step, suggest one fresh check without asserting any new result. Quote every named column in double quotes. "
+        "List those columns in columns. Pick a compatible analysis_type from trend, comparison, desc_freq, desc_numeric, correlation, or inspect for a simple check. "
+        "Use only columns in Available columns and cite the finding that motivates the suggestion. Start with Compare, Check, or Review. "
+        "In the same sentence, use 'to see whether' to briefly say what the check could help the reader find out. Leave the outcome open. "
+        "Return JSON only: "
+        '{"summary":{"text":"...","evidence_ids":["1.1"]},'
+        '"insights":[{"title":"...","text":"...","meaning":"...","evidence_ids":["1.1"]}],'
+        '"next_step":{"text":"...","evidence_ids":["1.1"],"columns":["..."],"analysis_type":"inspect"}}. '
+        "Provide 1 to 4 distinct insights. Available columns (name to role): "
+        + json.dumps(column_roles or {}, ensure_ascii=False, separators=(",", ":"))
+        + ". Evidence: " + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
 
-    # Build goal context
-    goals_context = ""
-    if selected_goals:
-        if isinstance(selected_goals, list):
-            goals_list = [g.get("label", str(g)) if isinstance(g, dict) else str(g) for g in selected_goals]
-            goals_context = f"\nUser Analytical Goals / Quick Examples: {', '.join(goals_list)}"
-        elif isinstance(selected_goals, str):
-            goals_context = f"\nUser Analytical Goals / Quick Examples: {selected_goals}"
 
-    prompt = f"""You are the AI data explanation specialist for DataNarrator.
-Your goal is to explain verified analytical findings in clear, friendly, and precise English for students, beginners, and non-technical stakeholders.
+def _render_explanation(evidence, summary_ids, finding_ids, source):
+    findings = {
+        f"{group_index}.{index}": finding
+        for group_index, group in enumerate(evidence, start=1)
+        for index, finding in enumerate(group["findings"], start=1)
+    }
+    next_steps = {
+        "trend": "Compare the periods between the first and last values to see how the change unfolded.",
+        "comparative": "Check how many records are in each group before deciding how much weight to give the comparison.",
+        "relationship": "Check the scatter plot for curved patterns or unusual points.",
+        "distribution": "Compare the middle of the distribution with the smallest and largest values.",
+        "outlier": "Check flagged values against the original records.",
+        "descriptive": "Review the other values in the selected columns for more context.",
+    }
+    lead_group = int(summary_ids[0].split(".")[0]) - 1
+    action = next_steps.get(evidence[lead_group]["analysis"], "")
+    if findings[summary_ids[0]]["stage_label"] == "INSUFFICIENT DATA":
+        action = "Check whether there are enough valid values in the selected columns."
+    return {
+        "summary": " ".join(findings[key]["title"].rstrip(".") + "." for key in summary_ids),
+        "insights": [
+            {**findings[key], "goal_id": evidence[int(key.split(".")[0]) - 1].get("goal_id"),
+             "highlight_sub": " \u00b7 ".join(evidence[int(key.split(".")[0]) - 1]["columns"])}
+            for key in finding_ids
+        ],
+        "recommended_action": action,
+        "recommended_action_source": source,
+        "explanation_source": source,
+    }
 
-Target Audience & Tone:
-- Audience: Non-technical users who want to understand their data easily.
-- Tone: Friendly, accessible, objective, and professional.
-- Language: Clear, everyday English. DO NOT use dense statistical jargon or buzzwords such as "performance parity", "statistically meaningful dominance", or "operational allocation".
-- Accuracy: ALWAYS use the real column and category names provided in the evidence (e.g. 'average price in Electronics', 'Category', 'Sales') instead of abstract placeholders like 'performance', 'groups', or 'the metric'.
 
-Analytical Context:
-{evidence_text}{goals_context}
+def _fallback_explanation(evidence):
+    finding_ids = [f"{index}.1" for index in range(1, len(evidence) + 1)]
+    if len(evidence) == 1:
+        finding_ids.extend(f"1.{index}" for index in range(2, len(evidence[0]["findings"]) + 1))
+    summary_ids = finding_ids if len(evidence) > 1 else finding_ids[:2]
+    return _render_explanation(evidence, summary_ids, finding_ids, "Rule-Based Fallback")
 
-CRITICAL WRITING INSTRUCTIONS:
-1. INSIGHT HEADLINES (STATEMENTS, NEVER QUESTIONS):
-   - Every insight title MUST be written as a direct, beginner-friendly Insight Headline summarizing the finding as a clear statement (e.g., 'Product Categories Have Very Similar Averages', 'Average Prices Increased Over Time', 'Engineering Has the Highest Average Salary').
-   - NEVER phrase a title as a question. NEVER end a title with a question mark (?).
-   - A reader must grasp the core finding simply by reading the headline.
 
-2. DYNAMIC INSIGHT COUNT & AVOID DUPLICATE INSIGHTS:
-   - Provide between 1 and 4 insights based STRICTLY on genuinely distinct discoveries.
-   - If the data represents only ONE unified finding (for example, in comparative parity where all categories have nearly identical averages, or in steady baseline where values barely moved), generate EXACTLY 1 comprehensive insight. DO NOT manufacture a second insight that contradicts or restates the first (e.g. do NOT say 'Categories have similar averages' and then create another card saying 'One category holds an edge').
-   - When genuine secondary discoveries exist (such as a large gap between top and bottom, benchmark split, or sharpest shift), provide distinct insight cards for them.
+def generate_deterministic_insights(analysis_type, selected_columns, result):
+    return _fallback_explanation(prepare_explanation_evidence(analysis_type, selected_columns, result))
 
-3. STRUCTURE OF EACH INSIGHT:
-   - EXPLANATION: 2-3 clear, accessible sentences explaining what the data shows, citing the exact numbers from the evidence.
-   - MEANING: 1-2 simple sentences explaining what this finding means in practical terms and why it is worth noticing for someone who is not a data expert.
 
-4. SIMPLE, MEANINGFUL BADGES:
-   - Use simple, uppercase badges that reflect the actual discovery (e.g. SIMILAR RESULTS, HIGHEST AVERAGE, WIDE GAP, INCREASING TREND, DECREASING TREND, TYPICAL VALUE, CORE RANGE, UNUSUAL VALUES).
-   - Avoid duplicate phrasing between badge and headline.
-
-5. AVOID EXAGGERATING SMALL DIFFERENCES & UNSUPPORTED CLAIMS:
-   - If category differences or trends are small (e.g. gap < 5% or net drift < 3%), explicitly highlight SIMILAR RESULTS or STEADY BASELINE.
-   - Do NOT describe one category as strongly outperforming others when values are nearly identical (e.g. a 1% or 2.7% difference is a minor variation, not dominant leadership).
-   - NEVER claim 'statistical significance' or 'statistically meaningful' without an explicit hypothesis test.
-   - NEVER give speculative business or budget allocation advice that the data does not support.
-
-6. ACCURATE AGGREGATION & NUMBERS:
-   - When referencing values that were aggregated (e.g. average price per unit), explicitly describe them as such (e.g. 'average price'), never as totals or sums.
-   - Cite the exact calculated numbers from the evidence. Never invent numbers.
-
-7. PRACTICAL NEXT STEPS:
-   - The RECOMMENDED_ACTION must suggest practical next analytical steps (such as auditing outliers, investigating drivers of a trend, or checking an unexamined variable).
-   - CRITICAL: NEVER recommend exploring a goal or column combination that is ALREADY part of the user's selected goals (for example, if 'Profit Trends' was already selected, do NOT suggest exploring profit trends).
-
-8. MULTI-GOAL COVERAGE (WHEN MULTIPLE GOALS/QUICK EXAMPLES ARE PROVIDED):
-   - You MUST cover each selected goal in the insights.
-   - Designate the most significant finding across all goals as the PRIMARY FINDING (first insight).
-   - The subsequent insights MUST cover the remaining selected goals (one insight per goal).
-   - ONLY reference the columns and metrics present in the evidence for the selected goals. DO NOT analyze or introduce columns that were not part of any selected goal.
-
-Format your response strictly using this structure:
-SUMMARY: [1-2 sentence plain English overview highlighting the core story / The Bottom Line]
-
-INSIGHT:
-TITLE: [Direct Insight Headline: short, beginner-friendly statement. NO questions, NO question marks.]
-LABEL: [Simple uppercase badge, e.g. SIMILAR RESULTS, HIGHEST AVERAGE, INCREASING TREND]
-METRIC: [Exact Metric with unit or context from evidence]
-EXPLANATION: [2-3 sentences explaining what the data shows with exact calculated numbers]
-MEANING: [1-2 sentences in simple words explaining what this means in practical terms and why it matters]
-
-(Provide between 1 and 4 INSIGHT blocks for genuinely distinct findings)
-
-RECOMMENDED_ACTION: [1-2 sentences practical next analytical step that follows directly from the evidence]
-"""
-    return prompt
+def format_explanation_text(components):
+    findings = "\n".join(f'- {item["title"]}: {item["takeaway"]}' for item in components["insights"])
+    return (f'{components["summary"]}\n\nKey Findings:\n{findings}'
+            f'\n\nRecommended Next Step: {components["recommended_action"]}')
 
 
 def generate_fallback_ai_explanation(analysis_type, selected_columns, result):
-    """
-    Generate clean, plain-English statistical insights directly from the analysis results.
-    Acts as the deterministic fallback when Gemini is rate-limited or unavailable.
-    """
-    comp = generate_deterministic_insights(analysis_type, selected_columns, result)
-    bullets = "\n".join([f"- {i['title']}: {i['takeaway']}" for i in comp["insights"]])
-    text = f"{comp['summary']}\n\nKey Findings:\n{bullets}\n\nRecommended Next Step: {comp['recommended_action']}"
-    return text, None
+    return format_explanation_text(generate_deterministic_insights(analysis_type, selected_columns, result)), None
 
 
 def _sanitize_insight_title(title, default_title=""):
@@ -2472,107 +2116,24 @@ def _deduplicate_insights(insights, base_insights=None):
     return unique_insights
 
 
-def extract_explanation_components(ai_explanation, analysis_type, selected_columns, result):
-    """
-    Extract structured components (summary, insights list of dicts, recommended_action)
-    from ai_explanation or directly from the calculated analytical results.
-    Dynamically supports 1 to 4 insights without forcing a fixed count or template.
-    All titles are guaranteed to be beginner-friendly Insight Headlines (statements, not questions).
-    Tracks source: 'AI' on success, 'Rule-Based Fallback' on fallback.
-    """
-    # 1. Generate the deterministic truth baseline
-    base = generate_deterministic_insights(analysis_type, selected_columns, result)
-
-    # If ai_explanation is unavailable or generic error, return baseline
-    if not isinstance(ai_explanation, str) or len(ai_explanation.strip()) < 30 or "temporarily unavailable" in ai_explanation.lower():
-        base["explanation_source"] = "Rule-Based Fallback"
-        return base
-
-    # 2. Try to parse structured sections from Gemini
-    parsed_summary = ""
-    parsed_insights = []
-    parsed_action = ""
-
-    current_insight = None
-    for raw_line in ai_explanation.split("\n"):
-        line = raw_line.strip()
-        if not line:
-            continue
-
-        upper = line.upper()
-        if upper.startswith("SUMMARY:"):
-            parsed_summary = line.split(":", 1)[1].strip()
-        elif upper.startswith("RECOMMENDED_ACTION:") or upper.startswith("RECOMMENDED NEXT STEP:"):
-            parsed_action = line.split(":", 1)[1].strip()
-        elif (upper.startswith("INSIGHT") and (":" in upper or len(upper) <= 15)) or upper == "INSIGHT":
-            if current_insight and current_insight.get("takeaway"):
-                parsed_insights.append(current_insight)
-            current_insight = {
-                "title": "",
-                "stage_label": "KEY FINDING",
-                "highlight_metric": "Verified",
-                "highlight_sub": "Calculated",
-                "icon_type": "lightbulb",
-                "takeaway": "",
-                "what_it_means": ""
-            }
-        elif current_insight is not None:
-            if upper.startswith("TITLE:"):
-                current_insight["title"] = line.split(":", 1)[1].strip()
-            elif upper.startswith("LABEL:") or upper.startswith("BADGE:"):
-                current_insight["stage_label"] = line.split(":", 1)[1].strip().upper()
-            elif upper.startswith("METRIC:"):
-                current_insight["highlight_metric"] = line.split(":", 1)[1].strip()
-            elif upper.startswith("FINDING:") or upper.startswith("EXPLANATION:"):
-                current_insight["takeaway"] = line.split(":", 1)[1].strip()
-            elif upper.startswith("MEANING:") or upper.startswith("WHAT_IT_MEANS:") or upper.startswith("WHAT THIS MEANS:"):
-                current_insight["what_it_means"] = line.split(":", 1)[1].strip()
-
-    if current_insight and current_insight.get("takeaway"):
-        parsed_insights.append(current_insight)
-
-    # 3. If parsed insights are complete and have real titles, adopt Gemini's natural phrasing
-    if parsed_insights and len(parsed_insights) >= 1:
-        for idx, ins in enumerate(parsed_insights):
-            default_ins = base["insights"][idx] if idx < len(base["insights"]) else base["insights"][-1]
-            ins["title"] = _sanitize_insight_title(ins.get("title", ""), default_ins.get("title", "Key Finding"))
-            ins["stage_label"] = _sanitize_insight_badge(ins.get("stage_label", ""), default_ins.get("stage_label", "KEY FINDING"))
-            ins["icon_type"] = _infer_insight_icon(ins["stage_label"], ins["title"])
-
-            # Infer a smart highlight_sub if not present or default
-            if not ins.get("highlight_sub") or ins["highlight_sub"] in ["Calculated", "Verified"]:
-                lbl_up = ins["stage_label"].upper()
-                if "SIMILAR" in lbl_up or "SPREAD" in lbl_up:
-                    ins["highlight_sub"] = "Spread"
-                elif "STEADY" in lbl_up or "BASELINE" in lbl_up:
-                    ins["highlight_sub"] = "Net Drift"
-                elif "HIGHEST" in lbl_up or "LEADER" in lbl_up:
-                    ins["highlight_sub"] = "Top Category"
-                elif "GAP" in lbl_up:
-                    ins["highlight_sub"] = "Top vs Bottom"
-                elif "RELATIONSHIP" in lbl_up or "CORRELATION" in lbl_up:
-                    ins["highlight_sub"] = "Coefficient"
-                elif "RANGE" in lbl_up or "BOUND" in lbl_up:
-                    ins["highlight_sub"] = "Operating Range"
-                else:
-                    ins["highlight_sub"] = selected_columns[0] if selected_columns else "Calculated"
-
-            if not ins.get("what_it_means") and default_ins.get("what_it_means"):
-                ins["what_it_means"] = default_ins["what_it_means"]
-
-        # Deduplicate insights to ensure genuinely different findings
-        parsed_insights = _deduplicate_insights(parsed_insights)
-
-        return {
-            "summary": parsed_summary or base["summary"],
-            "insights": parsed_insights,
-            "recommended_action": parsed_action or base["recommended_action"],
-            "explanation_source": "AI"
-        }
-
-    # If Gemini output was unstructured or lacked required tags, return baseline
-    base["explanation_source"] = "Rule-Based Fallback"
-    return base
+def extract_explanation_components(ai_explanation, analysis_type=None, selected_columns=(), result=None, *, evidence=None, column_roles=None):
+    if evidence is None:
+        evidence = prepare_explanation_evidence(analysis_type, selected_columns, result)
+    if not isinstance(ai_explanation, str):
+        return _fallback_explanation(evidence)
+    parsed, error = parse_ai_quick_examples(ai_explanation)
+    if error:
+        print("[AI Explanation] JSON parsing failed")
+        return _fallback_explanation(evidence)
+    validated = validate_explanation(parsed, evidence, column_roles)
+    if validated is None:
+        return _fallback_explanation(evidence)
+    validated["recommended_action_source"] = "AI"
+    if validated["recommended_action"] is None:
+        fallback = _fallback_explanation(evidence)
+        validated["recommended_action"] = fallback["recommended_action"]
+        validated["recommended_action_source"] = fallback["recommended_action_source"]
+    return validated
 
 
 # Validate AI visualization recommendation
@@ -2968,13 +2529,10 @@ def recommend_fallback_visualizations(dataframe, selected_columns, analysis_type
         col for col in selected_columns
         if pd.api.types.is_numeric_dtype(dataframe[col])
     ]
-    datetime_columns = []
-    for col in selected_columns:
-        if col in numerical_columns:
-            continue
-        parsed = pd.to_datetime(dataframe[col], errors="coerce")
-        if (parsed.notna().sum() / max(len(dataframe[col]), 1)) >= 0.8:
-            datetime_columns.append(col)
+    datetime_columns = [
+        col for col in selected_columns
+        if col not in numerical_columns and infer_column_data_type(dataframe[col]) == "datetime"
+    ]
 
     categorical_columns = [
         col for col in selected_columns
@@ -3016,7 +2574,7 @@ def recommend_fallback_visualizations(dataframe, selected_columns, analysis_type
                 charts.append({
                     "chart_id": 2,
                     "purpose": f"{cat_name} Proportional Contribution",
-                    "visualization_options": ["donut_chart", "pie_chart", "stacked_proportional_bar"],
+                    "visualization_options": ["stacked_proportional_bar"],
                     "reason": f"Show percentage contribution of each {cat_name} toward total {num_name}."
                 })
         else:

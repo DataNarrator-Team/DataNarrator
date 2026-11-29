@@ -1,10 +1,17 @@
 import numpy as np
 import pandas as pd
 
+from services.dataset_service import infer_column_data_type
+
 import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from matplotlib.lines import Line2D
+from matplotlib.path import Path
+from matplotlib.patches import PathPatch
+from textwrap import fill, wrap
 import io
 
 from reportlab.lib.pagesizes import A4
@@ -80,34 +87,8 @@ def validate_visualization_for_analysis(
     datetime_columns = []
 
     for column in selected_columns:
-
-        if column in numerical_columns:
-            continue
-
-        column_data = dataframe[column]
-
-        # التحقق من نوع البيانات الأصلي
-        if pd.api.types.is_datetime64_any_dtype(
-            column_data
-        ):
+        if column not in numerical_columns and infer_column_data_type(dataframe[column]) == "datetime":
             datetime_columns.append(column)
-
-        else:
-            # محاولة تحويل القيم النصية إلى تواريخ
-            parsed_dates = pd.to_datetime(
-                column_data,
-                errors="coerce"
-            )
-
-            # اعتبار العمود تاريخًا إذا كانت 80% من قيمه تواريخ صحيحة
-            valid_date_ratio = (
-                parsed_dates.notna().sum()
-                / max(len(column_data), 1)
-            )
-
-            if valid_date_ratio >= 0.8:
-
-                datetime_columns.append(column)
 
     # تحديد الأعمدة التصنيفية
     categorical_columns = [
@@ -226,6 +207,11 @@ def validate_visualization_for_analysis(
         }
 
     # إرجاع نجاح التحقق
+    if visualization_type in ("pie_chart", "donut_chart", "stacked_proportional_bar"):
+        _, error = execute_visualization(dataframe, selected_columns, visualization_type)
+        if error:
+            return {"is_valid": False, "error": error}
+
     return {
         "is_valid": True,
         "error": None
@@ -263,6 +249,7 @@ def execute_frequency_histogram(
             .astype(float)
             .to_numpy()
         )
+        values = values[np.isfinite(values)]
 
         if len(values) == 0:
             continue
@@ -373,6 +360,7 @@ def execute_box_plot(
                     .dropna()
                     .astype(float)
                 )
+                values = values[np.isfinite(values)]
 
                 if values.empty:
                     continue
@@ -424,6 +412,7 @@ def execute_box_plot(
                 .dropna()
                 .astype(float)
             )
+            values = values[np.isfinite(values)]
 
             if values.empty:
                 continue
@@ -530,112 +519,33 @@ def execute_frequency_bar_chart(
     }, None
 
 
-# Execute pie chart
-def execute_pie_chart(
-    dataframe,
-    selected_columns
-):
-
-    categorical_columns = [
-        column
-        for column in selected_columns
-        if not pd.api.types.is_numeric_dtype(
-            dataframe[column]
-        )
-        and not pd.api.types.is_datetime64_any_dtype(
-            dataframe[column]
-        )
-    ]
-
-    if not categorical_columns:
-
-        return None, (
-            "Pie chart requires at least one "
-            "categorical column."
-        )
+def execute_frequency_proportions(dataframe, selected_columns, chart_type):
+    frequency, error = execute_frequency_bar_chart(dataframe, selected_columns)
+    if error:
+        return None, error
 
     charts = []
+    for chart in frequency["charts"]:
+        if infer_column_data_type(dataframe[chart["column"]]) == "datetime":
+            continue
+        total = sum(row["count"] for row in chart["data"])
+        if total > 0:
+            for row in chart["data"]:
+                row["percentage"] = row["count"] / total * 100
+            charts.append(chart)
 
-    for column in categorical_columns:
-
-        value_counts = (
-            dataframe[column]
-            .dropna()
-            .value_counts()
-        )
-
-        data = []
-
-        for category, count in value_counts.items():
-
-            data.append({
-                "category": str(category),
-                "count": int(count)
-            })
-
-        charts.append({
-            "column": column,
-            "data": data
-        })
-
-    return {
-        "visualization_type": "pie_chart",
-        "charts": charts
-    }, None
+    if not charts:
+        return None, "Proportions require at least one valid category."
+    return {"visualization_type": chart_type, "charts": charts}, None
 
 
-# Execute donut chart
-def execute_donut_chart(
-    dataframe,
-    selected_columns
-):
+def execute_pie_chart(dataframe, selected_columns):
+    return execute_frequency_proportions(dataframe, selected_columns, "pie_chart")
 
-    categorical_columns = [
-        column
-        for column in selected_columns
-        if not pd.api.types.is_numeric_dtype(
-            dataframe[column]
-        )
-        and not pd.api.types.is_datetime64_any_dtype(
-            dataframe[column]
-        )
-    ]
 
-    if not categorical_columns:
+def execute_donut_chart(dataframe, selected_columns):
+    return execute_frequency_proportions(dataframe, selected_columns, "donut_chart")
 
-        return None, (
-            "Donut chart requires at least one "
-            "categorical column."
-        )
-
-    charts = []
-
-    for column in categorical_columns:
-
-        value_counts = (
-            dataframe[column]
-            .dropna()
-            .value_counts()
-        )
-
-        data = []
-
-        for category, count in value_counts.items():
-
-            data.append({
-                "category": str(category),
-                "count": int(count)
-            })
-
-        charts.append({
-            "column": column,
-            "data": data
-        })
-
-    return {
-        "visualization_type": "donut_chart",
-        "charts": charts
-    }, None
 
 # Prepare categorical and numerical data
 def prepare_categorical_numerical_data(
@@ -682,7 +592,7 @@ def prepare_categorical_numerical_data(
 
     grouped_data = (
         selected_data
-        .groupby(grouping_column)[measure_column]
+        .groupby(grouping_column, observed=True)[measure_column]
         .agg(aggregation_method)
         .reset_index()
     )
@@ -710,113 +620,38 @@ def prepare_categorical_numerical_data(
     )
 
 
-# Execute vertical bar chart
-def execute_vertical_bar_chart(
-    dataframe,
-    selected_columns
-):
+def execute_comparative_chart(dataframe, selected_columns, chart_type):
+    from services.analysis_service import execute_comparative_analysis
 
-    grouped_data, column_info, error = (
-        prepare_categorical_numerical_data(
-            dataframe,
-            selected_columns,
-            aggregation_method="mean"
-        )
-    )
+    result = execute_comparative_analysis(dataframe, selected_columns)
+    if "error" in result:
+        return None, result["error"]
 
-    if error:
-        return None, error
-
+    category = result["grouping_column"]
+    aggregation = result["aggregation_method"]
     return {
-        "visualization_type": "vertical_bar_chart",
-        "category_column": column_info["grouping_column"],
-        "value_column": column_info["measure_column"],
-        "aggregation_method": "mean",
-        "aggregation_label": "Average",
-        "data": grouped_data.to_dict(
-            orient="records"
-        )
-    }, None
-
-
-# Execute horizontal bar chart
-def execute_horizontal_bar_chart(
-    dataframe,
-    selected_columns
-):
-
-    grouped_data, column_info, error = (
-        prepare_categorical_numerical_data(
-            dataframe,
-            selected_columns,
-            aggregation_method="mean"
-        )
-    )
-
-    if error:
-        return None, error
-
-    return {
-        "visualization_type": "horizontal_bar_chart",
-        "category_column": column_info["grouping_column"],
-        "value_column": column_info["measure_column"],
-        "aggregation_method": "mean",
-        "aggregation_label": "Average",
-        "data": grouped_data.to_dict(
-            orient="records"
-        )
-    }, None
-
-# Execute lollipop chart
-def execute_lollipop_chart(
-    dataframe,
-    selected_columns
-):
-
-    grouped_data, column_info, error = (
-        prepare_categorical_numerical_data(
-            dataframe,
-            selected_columns,
-            aggregation_method="mean"
-        )
-    )
-
-    if error:
-        return None, error
-
-    return {
-        "visualization_type": "lollipop_chart",
-        "category_column": column_info["grouping_column"],
-        "value_column": column_info["measure_column"],
-        "aggregation_method": "mean",
-        "aggregation_label": "Average",
-        "data": grouped_data.to_dict(
-            orient="records"
-        )
-    }, None
-
-    grouped_data, column_info, error = (
-        prepare_categorical_numerical_data(
-            dataframe,
-            selected_columns
-        )
-    )
-
-    if error:
-        return None, error
-
-    return {
-        "visualization_type": "lollipop_chart",
-        "category_column": column_info[
-            "grouping_column"
+        "visualization_type": chart_type,
+        "category_column": category,
+        "value_column": result["measure_column"],
+        "aggregation_method": aggregation,
+        "aggregation_label": result["aggregation_label"],
+        "data": [
+            {"category": str(row[category]), "value": row[aggregation]}
+            for row in result["comparison"]
         ],
-        "value_column": column_info[
-            "measure_column"
-        ],
-        "data": grouped_data.to_dict(
-            orient="records"
-        )
     }, None
+
+
+def execute_vertical_bar_chart(dataframe, selected_columns):
+    return execute_comparative_chart(dataframe, selected_columns, "vertical_bar_chart")
+
+
+def execute_horizontal_bar_chart(dataframe, selected_columns):
+    return execute_comparative_chart(dataframe, selected_columns, "horizontal_bar_chart")
+
+
+def execute_lollipop_chart(dataframe, selected_columns):
+    return execute_comparative_chart(dataframe, selected_columns, "lollipop_chart")
 
 
 # Execute proportional bar chart
@@ -835,14 +670,10 @@ def execute_stacked_proportional_bar(
     if error:
         return None, error
 
+    measure = dataframe.dropna(subset=[column_info["grouping_column"]])[column_info["measure_column"]].dropna()
     total = grouped_data["value"].sum()
-
-    if total == 0:
-
-        return None, (
-            "Cannot calculate proportions "
-            "when the total value is zero."
-        )
+    if (measure < 0).any() or not np.isfinite(total) or total <= 0:
+        return None, "Proportions require non-negative values and a finite total greater than zero."
 
     data = []
 
@@ -861,6 +692,14 @@ def execute_stacked_proportional_bar(
             )
         })
 
+    shares = [row["percentage"] for row in data]
+    spread = max(shares) - min(shares)
+    balance = "varied"
+    # For wording, compare the spread with one equal share of the total.
+    if len(shares) > 1 and spread <= 0.2 * (100 / len(shares)):
+        balance = "balanced"
+    elif max(shares) > 50:
+        balance = "majority"
     return {
         "visualization_type": (
             "stacked_proportional_bar"
@@ -871,6 +710,12 @@ def execute_stacked_proportional_bar(
         "value_column": column_info[
             "measure_column"
         ],
+        "aggregation_method": "sum",
+        "aggregation_label": "Share of total",
+        "top_contributor": max(data, key=lambda row: row["percentage"]),
+        "share_balance": balance,
+        "share_spread": spread,
+        "smallest_share": min(shares),
         "data": data
     }, None
 
@@ -881,74 +726,33 @@ def execute_line_chart(
     selected_columns
 ):
 
-    datetime_columns = [
-        column
-        for column in selected_columns
-        if pd.api.types.is_datetime64_any_dtype(
-            dataframe[column]
-        )
+    from services.analysis_service import execute_comparative_analysis
+
+    result = execute_comparative_analysis(dataframe, selected_columns)
+    return build_trend_chart(result, "line_chart")
+
+
+def build_trend_chart(result, chart_type):
+    if "error" in result:
+        return None, result["error"]
+    if not result["is_temporal"]:
+        return None, "Line chart requires a date column and a numeric measure."
+
+    date_column = result["grouping_column"]
+    aggregation = result["aggregation_method"]
+    data = [
+        {"date": pd.Timestamp(row[date_column]).isoformat(), "value": row[aggregation]}
+        for row in result["comparison"]
     ]
-
-    numerical_columns = [
-        column
-        for column in selected_columns
-        if pd.api.types.is_numeric_dtype(
-            dataframe[column]
-        )
-    ]
-
-    if not datetime_columns:
-
-        return None, (
-            "Line chart requires "
-            "a datetime column."
-        )
-
-    if not numerical_columns:
-
-        return None, (
-            "Line chart requires "
-            "a numerical column."
-        )
-
-    date_column = datetime_columns[0]
-    measure_column = numerical_columns[0]
-
-    from services.analysis_service import determine_measure_aggregation
-    agg_method = determine_measure_aggregation(measure_column)
-
-    selected_data = dataframe[
-        [date_column, measure_column]
-    ].dropna()
-
-    grouped_data = (
-        selected_data
-        .groupby(date_column)[measure_column]
-        .agg(agg_method)
-        .reset_index()
-        .sort_values(date_column)
-    )
-
-    data = []
-
-    for _, row in grouped_data.iterrows():
-        dt_val = row[date_column]
-        date_str = dt_val.isoformat() if hasattr(dt_val, "isoformat") else str(dt_val)
-
-        data.append({
-            "date": date_str,
-            "value": float(
-                round(row[measure_column], 2)
-            )
-        })
-
     return {
-        "visualization_type": "line_chart",
+        "visualization_type": chart_type,
         "x_column": date_column,
-        "y_column": measure_column,
-        "aggregation_method": agg_method,
-        "aggregation_label": "Average" if agg_method == "mean" else "Total",
-        "data": data
+        "y_column": result["measure_column"],
+        "aggregation_method": aggregation,
+        "aggregation_label": result["aggregation_label"],
+        "time_interval": result.get("time_interval"),
+        "time_intervals": result.get("time_intervals", []),
+        "data": data,
     }, None
 
 
@@ -1028,57 +832,30 @@ def execute_scatter_plot_with_trendline(
             f"Column '{y_column}' must be numerical."
         )
 
-    if len(selected_data) < 2:
+    finite_pairs = np.isfinite(selected_data).all(axis=1)
+    selected_data = selected_data.loc[finite_pairs]
+    if selected_data.empty:
+        return None, "No valid numerical pairs were found."
 
-        return None, (
-            "At least two valid rows are required "
-            "to generate the scatter plot."
-        )
+    x_values = selected_data[x_column].astype(float)
+    y_values = selected_data[y_column].astype(float)
 
-    x_values = (
-        selected_data[x_column]
-        .astype(float)
-    )
-
-    y_values = (
-        selected_data[y_column]
-        .astype(float)
-    )
-
-    slope, intercept = np.polyfit(
-        x_values,
-        y_values,
-        1
-    )
-
-    correlation = x_values.corr(
-        y_values
-    )
+    trendline = None
+    correlation = None
+    if len(selected_data) >= 2 and x_values.nunique() > 1 and y_values.nunique() > 1:
+        slope, intercept = np.polyfit(x_values, y_values, 1)
+        if np.isfinite(slope) and np.isfinite(intercept):
+            trendline = {"slope": float(slope), "intercept": float(intercept)}
+        coefficient = x_values.corr(y_values)
+        if np.isfinite(coefficient):
+            correlation = float(coefficient)
 
     chart_data = []
-
-    for _, row in selected_data.iterrows():
-
-        x_value = float(
-            row[x_column]
-        )
-
-        y_value = float(
-            row[y_column]
-        )
-
-        trendline_value = (
-            slope * x_value
-            + intercept
-        )
-
-        chart_data.append({
-            "x": x_value,
-            "y": y_value,
-            "trendline_y": float(
-                trendline_value
-            )
-        })
+    for x_value, y_value in zip(x_values, y_values):
+        fitted_value = None
+        if trendline is not None:
+            fitted_value = trendline["slope"] * x_value + trendline["intercept"]
+        chart_data.append({"x": x_value, "y": y_value, "trendline_y": fitted_value})
 
     return {
         "visualization_type": (
@@ -1086,13 +863,8 @@ def execute_scatter_plot_with_trendline(
         ),
         "x_column": x_column,
         "y_column": y_column,
-        "correlation": float(
-            correlation
-        ),
-        "trendline": {
-            "slope": float(slope),
-            "intercept": float(intercept)
-        },
+        "correlation": correlation,
+        "trendline": trendline,
         "data": chart_data
     }, None
 
@@ -1128,6 +900,7 @@ def execute_density_area_curve(
             .astype(float)
             .to_numpy()
         )
+        values = values[np.isfinite(values)]
 
         if len(values) < 2:
             continue
@@ -1136,17 +909,6 @@ def execute_density_area_curve(
         maximum = float(values.max())
 
         if minimum == maximum:
-
-            curves.append({
-                "column": column,
-                "data": [
-                    {
-                        "x": minimum,
-                        "density": 1.0
-                    }
-                ]
-            })
-
             continue
 
         x_values = np.linspace(
@@ -1166,7 +928,7 @@ def execute_density_area_curve(
             * (len(values) ** (-1 / 5))
         )
 
-        if bandwidth <= 0:
+        if not np.isfinite(bandwidth) or bandwidth <= 0:
             continue
 
         density_values = []
@@ -1213,8 +975,7 @@ def execute_density_area_curve(
     if not curves:
 
         return None, (
-            "Could not calculate density "
-            "for the selected data."
+            "A density curve requires at least two finite, different values in a column."
         )
 
     return {
@@ -1257,11 +1018,14 @@ def execute_bubble_chart(
             size_column
         ]
     ].dropna()
+    finite_rows = np.isfinite(selected_data).all(axis=1)
+    # Negative values cannot represent area. Keep zero as a valid size.
+    selected_data = selected_data.loc[finite_rows & (selected_data[size_column] >= 0)]
 
     if selected_data.empty:
 
         return None, (
-            "No valid numerical data was found."
+            "Bubble chart needs finite coordinates and a finite, non-negative size."
         )
 
     data = []
@@ -1307,52 +1071,6 @@ def execute_visualization(
 
         return None, validation_result["error"]
 
-    # استخدام نسخة من البيانات عند الحاجة لتحويل التاريخ
-    visualization_dataframe = dataframe
-
-    # أنواع الرسوم التي تحتاج إلى معالجة أعمدة التاريخ
-    if visualization_type in [
-        "line_chart",
-        "area_chart",
-        "step_line_chart"
-    ]:
-
-        visualization_dataframe = dataframe.copy()
-
-        # البحث عن أعمدة التاريخ وتحويلها
-        for column in selected_columns:
-
-            # تجاهل الأعمدة الرقمية
-            if pd.api.types.is_numeric_dtype(
-                visualization_dataframe[column]
-            ):
-                continue
-
-            # تجاهل الأعمدة التي هي بالفعل من نوع datetime
-            if pd.api.types.is_datetime64_any_dtype(
-                visualization_dataframe[column]
-            ):
-                continue
-
-            # محاولة تحويل العمود النصي إلى تاريخ
-            parsed_dates = pd.to_datetime(
-                visualization_dataframe[column],
-                errors="coerce"
-            )
-
-            # حساب نسبة القيم التي تم تحويلها بنجاح
-            valid_date_ratio = (
-                parsed_dates.notna().sum()
-                / max(len(visualization_dataframe), 1)
-            )
-
-            # اعتماد العمود كتاريخ إذا كانت 80% من قيمه صالحة
-            if valid_date_ratio >= 0.8:
-
-                visualization_dataframe[column] = (
-                    parsed_dates
-                )
-
     # Frequency histogram
     if visualization_type == "frequency_histogram":
 
@@ -1397,7 +1115,7 @@ def execute_visualization(
     if visualization_type == "line_chart":
 
         return execute_line_chart(
-            visualization_dataframe,
+            dataframe,
             selected_columns
         )
 
@@ -1405,7 +1123,7 @@ def execute_visualization(
     if visualization_type == "area_chart":
 
         return execute_area_chart(
-            visualization_dataframe,
+            dataframe,
             selected_columns
         )
 
@@ -1413,7 +1131,7 @@ def execute_visualization(
     if visualization_type == "step_line_chart":
 
         return execute_step_line_chart(
-            visualization_dataframe,
+            dataframe,
             selected_columns
         )
 
@@ -1481,7 +1199,83 @@ def execute_visualization(
 
 
 # Generate PNG image from visualization data
-def generate_visualization_png(visualization_result):
+def export_measure_label(result, column_key):
+    column = result[column_key]
+    aggregation = result.get("aggregation_label")
+    if aggregation and not column.lower().startswith(aggregation.lower() + " "):
+        return f"{aggregation} {column}"
+    return column
+
+
+def label_export_categories(ax, categories, horizontal=False, fit_short_labels=False):
+    # Keep every value plotted, and space labels on dense axes.
+    stride = max(1, (len(categories) + 15) // 16)
+    positions = list(range(0, len(categories), stride))
+    labels = [fill(str(categories[index]), 26) for index in positions]
+    if horizontal:
+        ax.set_yticks(positions, labels=labels)
+        ax.invert_yaxis()
+    else:
+        if fit_short_labels and labels:
+            points_per_label = ax.figure.get_figwidth() * 72 * 0.8 / len(labels)
+            angled = any("\n" in label or len(label) * 6 + 8 > points_per_label for label in labels)
+        else:
+            angled = len(labels) > 6 or any(len(label) > 14 for label in labels)
+        ax.set_xticks(positions, labels=labels, rotation=30 if angled else 0, ha="right" if angled else "center")
+    if stride > 1:
+        ax.text(0.01, 1.01, f"All {len(categories)} categories plotted. Axis labels are spaced.",
+                transform=ax.transAxes, fontsize=8)
+
+
+def category_colors(series, count):
+    # Keep this in sync with categoryColors in frontend/lib/chart-palettes.ts.
+    colors = list(dict.fromkeys(color.lower() for color in series))
+    if count <= len(colors):
+        return colors[:count]
+    selected = [tuple(bytes.fromhex(color[1:])) for color in colors]
+    anchors = [(18, 26, 62), (190, 72, 16), (15, 138, 119), (190, 54, 148), (87, 129, 38), (62, 102, 188)]
+    candidates = [
+        tuple((channel * weight + target * (10 - weight)) // 10 for channel, target in zip(base, anchor))
+        for weight in (2, 4, 6, 8) for base in selected for anchor in anchors
+    ]
+    while len(colors) < count and candidates:
+        distances = [min(sum((a - b) ** 2 for a, b in zip(candidate, color)) for color in selected)
+                     for candidate in candidates]
+        best = max(range(len(distances)), key=distances.__getitem__)
+        if distances[best] == 0:
+            break
+        chosen = candidates.pop(best)
+        selected.append(chosen)
+        colors.append("#" + bytes(chosen).hex())
+    return colors
+
+
+def rounded_bar_outline(ax, x, y, width, height, rx, ry):
+    """Round inside the original bar bounds so the encoded value stays exact."""
+    x0, x1 = sorted((x, x + width))
+    y0, y1 = sorted((y, y + height))
+    rx = min(rx, (x1 - x0) / 2)
+    ry = min(ry, (y1 - y0) / 2)
+    points = [(x0 + rx, y0), (x1 - rx, y0), (x1, y0), (x1, y0 + ry),
+              (x1, y1 - ry), (x1, y1), (x1 - rx, y1), (x0 + rx, y1),
+              (x0, y1), (x0, y1 - ry), (x0, y0 + ry), (x0, y0), (x0 + rx, y0), (x0 + rx, y0)]
+    codes = [Path.MOVETO] + [Path.LINETO, Path.CURVE3, Path.CURVE3] * 4 + [Path.CLOSEPOLY]
+    return PathPatch(Path(points, codes), transform=ax.transData)
+
+
+def round_comparison_bars(ax, bars, values, horizontal=False):
+    value_radius = (max(0, *values) - min(0, *values)) * 0.017 if values else 0
+    rx, ry = (value_radius, 0.24) if horizontal else (0.24, value_radius)
+    for bar in bars:
+        bar.set_clip_path(rounded_bar_outline(ax, bar.get_x(), bar.get_y(), bar.get_width(), bar.get_height(), rx, ry))
+
+
+def category_legend_markers(colors):
+    return [Line2D([], [], linestyle="none", marker="o", markersize=6, color=color) for color in colors]
+
+
+def generate_visualization_png(visualization_result, title=None, *, palette=None, compact=False, show_title=True,
+                               background="white", png_width=None):
 
     if not isinstance(visualization_result, dict):
         raise ValueError("Invalid visualization data.")
@@ -1493,7 +1287,44 @@ def generate_visualization_png(visualization_result):
     if visualization_type not in SUPPORTED_VISUALIZATIONS:
         raise ValueError("Unsupported visualization type.")
 
-    fig, ax = plt.subplots(figsize=(10, 6))
+    primary = palette["primary"] if palette else "#2563eb"
+    secondary = palette["secondary"] if palette else "#f97316"
+    series = palette["series"] if palette else [primary, secondary]
+    size = (4.8, 3.5) if compact else (8.8, 4.5)
+    trend_chart = visualization_type in {"line_chart", "area_chart", "step_line_chart"}
+    if not show_title and trend_chart:
+        size = (9.6, 3.5)
+    if png_width is not None:
+        size = (png_width, 4.5)
+    if visualization_type == "horizontal_bar_chart":
+        visible_rows = min(len(visualization_result["data"]), 16)
+        height = max(2.15, 0.65 + visible_rows * 0.30)
+        size = (png_width or 8.8, height + (0.55 if show_title else 0))
+    if visualization_type == "vertical_bar_chart" and not show_title:
+        size = (8.8, 3.65)
+    if visualization_type == "stacked_proportional_bar":
+        width = png_width or (4.8 if compact else 8.8)
+        legend_columns = 2 if width < 6 else 3
+        categories = [row["category"] for row in visualization_result["data"]]
+        height = 1.05
+        for start in range(0, len(categories), legend_columns):
+            row = categories[start:start + legend_columns]
+            lines = max(len(wrap(label, 21)) or 1 for label in row)
+            height += 0.34 + 0.16 * (lines - 1)
+        size = (width, height)
+    fig, ax = plt.subplots(figsize=size, facecolor=background)
+    ax.set_facecolor(background)
+    ax.set_prop_cycle(color=series)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    for spine in ("left", "bottom"):
+        ax.spines[spine].set_color("#cbd5e1")
+    ax.tick_params(colors="#334155", labelsize=11 if not show_title or png_width is not None else 9)
+    ax.tick_params(length=3, width=0.6, color="#cbd5e1")
+    if visualization_type not in {"pie_chart", "donut_chart", "stacked_proportional_bar"}:
+        grid_axis = "x" if visualization_type == "horizontal_bar_chart" else "y"
+        ax.set_axisbelow(True)
+        ax.grid(axis=grid_axis, color="#dce4ed", linestyle=(0, (3, 4)), linewidth=0.65, alpha=0.7)
 
     try:
 
@@ -1506,25 +1337,34 @@ def generate_visualization_png(visualization_result):
 
             data = visualization_result["data"]
 
-            x = [item["date"] for item in data]
+            x = [pd.Timestamp(item["date"]).to_pydatetime() for item in data]
             y = [item["value"] for item in data]
+            interval = visualization_result.get("time_interval")
+            locator = mdates.AutoDateLocator(minticks=3, maxticks=8)
+            ax.xaxis.set_major_locator(locator)
+            ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+            if not show_title or png_width is not None:
+                ax.margins(x=0.015)
+            dense = len(y) > 500
+            line_style = {"linewidth": 0.65 if dense else 1.7, "alpha": 0.68 if dense else 1, "color": primary}
 
             if visualization_type == "line_chart":
-                ax.plot(x, y, marker="o")
+                ax.plot(x, y, **line_style)
 
             elif visualization_type == "area_chart":
-                ax.fill_between(x, y, alpha=0.4)
-                ax.plot(x, y)
+                ax.fill_between(x, y, alpha=0.13, color=primary)
+                ax.plot(x, y, **line_style)
 
             else:
-                ax.step(x, y, where="mid", marker="o")
+                ax.step(x, y, where="post", **line_style)
+
+            peak = y.index(max(y))
+            ax.scatter([x[peak]], [y[peak]], s=22, facecolor=background, edgecolor=secondary, zorder=3)
 
             ax.set_xlabel(
-                visualization_result["x_column"]
+                visualization_result["x_column"] + (f" ({interval.title()})" if interval else "")
             )
-            ax.set_ylabel(
-                visualization_result["y_column"]
-            )
+            ax.set_ylabel(export_measure_label(visualization_result, "y_column"))
 
         # Vertical bar chart
         elif visualization_type == "vertical_bar_chart":
@@ -1539,10 +1379,14 @@ def generate_visualization_png(visualization_result):
                 item["value"] for item in data
             ]
 
-            ax.bar(categories, values)
-            ax.set_ylabel(
-                visualization_result["value_column"]
-            )
+            bars = ax.bar(range(len(values)), values, width=0.60, color=[secondary] + [primary] * (len(values) - 1))
+            if len(values) <= 12:
+                ax.margins(y=0.15)
+                ax.bar_label(bars, labels=[str(value) for value in values], padding=3)
+            label_export_categories(ax, categories, fit_short_labels=not show_title)
+            ax.axhline(0, color="#64748b", linewidth=0.8)
+            round_comparison_bars(ax, bars, values)
+            ax.set_ylabel(export_measure_label(visualization_result, "value_column"))
 
         # Horizontal bar chart
         elif visualization_type == "horizontal_bar_chart":
@@ -1557,10 +1401,14 @@ def generate_visualization_png(visualization_result):
                 item["value"] for item in data
             ]
 
-            ax.barh(categories, values)
-            ax.set_xlabel(
-                visualization_result["value_column"]
-            )
+            bars = ax.barh(range(len(values)), values, height=0.43, color=[secondary] + [primary] * (len(values) - 1))
+            if len(values) <= 12:
+                ax.margins(x=0.15)
+                ax.bar_label(bars, labels=[str(value) for value in values], padding=3)
+            label_export_categories(ax, categories, horizontal=True)
+            ax.axvline(0, color="#64748b", linewidth=0.8)
+            round_comparison_bars(ax, bars, values, horizontal=True)
+            ax.set_xlabel(export_measure_label(visualization_result, "value_column"))
 
         # Lollipop chart
         elif visualization_type == "lollipop_chart":
@@ -1580,20 +1428,26 @@ def generate_visualization_png(visualization_result):
             ax.vlines(
                 positions,
                 0,
-                values
+                values,
+                colors=[secondary] + [primary] * (len(values) - 1),
+                linewidth=1.6,
             )
 
             ax.scatter(
                 positions,
-                values
+                values,
+                color=[secondary] + [primary] * (len(values) - 1),
+                s=38,
             )
+            if len(values) <= 12:
+                ax.margins(y=0.15)
+                for position, value in zip(positions, values):
+                    ax.annotate(str(value), (position, value), xytext=(0, 5 if value >= 0 else -5),
+                                textcoords="offset points", ha="center", va="bottom" if value >= 0 else "top")
 
-            ax.set_xticks(positions)
-            ax.set_xticklabels(
-                categories,
-                rotation=45,
-                ha="right"
-            )
+            label_export_categories(ax, categories)
+            ax.axhline(0, color="#64748b", linewidth=0.8)
+            ax.set_ylabel(export_measure_label(visualization_result, "value_column"))
 
         # Pie and donut charts
         elif visualization_type in [
@@ -1603,10 +1457,6 @@ def generate_visualization_png(visualization_result):
 
             chart = visualization_result["charts"][0]
 
-            categories = [
-                item["category"] for item in chart["data"]
-            ]
-
             values = [
                 item["count"] for item in chart["data"]
             ]
@@ -1614,20 +1464,17 @@ def generate_visualization_png(visualization_result):
             if not values:
                 raise ValueError("No chart data available.")
 
-            if visualization_type == "pie_chart":
-                ax.pie(
-                    values,
-                    labels=categories,
-                    autopct="%1.1f%%"
-                )
-
-            else:
-                ax.pie(
-                    values,
-                    labels=categories,
-                    autopct="%1.1f%%",
-                    wedgeprops={"width": 0.4}
-                )
+            colors = category_colors(series, len(values))
+            wedge_style = {"edgecolor": background, "linewidth": 0.7}
+            if visualization_type == "donut_chart":
+                wedge_style["width"] = 0.31
+            ax.pie(values, colors=colors, wedgeprops=wedge_style, startangle=90, counterclock=False)
+            labels = [f"{fill(row['category'], 27)} ({row['percentage']:.2f}%)" for row in chart["data"]]
+            if visualization_type == "donut_chart":
+                ax.text(0, 0, f"{chart['data'][0]['percentage']:.2f}%", ha="center", va="center")
+            ax.legend(category_legend_markers([colors[i % len(colors)] for i in range(len(values))]), labels,
+                      title=fill(chart["column"], 25), loc="center left", bbox_to_anchor=(0.98, 0.5),
+                      frameon=False, fontsize=10 if compact else 9)
 
         # Frequency bar chart
         elif visualization_type == "frequency_bar_chart":
@@ -1642,7 +1489,9 @@ def generate_visualization_png(visualization_result):
                 item["count"] for item in chart["data"]
             ]
 
-            ax.bar(categories, counts)
+            bars = ax.bar(range(len(counts)), counts, width=0.60, color=[secondary] + [primary] * (len(counts) - 1))
+            round_comparison_bars(ax, bars, counts)
+            label_export_categories(ax, categories)
             ax.set_ylabel("Frequency")
 
         # Stacked proportional bar
@@ -1659,24 +1508,33 @@ def generate_visualization_png(visualization_result):
             ]
 
             left = 0
+            colors = category_colors(series, len(data))
+            outline = rounded_bar_outline(ax, 0, -0.08, 100, 0.16, 0.85, 0.08)
 
-            for category, percentage in zip(
-                categories,
-                percentages
-            ):
-
-                ax.barh(
-                    ["Total"],
+            for index, (category, percentage) in enumerate(zip(categories, percentages)):
+                share_label = "<0.01%" if 0 < percentage < 0.01 else f"{percentage:.2f}%"
+                bars = ax.barh(
+                    [0],
                     [percentage],
-                    left=left,
-                    label=category
+                    left=left, height=0.16, color=colors[index % len(colors)],
+                    label=f"{fill(category, 21)} ({share_label})",
                 )
+                bars[0].set_clip_path(outline)
 
                 left += percentage
 
             ax.set_xlim(0, 100)
-            ax.set_xlabel("Percentage")
-            ax.legend()
+            ax.set_ylim(-0.23, 0.23)
+            ax.set_yticks([])
+            ax.set_xticks([])
+            ax.spines[["left", "bottom"]].set_visible(False)
+            _, labels = ax.get_legend_handles_labels()
+            handles = category_legend_markers([colors[i % len(colors)] for i in range(len(data))])
+            order = [index for column in range(legend_columns)
+                     for index in range(column, len(labels), legend_columns)]
+            ax.legend([handles[index] for index in order], [labels[index] for index in order],
+                      loc="upper center", bbox_to_anchor=(0.5, 0.02),
+                      ncol=legend_columns, frameon=False, fontsize=9)
 
         # Frequency histogram
         elif visualization_type == "frequency_histogram":
@@ -1704,7 +1562,10 @@ def generate_visualization_png(visualization_result):
                 counts,
                 width=widths,
                 align="center",
-                edgecolor="black"
+                edgecolor=background,
+                linewidth=0.7,
+                color=primary,
+                alpha=0.76,
             )
 
             ax.set_xlabel(histogram["column"])
@@ -1743,14 +1604,20 @@ def generate_visualization_png(visualization_result):
 
             ax.bxp(
                 box_data,
-                showfliers=True
+                showfliers=True,
+                patch_artist=True,
+                orientation="horizontal",
+                boxprops={"facecolor": matplotlib.colors.to_rgba(primary, 0.14), "edgecolor": primary, "linewidth": 1.3},
+                whiskerprops={"color": "#64748b", "linestyle": "--"},
+                capprops={"color": "#64748b"},
+                medianprops={"color": secondary, "linewidth": 2},
+                flierprops={"markeredgecolor": secondary, "markerfacecolor": secondary, "markersize": 3},
             )
 
-            ax.set_xticklabels(
-                labels,
-                rotation=45,
-                ha="right"
-            )
+            ax.set_yticks(range(1, len(labels) + 1), labels=[fill(label, 26) for label in labels])
+            ax.set_xlabel("Value")
+            ax.grid(False, axis="y")
+            ax.grid(True, axis="x", color="#dce4ed", linestyle="--", linewidth=0.65)
 
         # Density area curve
         elif visualization_type == "density_area_curve":
@@ -1767,21 +1634,23 @@ def generate_visualization_png(visualization_result):
                     item["density"] for item in data
                 ]
 
-                ax.plot(
+                line, = ax.plot(
                     x,
                     density,
-                    label=curve["column"]
+                    label=curve["column"],
+                    linewidth=1.6,
                 )
 
                 ax.fill_between(
                     x,
                     density,
-                    alpha=0.3
+                    alpha=0.13,
+                    color=line.get_color()
                 )
 
-            ax.set_xlabel("Value")
+            ax.set_xlabel(visualization_result["curves"][0]["column"] if len(visualization_result["curves"]) == 1 else "Value")
             ax.set_ylabel("Density")
-            ax.legend()
+            ax.legend(frameon=False)
 
         # Scatter plot with trendline
         elif visualization_type == "scatter_plot_with_trendline":
@@ -1796,24 +1665,14 @@ def generate_visualization_png(visualization_result):
                 item["y"] for item in data
             ]
 
-            trendline = [
-                item["trendline_y"] for item in data
-            ]
-
-            sorted_indices = np.argsort(x)
-
-            sorted_x = np.array(x)[sorted_indices]
-            sorted_trendline = np.array(
-                trendline
-            )[sorted_indices]
-
-            ax.scatter(x, y, label="Data")
-
-            ax.plot(
-                sorted_x,
-                sorted_trendline,
-                label="Trendline"
-            )
+            dense = len(x) >= 2000
+            ax.scatter(x, y, label="Observations", s=4 if dense else 15, alpha=0.23 if dense else 0.64,
+                       color=primary, linewidths=0)
+            trendline = visualization_result.get("trendline")
+            if trendline and x:
+                endpoints = [min(x), max(x)]
+                fitted = [trendline["slope"] * value + trendline["intercept"] for value in endpoints]
+                ax.plot(endpoints, fitted, label="Fitted regression line", linestyle="--", color=secondary)
 
             ax.set_xlabel(
                 visualization_result["x_column"]
@@ -1823,7 +1682,7 @@ def generate_visualization_png(visualization_result):
                 visualization_result["y_column"]
             )
 
-            ax.legend()
+            ax.legend(frameon=False)
 
         # Bubble chart
         elif visualization_type == "bubble_chart":
@@ -1848,17 +1707,20 @@ def generate_visualization_png(visualization_result):
             if len(sizes) > 0 and sizes.max() > 0:
                 sizes = (
                     sizes / sizes.max()
-                ) * 1000
+                ) * 500
 
             ax.scatter(
                 x,
                 y,
                 s=sizes,
-                alpha=0.5
+                alpha=0.34 if len(x) > 500 else 0.54,
+                color=primary,
+                linewidths=0,
             )
+            ax.margins(x=0.08, y=0.10)
 
             ax.set_xlabel(
-                visualization_result["x_column"]
+                visualization_result["x_column"] + "\nBubble area: " + visualization_result["size_column"]
             )
 
             ax.set_ylabel(
@@ -1866,13 +1728,31 @@ def generate_visualization_png(visualization_result):
             )
 
         # إعداد عنوان الرسم
-        ax.set_title(
-            visualization_type.replace("_", " ").title()
-        )
+        chart_label = visualization_type.replace("_", " ").title()
+        if png_width is not None:
+            heading = fill(title or chart_label, 34 if png_width < 6 else 65)
+            if visualization_type == "stacked_proportional_bar" and visualization_result.get("value_column"):
+                heading += "\nShare of total " + visualization_result["value_column"]
+            ax.set_title(heading, fontsize=15, pad=14)
+            if visualization_type == "horizontal_bar_chart":
+                ax.set_ylabel(visualization_result.get("category_column", ""))
+            elif visualization_type in {"vertical_bar_chart", "lollipop_chart"}:
+                ax.set_xlabel(visualization_result["category_column"])
+            elif visualization_type == "frequency_bar_chart":
+                ax.set_xlabel(visualization_result["charts"][0]["column"])
+        elif show_title:
+            ax.set_title(fill(title, 65) + "\n" + chart_label if title else chart_label)
 
         # تحسين ترتيب العناصر
-        plt.xticks(rotation=45, ha="right")
-        fig.tight_layout()
+        if not show_title or png_width is not None:
+            ax.xaxis.label.set_size(12)
+            ax.yaxis.label.set_size(12)
+            legend = ax.get_legend()
+            if legend:
+                for label in legend.get_texts():
+                    label.set_fontsize(11)
+                legend.get_title().set_fontsize(11)
+        fig.tight_layout(pad=0.6 if not show_title else 1.08)
 
         # حفظ الصورة مؤقتًا في الذاكرة
         image_buffer = io.BytesIO()
@@ -1880,8 +1760,8 @@ def generate_visualization_png(visualization_result):
         fig.savefig(
             image_buffer,
             format="png",
-            dpi=150,
-            bbox_inches="tight"
+            dpi=300 if png_width is not None else 150,
+            bbox_inches="tight",
         )
 
         image_buffer.seek(0)

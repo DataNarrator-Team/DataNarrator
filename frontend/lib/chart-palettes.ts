@@ -105,6 +105,40 @@ export const DEFAULT_CHART_PALETTE: ChartPaletteKey = "warm";
 export const STORAGE_KEY_PALETTE = "datanarrator_chart_palette";
 export const STORAGE_KEY_THEME = "datanarrator_theme_mode";
 
+export function categoryColors(series: readonly string[], count: number): string[] {
+  const colors = [...new Set(series.map((color) => color.toLowerCase()))]
+  if (count <= colors.length) return colors.slice(0, count)
+  const rgb = (color: string) => [1, 3, 5].map((start) => parseInt(color.slice(start, start + 2), 16))
+  const selected = colors.map(rgb)
+  const candidates: number[][] = []
+  // Mix palette tones with contrast anchors, then choose the most distinct remaining tone.
+  for (const weight of [2, 4, 6, 8]) {
+    for (const base of selected) {
+      for (const anchor of [[18, 26, 62], [190, 72, 16], [15, 138, 119], [190, 54, 148], [87, 129, 38], [62, 102, 188]]) {
+        candidates.push(base.map((channel, index) => Math.floor((channel * weight + anchor[index] * (10 - weight)) / 10)))
+      }
+    }
+  }
+  while (colors.length < count && candidates.length) {
+    let best = 0
+    let bestDistance = -1
+    candidates.forEach((candidate, index) => {
+      const distance = Math.min(...selected.map((color) => color.reduce(
+        (sum, channel, i) => sum + (channel - candidate[i]) ** 2, 0,
+      )))
+      if (distance > bestDistance) {
+        best = index
+        bestDistance = distance
+      }
+    })
+    if (bestDistance <= 0) break
+    const [candidate] = candidates.splice(best, 1)
+    selected.push(candidate)
+    colors.push("#" + candidate.map((channel) => channel.toString(16).padStart(2, "0")).join(""))
+  }
+  return colors
+}
+
 export function getStoredPalette(): ChartPaletteKey {
   if (typeof window === "undefined") return DEFAULT_CHART_PALETTE;
   const stored = localStorage.getItem(STORAGE_KEY_PALETTE) as ChartPaletteKey | null;

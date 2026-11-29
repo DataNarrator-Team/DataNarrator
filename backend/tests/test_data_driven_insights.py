@@ -51,21 +51,21 @@ class TestDataDrivenInsights(unittest.TestCase):
 
         # First insight MUST be SIMILAR RESULTS, NOT LEADERSHIP
         self.assertEqual(insights[0]["stage_label"], "SIMILAR RESULTS")
-        self.assertIn("Spread", insights[0]["highlight_metric"])
-        self.assertIn("identical", insights[0]["takeaway"].lower())
+        self.assertEqual(insights[0]["highlight_metric"], "0.08")
+        self.assertIn("2.7%", insights[0]["takeaway"])
         self.assertNotIn("dominance", insights[0]["takeaway"].lower())
 
         # Check what_it_means is present
         self.assertIn("what_it_means", insights[0])
-        self.assertIn("balanced", insights[0]["what_it_means"].lower())
+        self.assertIn("values were close", insights[0]["title"])
 
         # Recommendation must advise treating categories similarly without shifting focus
-        self.assertIn("similar", insights_data["recommended_action"].lower())
+        self.assertIn("records are in each group", insights_data["recommended_action"])
 
         # Verify prompt communicates parity to Gemini
         prompt = build_ai_explanation_prompt("comparative", ["Category", "Quantity"], res)
-        self.assertIn("HIGH PARITY", prompt)
-        self.assertIn("AVOID EXAGGERATING SMALL DIFFERENCES", prompt)
+        self.assertIn('"gap_percent":2.7', prompt)
+        self.assertIn("Do not calculate, guess causes", prompt)
 
     def test_comparison_large_differences(self):
         """
@@ -122,9 +122,9 @@ class TestDataDrivenInsights(unittest.TestCase):
         insights = insights_data["insights"]
 
         # Primary finding must be STEADY BASELINE, NOT upward growth
-        self.assertEqual(insights[0]["stage_label"], "STEADY BASELINE")
-        self.assertIn("Shift", insights[0]["highlight_metric"])
-        self.assertIn("steady", insights[0]["takeaway"].lower())
+        self.assertEqual(insights[0]["stage_label"], "SMALL NET CHANGE")
+        self.assertIn("%", insights[0]["highlight_metric"])
+        self.assertIn("net change", insights[0]["takeaway"].lower())
         self.assertNotIn("upward growth", insights[0]["takeaway"].lower())
 
         # Must describe average price per unit, not sum
@@ -172,7 +172,7 @@ class TestDataDrivenInsights(unittest.TestCase):
     def test_relationship_no_correlation(self):
         """
         Scenario 6: Relationship Analysis where r is near zero (|r| < 0.20).
-        Must highlight NO CORRELATION and INDEPENDENT VARIABLES.
+        State the weak linear association without inferring independence.
         """
         np.random.seed(42)
         x = np.random.normal(50, 10, 100)
@@ -185,11 +185,9 @@ class TestDataDrivenInsights(unittest.TestCase):
         insights_data = generate_deterministic_insights("relationship", ["Advertising_Spend", "Customer_Age"], res)
         insights = insights_data["insights"]
 
-        # Must report NO CORRELATION rather than claiming variables move together
-        self.assertEqual(insights[0]["stage_label"], "NO CORRELATION")
-        self.assertEqual(insights[1]["stage_label"], "INDEPENDENT VARIABLES")
-        self.assertIn("no meaningful linear association", insights[0]["takeaway"])
-        self.assertIn("Avoid using", insights_data["recommended_action"])
+        self.assertEqual(insights[0]["stage_label"], "LINEAR CORRELATION")
+        self.assertIn("little straight-line association", insights[0]["title"])
+        self.assertIn("Other patterns may still exist", insights[0]["what_it_means"])
 
     def test_line_chart_aggregation_unit_price_mean(self):
         """
@@ -214,25 +212,7 @@ class TestDataDrivenInsights(unittest.TestCase):
         """
         Scenario 8: Dynamic AI explanation parsing with 2 genuinely distinct insights.
         """
-        ai_text = """
-SUMMARY: Revenue increased substantially over time with peak performance in Q4.
-
-INSIGHT:
-TITLE: Total Revenue Increased Steadily Over Time
-LABEL: INCREASING TREND
-METRIC: +24.5% Growth
-EXPLANATION: Revenue rose steadily from $10,000 to $12,450 across the four quarters.
-MEANING: Sales momentum was maintained throughout the fiscal year.
-
-INSIGHT:
-TITLE: Performance Reached Its Highest Level in Q4
-LABEL: PEAK VALUE
-METRIC: $13,200 Peak
-EXPLANATION: Q4 recorded the highest revenue mark at $13,200, exceeding the baseline by 32%.
-MEANING: The final quarter was the most productive period in the dataset.
-
-RECOMMENDED_ACTION: Investigate the drivers of Q4 growth to plan for future quarters.
-"""
+        ai_text = '{"summary": {"text": "Revenue finished higher.", "evidence_ids": ["1.1"]}, "insights": [{"title": "Revenue finished higher", "text": "Revenue increased by 24.5%.", "meaning": "This compares the beginning and end.", "evidence_ids": ["1.1"]}, {"title": "Revenue reached a peak", "text": "The peak was 13,200 in Q4.", "meaning": "That period stands out from the others.", "evidence_ids": ["1.1"]}], "next_step": {"text": "Compare the periods in between.", "evidence_ids": ["1.1"]}}'
         res = {
             "grouping_column": "Quarter",
             "measure_column": "Revenue",
@@ -248,9 +228,10 @@ RECOMMENDED_ACTION: Investigate the drivers of Q4 growth to plan for future quar
 
         # Must parse exactly 2 distinct insights without fabricating a 3rd
         self.assertEqual(len(parsed["insights"]), 2)
-        self.assertEqual(parsed["insights"][0]["stage_label"], "INCREASING TREND")
-        self.assertEqual(parsed["insights"][1]["stage_label"], "PEAK VALUE")
-        self.assertEqual(parsed["insights"][0]["highlight_metric"], "+24.5% Growth")
+        self.assertEqual(parsed["insights"][0]["title"], "Revenue finished higher")
+        self.assertIn("24.5%", parsed["insights"][0]["takeaway"])
+        self.assertIn("13,200", parsed["insights"][1]["takeaway"])
+        self.assertEqual(parsed["explanation_source"], "AI")
 
 
 if __name__ == "__main__":

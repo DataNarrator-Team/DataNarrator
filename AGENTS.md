@@ -410,8 +410,12 @@ Both modals (`DataValidationModal` and `DataCleaningModal` in `data-validation-m
    - Do not alter working performance optimizations or revalidation caching.
    - Do not replace custom card components with third-party table libraries or dropdowns unless explicitly requested.
 3. **Keep Code Simple and Explainable**:
-   - Prefer standard, idiomatic Next.js/React and Python/Pandas patterns.
-   - Keep names clear and the flow easy to explain during a graduation defense. Prefer small changes and reuse existing components and functions before adding abstractions.
+   - Prefer straightforward, function-based code. Give each function one clear responsibility and choose meaningful function and variable names.
+   - Keep the code organized and easy for a university student to read, follow, and explain independently during a graduation project discussion.
+   - Use standard Next.js/React and Python/Pandas techniques. Add short comments where important logic needs explanation.
+   - Avoid overly compact code, advanced patterns, unnecessary abstractions, and unnecessary dependencies.
+   - Preserve the existing backend structure, coding style, and correct implementations. Reuse existing functions where they fit and prefer small, targeted changes over refactoring.
+   - Keep changes correct, efficient, and maintainable. If a complex implementation is necessary, explain why and get the student's approval before implementing it.
 4. **No Code Re-Architecting Without Explicit User Consent**:
    - Do not refactor state management (e.g. do not introduce Redux/Zustand; the existing React hook architecture is intentional).
    - Do not replace Tailwind CSS classes with CSS modules.

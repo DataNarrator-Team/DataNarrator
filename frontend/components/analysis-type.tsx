@@ -16,6 +16,7 @@ import {
 } from "lucide-react"
 import { DatasetMeta } from "@/lib/dataset-models"
 import { analysisApi } from "@/lib/api"
+import type { QuickGoalExample } from "./column-recommendation-step"
 
 export interface AnalysisTypeItem {
   id: string
@@ -34,6 +35,7 @@ export interface AiRecommendationPayload {
   backend_analysis_type: string
   reason: string
   compatible_analysis_types: string[]
+  goal_errors?: string[]
   recommendation_source: "AI" | "Rule-Based Fallback"
 }
 
@@ -98,7 +100,7 @@ export function buildAnalysisOptionsWithRecommendation(
     const isRecommended = Boolean(recommendedId) && item.id === recommendedId
     const isAi = isRecommended && recommendationSource === "AI"
     const isFallback = isRecommended && recommendationSource === "Rule-Based Fallback"
-    const isCompat = !compatibleTypes || compatibleTypes.length === 0 || compatibleTypes.includes(item.id)
+    const isCompat = !compatibleTypes || compatibleTypes.includes(item.id)
 
     let dynamicReason = item.reason
     if (isRecommended && customReason) {
@@ -399,10 +401,10 @@ export function AnalysisType({
 }: {
   datasetMeta?: DatasetMeta | null
   confirmedColumns?: string[]
-  selectedGoals?: Array<{ label: string; hint?: string; columns?: string[] }>
+  selectedGoals?: QuickGoalExample[]
   prefetchedRecommendation?: AiRecommendationPayload | null
   isRecommendationLoading?: boolean
-  fetchRecommendation?: (backendId: number, columns: string[], goals?: any[]) => Promise<AiRecommendationPayload>
+  fetchRecommendation?: (backendId: number, columns: string[], goals?: QuickGoalExample[]) => Promise<AiRecommendationPayload>
   onBack: () => void
   onGenerate: (analysisTypeId: string, recommendationMeta?: { reason: string; source: string }) => void
   onUpdateDatasetMeta?: (updater: (prev: DatasetMeta | null) => DatasetMeta | null) => void
@@ -425,6 +427,9 @@ export function AnalysisType({
   const [isLoadingRecommendation, setIsLoadingRecommendation] = useState<boolean>(
     !prefetchedRecommendation && isRecommendationLoading
   )
+  const [recommendationErrors, setRecommendationErrors] = useState<string[]>(
+    prefetchedRecommendation?.goal_errors || []
+  )
   const [userHasManuallySelected, setUserHasManuallySelected] = useState<boolean>(false)
 
   const userHasManuallySelectedRef = useRef<boolean>(false)
@@ -439,6 +444,7 @@ export function AnalysisType({
       setRecommendationReason(prefetchedRecommendation.reason)
       setRecommendationSource(prefetchedRecommendation.recommendation_source)
       setCompatibleTypes(prefetchedRecommendation.compatible_analysis_types || [])
+      setRecommendationErrors(prefetchedRecommendation.goal_errors || [])
       setIsLoadingRecommendation(false)
 
       if (!userHasManuallySelectedRef.current) {
@@ -466,6 +472,7 @@ export function AnalysisType({
     }
 
     setIsLoadingRecommendation(true)
+    setRecommendationErrors([])
 
     const requestPromise = fetchRecommendation
       ? fetchRecommendation(backendId, confirmedColumns, selectedGoals)
@@ -483,6 +490,7 @@ export function AnalysisType({
         setRecommendationReason(reason)
         setRecommendationSource(source)
         setCompatibleTypes(compatible)
+        setRecommendationErrors(res.goal_errors || [])
 
         // Only default the selection if the user hasn't manually clicked another card
         if (!userHasManuallySelectedRef.current) {
@@ -504,6 +512,8 @@ export function AnalysisType({
       })
       .catch((err) => {
         if (isCancelled) return
+        setCompatibleTypes([])
+        setRecommendationErrors([err instanceof Error ? err.message : "Could not load analysis options."])
         console.error("AI recommendation request failed:", err)
       })
       .finally(() => {
@@ -539,6 +549,7 @@ export function AnalysisType({
   }
 
   function handleAcceptRecommended(): void {
+    if (!compatibleTypes.includes(recommendedAnalysisId)) return
     onGenerate(recommendedAnalysisId, {
       reason: recommendationReason,
       source: recommendationSource,
@@ -546,6 +557,7 @@ export function AnalysisType({
   }
 
   function handleConfirmCustom(): void {
+    if (!compatibleTypes.includes(selectedAnalysisId)) return
     onGenerate(selectedAnalysisId, {
       reason: selectedAnalysisId === recommendedAnalysisId ? recommendationReason : "Custom user selection",
       source: selectedAnalysisId === recommendedAnalysisId ? recommendationSource : "User Selection",
@@ -553,15 +565,24 @@ export function AnalysisType({
   }
 
   const isAiSelected =
-    Boolean(recommendedAnalysisId) &&
+    compatibleTypes.includes(recommendedAnalysisId) &&
     selectedAnalysisId === recommendedAnalysisId &&
     recommendationSource === "AI"
 
-  const canProceed = Boolean(selectedAnalysisId)
+  const canProceed = compatibleTypes.includes(selectedAnalysisId)
 
   return (
     <div className="my-auto flex w-full max-w-xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
       <AnalysisHeaderSection datasetName={datasetMeta?.name} isLoading={isLoadingRecommendation} />
+
+      {recommendationErrors.length > 0 && (
+        <div role="alert" className="mb-3 rounded-lg border border-amber-300 p-3 text-sm text-slate-700 dark:border-amber-700 dark:text-slate-200">
+          {recommendationErrors.map((message, index) => <p key={index}>{message}</p>)}
+          <button type="button" onClick={onBack} className="mt-2 font-semibold underline">
+            Back to Column Selection
+          </button>
+        </div>
+      )}
 
       <div className="max-h-[460px] min-h-0 space-y-3 overflow-y-auto pr-1">
         {analysisOptions.map((item) => (

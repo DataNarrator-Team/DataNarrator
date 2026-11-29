@@ -30,8 +30,8 @@ import { DecorativeBackground } from "@/components/decorative-background"
 import { AppFooter } from "@/components/app-footer"
 import { ErrorModal } from "@/components/error-modal"
 import DataValidationModal, { DataCleaningModal, CleaningDecisions, ValidationReport, resolveFormatOptionsForColumn } from "@/components/data-validation-modal"
-import { ColumnRecommendationStep } from "@/components/column-recommendation-step"
-import { AnalysisType } from "@/components/analysis-type"
+import { ColumnRecommendationStep, type QuickGoalExample } from "@/components/column-recommendation-step"
+import { AnalysisType, type AiRecommendationPayload } from "@/components/analysis-type"
 import { resolveDynamicChartRecommendation } from "@/components/chart-selection-step"
 import { StoryDashboard } from "@/components/story-dashboard"
 import { DatasetMeta, ColumnDefinition } from "@/lib/dataset-models"
@@ -845,66 +845,80 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
   const [currentStep, setCurrentStep] = useState<number>(1)
   const [activeDataset, setActiveDataset] = useState<DatasetMeta | null>(null)
+  const [cleaningRevision, setCleaningRevision] = useState(0)
+  const quickExamplesDatasetId = activeDataset?.backendId
+
+  useEffect(() => {
+    if (!quickExamplesDatasetId) return
+    let cancelled = false
+    const startedAt = performance.now()
+
+    datasetApi.quickExamples(quickExamplesDatasetId).then(({ quick_examples }) => {
+      if (cancelled) return
+      reportTimingLog("Concurrent Background AI Quick Examples (Frontend)", performance.now() - startedAt)
+      setActiveDataset((prev) =>
+        prev?.backendId === quickExamplesDatasetId ? { ...prev, goalBundles: quick_examples } : prev
+      )
+    }).catch(() => {})
+
+    return () => { cancelled = true }
+  }, [quickExamplesDatasetId, cleaningRevision])
   const [confirmedColumns, setConfirmedColumns] = useState<string[]>([])
-  const [selectedGoals, setSelectedGoals] = useState<any[]>([])
+  const [selectedGoals, setSelectedGoals] = useState<QuickGoalExample[]>([])
   const [selectedAnalysisType, setSelectedAnalysisType] = useState<string>("")
   const [selectedChartType, setSelectedChartType] = useState<string>("")
 
   // In-memory cache for AI recommendations to prevent redundant Gemini API calls and enable prefetching
-  const recommendationCacheRef = useRef<Map<string, Promise<any> | any>>(new Map())
-  const [cachedRecommendation, setCachedRecommendation] = useState<any | null>(null)
+  const recommendationCacheRef = useRef(new Map<string, Promise<AiRecommendationPayload> | AiRecommendationPayload>())
+  const [cachedRecommendation, setCachedRecommendation] = useState<{ key: string; data: AiRecommendationPayload } | null>(null)
+  const latestRecommendationKey = useRef<string | null>(null)
   const [isRecommendationLoading, setIsRecommendationLoading] = useState<boolean>(false)
   const prefetchDebounceRef = useRef<NodeJS.Timeout | null>(null)
 
-  function getRecommendationKey(datasetId: number, columns: string[], goals?: any[]): string {
-    const sortedCols = [...columns].sort().join(",")
-    const sortedGoals = (goals || []).map((g: any) => g.label).sort().join(",")
-    return `${datasetId}|${sortedCols}|${sortedGoals}`
+  function getRecommendationKey(datasetId: number, columns: string[], goals: QuickGoalExample[] = []): string {
+    return JSON.stringify([datasetId, columns, goals.map((goal) => [goal.label, goal.analysis_type, goal.visualization_type, goal.columns])])
   }
 
   const fetchOrReuseRecommendation = useCallback(
-    (datasetId: number, columns: string[], goals?: any[]) => {
-      if (!datasetId || !columns || columns.length === 0) return Promise.reject("Missing required parameters")
+    (datasetId: number, columns: string[], goals?: QuickGoalExample[]) => {
+      if (!datasetId || columns.length === 0) return Promise.reject("Missing required parameters")
 
       const key = getRecommendationKey(datasetId, columns, goals)
+      latestRecommendationKey.current = key
       const existing = recommendationCacheRef.current.get(key)
+      const request = existing ?? analysisApi.aiRecommend(datasetId, columns, goals)
+      recommendationCacheRef.current.set(key, request)
+      setIsRecommendationLoading(request instanceof Promise)
 
-      if (existing) {
-        if (existing instanceof Promise) {
-          setIsRecommendationLoading(true)
-          return existing.then((res) => {
-            setCachedRecommendation(res)
-            setIsRecommendationLoading(false)
-            return res
-          })
-        }
-        // Already resolved in cache
-        setCachedRecommendation(existing)
-        setIsRecommendationLoading(false)
-        return Promise.resolve(existing)
-      }
-
-      setIsRecommendationLoading(true)
-      const tAiRecStart = performance.now()
-      const promise = analysisApi.aiRecommend(datasetId, columns, goals)
-        .then((data) => {
-          reportTimingLog("Concurrent AI Analysis Recommendation (Step 3)", performance.now() - tAiRecStart)
+      return Promise.resolve(request).then((data) => {
+        if (recommendationCacheRef.current.get(key) === request) {
           recommendationCacheRef.current.set(key, data)
-          setCachedRecommendation(data)
+        }
+        if (latestRecommendationKey.current === key) {
+          setCachedRecommendation({ key, data })
           setIsRecommendationLoading(false)
-          return data
-        })
-        .catch((err) => {
-          reportTimingLog("Concurrent AI Analysis Recommendation Failed", performance.now() - tAiRecStart)
-          setIsRecommendationLoading(false)
-          throw err
-        })
-
-      recommendationCacheRef.current.set(key, promise)
-      return promise
+        }
+        return data
+      }).catch((error) => {
+        if (recommendationCacheRef.current.get(key) === request) {
+          recommendationCacheRef.current.delete(key)
+        }
+        if (latestRecommendationKey.current === key) setIsRecommendationLoading(false)
+        throw error
+      })
     },
     []
   )
+
+  const prefetchRecommendation = useCallback((columns: string[], goals: QuickGoalExample[]) => {
+    if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
+    const datasetId = activeDataset?.backendId
+    if (!datasetId || columns.length === 0) return
+
+    prefetchDebounceRef.current = setTimeout(() => {
+      fetchOrReuseRecommendation(datasetId, columns, goals).catch(() => {})
+    }, 250)
+  }, [activeDataset?.backendId, fetchOrReuseRecommendation])
 
   const [isDragging, setIsDragging] = useState(false)
   const [selectedFile, setSelectedFile] = useState<any>(null)
@@ -1022,25 +1036,6 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         })
         .catch(() => {})
 
-      // AI Quick Examples (Gemini with Rule-Based Fallback)
-      const tQeStart = performance.now()
-      datasetApi
-        .quickExamples(uploadResult.dataset_id)
-        .then((ex: any) => {
-          reportTimingLog("Concurrent Background AI Quick Examples (Frontend)", performance.now() - tQeStart)
-          if (ex?.quick_examples && Array.isArray(ex.quick_examples) && ex.quick_examples.length > 0) {
-            setActiveDataset((prev) =>
-              prev && prev.backendId === uploadResult.dataset_id
-                ? {
-                    ...prev,
-                    // Keep existing goalBundles if user is already interacting with them
-                    goalBundles: prev.goalBundles && prev.goalBundles.length > 0 ? prev.goalBundles : ex.quick_examples,
-                  }
-                : prev
-            )
-          }
-        })
-        .catch(() => {})
     } catch (err: any) {
       if (timerRef.current) clearInterval(timerRef.current)
       setUploadStatus("idle")
@@ -1136,7 +1131,15 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           columns: updatedColumns,
           colCount: updatedColumns.length,
           rowCount: newRowCount,
+          goalBundles: undefined,
         })
+        setSelectedGoals([])
+        if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
+        recommendationCacheRef.current.clear()
+        latestRecommendationKey.current = null
+        setCachedRecommendation(null)
+        setIsRecommendationLoading(false)
+        setCleaningRevision((revision) => revision + 1)
 
         setSelectedFile((prev: any) =>
           prev
@@ -1266,6 +1269,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
     recommendationCacheRef.current.clear()
     setCachedRecommendation(null)
+    latestRecommendationKey.current = null
     setIsRecommendationLoading(false)
     setIsPreviewLoading(false)
     setCurrentStep(1)
@@ -1452,16 +1456,9 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             goalBundles={activeDataset?.goalBundles}
             datasetName={activeDataset?.name}
             onBack={() => setCurrentStep(1)}
-            onSelectionChange={(chosenCols, activeGoals) => {
-              if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
-              const backendId = activeDataset?.backendId
-              if (!backendId || chosenCols.length === 0) return
-
-              // Debounce prefetch by 250ms so rapid clicking doesn't flood the API
-              prefetchDebounceRef.current = setTimeout(() => {
-                fetchOrReuseRecommendation(backendId, chosenCols, activeGoals).catch(() => {})
-              }, 250)
-            }}
+            initialColumns={confirmedColumns}
+            initialGoals={selectedGoals}
+            onSelectionChange={prefetchRecommendation}
             onNext={async (chosenCols, chosenGoals) => {
               if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
               const backendId = activeDataset?.backendId
@@ -1492,7 +1489,11 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             datasetMeta={activeDataset}
             confirmedColumns={confirmedColumns}
             selectedGoals={selectedGoals}
-            prefetchedRecommendation={cachedRecommendation}
+            prefetchedRecommendation={
+              activeDataset?.backendId && cachedRecommendation?.key === getRecommendationKey(activeDataset.backendId, confirmedColumns, selectedGoals)
+                ? cachedRecommendation.data
+                : null
+            }
             isRecommendationLoading={isRecommendationLoading}
             fetchRecommendation={fetchOrReuseRecommendation}
             onBack={() => setCurrentStep(2)}

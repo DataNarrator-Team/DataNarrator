@@ -1,35 +1,60 @@
+import json
 import re
+import numpy as np
 import pandas as pd
 
-from services.dataset_service import detect_datetime_columns, infer_column_data_type
+from services.dataset_service import (
+    clean_numeric_str,
+    detect_datetime_columns,
+    infer_column_data_type,
+    normalize_missing_values,
+    word_to_number,
+)
+
+
+def prepare_analysis_data(dataframe, selected_columns):
+    """Prepare a copy for statistics and charts using the upload column types."""
+    prepared = normalize_missing_values(dataframe)
+    for position, column in enumerate(dataframe.columns):
+        if column not in selected_columns:
+            continue
+        values = dataframe.iloc[:, position]
+        column_type = infer_column_data_type(values, column_name=column)
+        stored_as_number = pd.api.types.is_numeric_dtype(values)
+
+        if column_type == "numeric" and not stored_as_number:
+            input_values = prepared.iloc[:, position]
+            input_values = input_values.mask(input_values.map(lambda value: isinstance(value, (bool, np.bool_))))
+            numeric_text = input_values.map(
+                lambda value: clean_numeric_str(value) if isinstance(value, str) else value
+            )
+            numbers = pd.to_numeric(numeric_text, errors="coerce")
+            number_words = numeric_text[numbers.isna()].map(word_to_number).dropna()
+            numbers.loc[number_words.index] = number_words
+            prepared.isetitem(position, numbers)
+        elif column_type != "numeric" and stored_as_number:
+            prepared.isetitem(position, prepared.iloc[:, position].astype(object))
+
+    return prepared
 
 
 # Recommend suitable analysis types for the selected columns
 def recommend_analysis_types(dataframe, selected_columns):
 
-    selected_data = dataframe[selected_columns]
-
-    numerical_columns = selected_data.select_dtypes(
-        include="number"
-    ).columns.tolist()
-
-    categorical_columns = selected_data.select_dtypes(
-        include="object"
-    ).columns.tolist()
-
+    numerical_columns = []
+    categorical_columns = []
     datetime_columns = []
-    for col in selected_columns:
-        if col in selected_data.columns:
-            col_data = selected_data[col]
-            if isinstance(col_data, pd.DataFrame):
-                col_data = col_data.iloc[:, 0]
-            if pd.api.types.is_datetime64_any_dtype(col_data) or infer_column_data_type(col_data, column_name=str(col)) == "datetime":
-                datetime_columns.append(col)
-
-    categorical_columns = [
-        col for col in categorical_columns
-        if col not in datetime_columns
-    ]
+    for column in selected_columns:
+        values = dataframe[column]
+        if isinstance(values, pd.DataFrame):
+            values = values.iloc[:, 0]
+        column_type = infer_column_data_type(values, column_name=column)
+        if column_type == "numeric":
+            numerical_columns.append(column)
+        elif column_type == "datetime":
+            datetime_columns.append(column)
+        else:
+            categorical_columns.append(column)
 # recommenation for 5 analysis types: 
 
     recommendations = []
@@ -182,7 +207,35 @@ def determine_measure_aggregation(measure_column):
     return "sum"
 
 # Execute comparative analysis
-def execute_comparative_analysis(dataframe, selected_columns):
+TREND_INTERVALS = {"daily": "D", "weekly": "W-SUN", "monthly": "M", "yearly": "Y"}
+
+
+def group_trend_dates(dates, date_column, measure_column, trend_intervals):
+    first_date = dates.min().normalize()
+    last_date = dates.max().normalize()
+    span_days = (last_date - first_date).days
+    options = ["daily"]
+    if span_days >= 7:
+        options.append("weekly")
+    if span_days >= 28 and (first_date.year, first_date.month) != (last_date.year, last_date.month):
+        options.append("monthly")
+    if first_date.year != last_date.year and span_days >= 365:
+        options.append("yearly")
+
+    default = "daily"
+    if span_days >= 730:
+        default = "monthly" if span_days < 3650 else "yearly"
+    elif span_days >= 90:
+        default = "weekly"
+    key = json.dumps([date_column, measure_column], ensure_ascii=False, separators=(",", ":"))
+    requested = trend_intervals.get(key)
+    interval = requested if requested in options else default
+    # Periods start at midnight, on Monday for weekly grouping.
+    dates = dates.dt.to_period(TREND_INTERVALS[interval]).dt.start_time
+    return dates, interval, options
+
+
+def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=None):
 
     selected_data = dataframe[selected_columns].copy()
 
@@ -205,10 +258,11 @@ def execute_comparative_analysis(dataframe, selected_columns):
     numerical_column = numerical_columns[0]
 
     # Detect if grouping column is temporal/date-based
-    all_datetime = detect_datetime_columns(selected_data)
+    group_values = selected_data[grouping_column]
     col_lower = str(grouping_column).lower()
     is_temporal = (
-        grouping_column in all_datetime
+        pd.api.types.is_datetime64_any_dtype(group_values)
+        or infer_column_data_type(group_values) == "datetime"
         or "date" in col_lower
         or "time" in col_lower
         or "year" in col_lower
@@ -217,29 +271,35 @@ def execute_comparative_analysis(dataframe, selected_columns):
     )
 
     if is_temporal:
-        try:
-            parsed_dates = pd.to_datetime(selected_data[grouping_column], errors="coerce")
-            if parsed_dates.notna().sum() >= 0.5 * max(len(selected_data), 1):
-                selected_data["_parsed_dt"] = parsed_dates
-                selected_data = selected_data.sort_values(by="_parsed_dt")
-                is_temporal = True
-        except Exception:
-            pass
+        # Group by parsed dates so equivalent date strings share one period.
+        parsed_dates = pd.to_datetime(group_values, format="mixed", errors="coerce", utc=trend_intervals is not None)
+        selected_data[grouping_column] = parsed_dates.dt.tz_convert(None) if trend_intervals is not None else parsed_dates
+
+    selected_data = selected_data.dropna(subset=[grouping_column, numerical_column])
+    if selected_data.empty:
+        return {"error": "Comparative analysis requires at least one valid group and numeric measure."}
+
+    interval = None
+    options = []
+    if is_temporal and trend_intervals is not None:
+        selected_data[grouping_column], interval, options = group_trend_dates(
+            selected_data[grouping_column], grouping_column, numerical_column, trend_intervals
+        )
 
     # Aggregations by group
     grouped = (
         selected_data
-        .groupby(grouping_column, sort=not is_temporal)[numerical_column]
+        .groupby(grouping_column, observed=True)[numerical_column]
         .agg(["mean", "sum", "count"])
         .reset_index()
     )
 
-    agg_method = determine_measure_aggregation(numerical_column)
+    if is_temporal:
+        grouped[grouping_column] = grouped[grouping_column].astype(str)
+
     # Comparative bar charts show mean by default for fair category comparison,
     # unless it is a temporal/additive quantity where sum is preferred.
-    val_key = "mean" if (not is_temporal or agg_method == "mean") else "sum"
-    # Ensure agg_label and val_key strictly match:
-    # If comparing means, agg_label MUST be "Average". If comparing sums, agg_label MUST be "Total".
+    val_key = determine_measure_aggregation(numerical_column) if is_temporal else "mean"
     agg_label = "Average" if val_key == "mean" else "Total"
 
     overall_mean = float(round(selected_data[numerical_column].mean(), 2))
@@ -273,7 +333,9 @@ def execute_comparative_analysis(dataframe, selected_columns):
     }
 
     gap_val = float(round(top_group[val_key] - bottom_group[val_key], 2))
-    gap_pct = float(round(((top_group[val_key] - bottom_group[val_key]) / max(abs(bottom_group[val_key]), 0.001)) * 100, 1))
+    gap_pct = None
+    if bottom_group[val_key] != 0:
+        gap_pct = float(round(((top_group[val_key] - bottom_group[val_key]) / max(abs(bottom_group[val_key]), 0.001)) * 100, 1))
     lead_above_avg_pct = float(round(((top_group[val_key] - overall_benchmark) / max(abs(overall_benchmark), 0.001)) * 100, 1))
     groups_above_avg = int((sorted_df[val_key] >= overall_benchmark).sum())
     groups_below_avg = int((sorted_df[val_key] < overall_benchmark).sum())
@@ -282,15 +344,17 @@ def execute_comparative_analysis(dataframe, selected_columns):
     # Statistical magnitude & parity assessment
     mean_std = float(sorted_df[val_key].std()) if total_groups > 1 else 0.0
     cv = float(round(mean_std / max(abs(overall_benchmark), 0.001), 3))
-    is_parity = (gap_pct < 5.0) or (cv < 0.05 and gap_pct < 8.0)
-    is_large_gap = gap_pct >= 25.0
+    is_parity = gap_pct is not None and ((gap_pct < 5.0) or (cv < 0.05 and gap_pct < 8.0))
+    is_large_gap = gap_pct is not None and gap_pct >= 25.0
     gap_magnitude = "parity" if is_parity else "large" if is_large_gap else "moderate"
+    if gap_pct is None:
+        gap_magnitude = None
 
     result = {
         "grouping_column": grouping_column,
         "measure_column": numerical_column,
         "is_temporal": is_temporal,
-        "aggregation_method": agg_method,
+        "aggregation_method": val_key,
         "aggregation_label": agg_label,
         "comparison": comparison_list,
         "overall_mean": overall_mean,
@@ -305,10 +369,14 @@ def execute_comparative_analysis(dataframe, selected_columns):
         "groups_above_avg": groups_above_avg,
         "groups_below_avg": groups_below_avg,
         "is_parity": is_parity,
+        "identical_values": total_groups > 1 and sorted_df[val_key].nunique() == 1,
         "gap_magnitude": gap_magnitude,
         "coefficient_of_variation": cv,
         "group_means": {str(r[grouping_column]): float(round(r["mean"], 2)) for _, r in grouped.iterrows()}
     }
+    if interval:
+        result["time_interval"] = interval
+        result["time_intervals"] = options
 
     # Temporal specific calculations
     if is_temporal and len(grouped) >= 2:
@@ -317,7 +385,9 @@ def execute_comparative_analysis(dataframe, selected_columns):
         end_period = str(grouped.iloc[-1][grouping_column])
         end_val = float(round(grouped.iloc[-1][val_key], 2))
         net_change = float(round(end_val - start_val, 2))
-        pct_change = float(round(((end_val - start_val) / max(abs(start_val), 0.001)) * 100, 1))
+        pct_change = None
+        if start_val != 0:
+            pct_change = float(round(((end_val - start_val) / max(abs(start_val), 0.001)) * 100, 1))
 
         peak_idx = grouped[val_key].idxmax()
         peak_period = str(grouped.loc[peak_idx, grouping_column])
@@ -328,7 +398,9 @@ def execute_comparative_analysis(dataframe, selected_columns):
         min_val = float(round(grouped.loc[min_idx, val_key], 2))
 
         peak_to_min_gap = float(round(peak_val - min_val, 2))
-        peak_to_min_pct = float(round(((peak_val - min_val) / max(abs(min_val), 0.001)) * 100, 1))
+        peak_to_min_pct = None
+        if min_val != 0:
+            peak_to_min_pct = float(round(((peak_val - min_val) / max(abs(min_val), 0.001)) * 100, 1))
 
         # Period-over-period shift
         grouped["diff"] = grouped[val_key].diff()
@@ -337,9 +409,11 @@ def execute_comparative_analysis(dataframe, selected_columns):
         mean_abs_diff = float(round(grouped["abs_diff"].mean(), 2)) if len(grouped) > 1 else 0.0
         rel_volatility = float(round(mean_abs_diff / max(abs(overall_benchmark), 0.001) * 100, 1))
 
-        is_stable = abs(pct_change) < 3.0
-        is_strong_trend = abs(pct_change) >= 15.0
+        is_stable = pct_change is not None and abs(pct_change) < 3.0
+        is_strong_trend = pct_change is not None and abs(pct_change) >= 15.0
         trend_magnitude = "stable" if is_stable else "strong" if is_strong_trend else "moderate"
+        if pct_change is None:
+            trend_magnitude = None
         is_volatile = rel_volatility >= 8.0
 
         largest_jump = None
@@ -348,7 +422,9 @@ def execute_comparative_analysis(dataframe, selected_columns):
             jump_to = str(grouped.loc[max_jump_idx, grouping_column])
             jump_delta = float(round(grouped.loc[max_jump_idx, "diff"], 2))
             prev_val = float(grouped.loc[max_jump_idx - 1, val_key])
-            jump_pct = float(round((jump_delta / max(abs(prev_val), 0.001)) * 100, 1))
+            jump_pct = None
+            if prev_val != 0:
+                jump_pct = float(round((jump_delta / max(abs(prev_val), 0.001)) * 100, 1))
             largest_jump = {
                 "from_period": jump_from,
                 "to_period": jump_to,
@@ -425,35 +501,44 @@ def execute_relationship_analysis(dataframe, selected_columns):
     relationship_data = selected_data[
         [x_column, y_column]
     ].dropna()
+    finite_pairs = np.isfinite(relationship_data).all(axis=1)
+    relationship_data = relationship_data.loc[finite_pairs]
 
-    corr = 0.0
-    if len(relationship_data) >= 2:
-        c = relationship_data[x_column].corr(relationship_data[y_column])
+    sample_size = len(relationship_data)
+    x_values = relationship_data[x_column]
+    y_values = relationship_data[y_column]
+    corr = None
+    if sample_size >= 2 and x_values.nunique() > 1 and y_values.nunique() > 1:
+        c = x_values.corr(y_values)
         if pd.notna(c):
             corr = float(c)
 
-    r2 = round(corr ** 2, 3)
-    abs_corr = abs(corr)
-    if abs_corr >= 0.7:
-        strength = "strong"
-    elif abs_corr >= 0.4:
-        strength = "moderate"
-    elif abs_corr >= 0.2:
-        strength = "weak"
-    else:
-        strength = "negligible"
+    r2 = None
+    strength = None
+    direction = None
+    if corr is not None:
+        r2 = round(corr ** 2, 3)
+        abs_corr = abs(corr)
+        if abs_corr >= 0.7:
+            strength = "strong"
+        elif abs_corr >= 0.4:
+            strength = "moderate"
+        elif abs_corr >= 0.2:
+            strength = "weak"
+        else:
+            strength = "negligible"
 
-    direction = "positive" if corr > 0.05 else "negative" if corr < -0.05 else "neutral"
+        direction = "positive" if corr > 0.05 else "negative" if corr < -0.05 else "neutral"
 
     result = {
         "x_column": x_column,
         "y_column": y_column,
-        "correlation": round(corr, 3),
+        "correlation": round(corr, 3) if corr is not None else None,
         "r_squared": r2,
-        "r_squared_pct": round(r2 * 100, 1),
+        "r_squared_pct": round(r2 * 100, 1) if r2 is not None else None,
         "strength": strength,
         "direction": direction,
-        "sample_size": int(len(relationship_data)),
+        "sample_size": sample_size,
         "x_mean": float(round(relationship_data[x_column].mean(), 2)) if len(relationship_data) else 0.0,
         "y_mean": float(round(relationship_data[y_column].mean(), 2)) if len(relationship_data) else 0.0,
         "data": [
@@ -488,8 +573,9 @@ def execute_distribution_analysis(dataframe, selected_columns):
     }
 
     for column in numerical_columns:
-        values = selected_data[column].dropna()
-        if len(values) == 0:
+        values = selected_data[column]
+        values = values[np.isfinite(values).fillna(False)]
+        if values.empty:
             continue
 
         count = int(len(values))
@@ -536,6 +622,9 @@ def execute_distribution_analysis(dataframe, selected_columns):
             "lower_bound": round(lower_bound, 2),
             "upper_bound": round(upper_bound, 2)
         }
+
+    if not result["metrics"]:
+        return {"error": "Distribution analysis requires at least one finite numeric value."}
 
     return result
 
@@ -600,7 +689,7 @@ def execute_outlier_analysis(dataframe, selected_columns):
     return result
 
 
-def execute_multi_goal_analysis(dataframe, selected_goals):
+def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None):
     """
     Executes specific statistical analysis for each selected goal / quick example.
     Supports 1, 2, or 3 goals dynamically.
@@ -612,6 +701,13 @@ def execute_multi_goal_analysis(dataframe, selected_goals):
         return goal_results
 
     datetime_cols_set = set(detect_datetime_columns(dataframe))
+    goal_methods = {
+        "trend": ("trend", execute_comparative_analysis),
+        "comparison": ("comparative", execute_comparative_analysis),
+        "desc_freq": ("descriptive", execute_descriptive_analysis),
+        "desc_numeric": ("distribution", execute_distribution_analysis),
+        "correlation": ("relationship", execute_relationship_analysis),
+    }
 
     for idx, goal in enumerate(selected_goals):
         if isinstance(goal, dict):
@@ -623,6 +719,31 @@ def execute_multi_goal_analysis(dataframe, selected_goals):
 
         valid_columns = [col for col in raw_columns if col in dataframe.columns]
         if not valid_columns:
+            continue
+
+        # Quick Examples already have a validated type and the required columns.
+        goal_type = goal.get("analysis_type") if isinstance(goal, dict) else None
+        if goal_type == "comparison" and goal.get("visualization_type") == "stacked_proportional_bar":
+            from services.visualization_service import execute_stacked_proportional_bar
+            goal_result, error = execute_stacked_proportional_bar(dataframe, valid_columns)
+            goal_results.append({
+                "goal_id": f"goal_{idx + 1}", "label": goal_label, "columns": valid_columns,
+                "analysis_type": "proportion", "result": goal_result or {"error": error},
+            })
+            continue
+        if isinstance(goal_type, str) and goal_type in goal_methods:
+            analysis_type, execute_goal = goal_methods[goal_type]
+            if goal_type == "trend":
+                goal_result = execute_goal(dataframe, valid_columns, trend_intervals)
+            else:
+                goal_result = execute_goal(dataframe, valid_columns)
+            goal_results.append({
+                "goal_id": f"goal_{idx + 1}",
+                "label": goal_label,
+                "columns": valid_columns,
+                "analysis_type": analysis_type,
+                "result": goal_result,
+            })
             continue
 
         num_cols = [c for c in valid_columns if pd.api.types.is_numeric_dtype(dataframe[c])]

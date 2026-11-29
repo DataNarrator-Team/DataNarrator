@@ -1035,9 +1035,6 @@ def get_dataset_quick_examples(dataset_id):
             dataset.file_path
         )
 
-        if not quick_examples:
-            quick_examples = generate_fallback_quick_examples(file_path=dataset.file_path)
-
         t_ex = time.perf_counter() - t_ex_start
         print(f"[CONCURRENT TIMING] Background AI Quick Examples: {t_ex:.4f}s ({t_ex*1000:.1f}ms)", flush=True)
 

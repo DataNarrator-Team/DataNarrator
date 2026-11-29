@@ -67,14 +67,14 @@ def run_tests():
         "total_groups": 4,
         "groups_above_avg": 1,
         "is_parity": False,
-        "is_large_gap": True
+        "gap_magnitude": "large"
     }
     det_gap = generate_deterministic_insights("comparative", ["Department", "Salary"], res_gap)
     print("Large Gap Insights Count:", len(det_gap["insights"]))
     for i in det_gap["insights"]:
         print(f"[{i['stage_label']}] {i['title']}")
         assert "?" not in i["title"]
-    assert len(det_gap["insights"]) == 3
+    assert len(det_gap["insights"]) == 2
     assert det_gap["insights"][0]["stage_label"] == "HIGHEST AVERAGE"
     assert det_gap["insights"][1]["stage_label"] == "WIDE GAP"
 
@@ -149,18 +149,14 @@ RECOMMENDED_ACTION: Maintain balanced operational allocation across categories a
         print(f"[{i['stage_label']}] {i['title']}")
         assert "?" not in i["title"]
 
-    # Verify duplicate clustering insight was merged/removed and question was converted to headline
-    assert len(parsed["insights"]) == 2
+    assert parsed["explanation_source"] == "Rule-Based Fallback"
+    assert len(parsed["insights"]) == 1
     assert parsed["insights"][0]["stage_label"] == "SIMILAR RESULTS"
-    assert parsed["insights"][0]["title"] == "Product Categories Have Very Similar Averages"
-    assert parsed["insights"][1]["stage_label"] == "HIGHEST AVERAGE"
 
     print("\n=== 7. Testing Prompt Construction ===")
     prompt = build_ai_explanation_prompt("comparative", ["Category", "Sales"], res_parity)
-    assert "INSIGHT HEADLINES (STATEMENTS, NEVER QUESTIONS)" in prompt
-    assert "AVOID DUPLICATE INSIGHTS" in prompt
-    assert "SIMPLE, MEANINGFUL BADGES" in prompt
-    print("Prompt correctly includes headline, deduplication, and badge guidelines.")
+    assert "in your own words" in prompt
+    assert "evidence_ids" in prompt
 
     print("\n>>> ALL TESTS PASSED SUCCESSFULLY! <<<")
 

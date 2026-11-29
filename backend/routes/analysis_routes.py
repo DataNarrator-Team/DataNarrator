@@ -5,13 +5,14 @@ from database.database import db
 from models.dataset import Dataset
 
 from services.visualization_service import (
+    build_trend_chart,
     execute_visualization,
     validate_visualization_for_analysis,
-    generate_visualization_png
 )
 
 from services.analysis_service import (
     recommend_analysis_types,
+    prepare_analysis_data,
     validate_analysis_type,
     execute_descriptive_analysis,
     execute_comparative_analysis,
@@ -22,6 +23,7 @@ from services.analysis_service import (
 )
 
 from services.ai_service import (
+    ANALYSIS_ID_TO_BACKEND_TYPE,
     get_analysis_context,
     build_analysis_recommendation_prompt,
     generate_ai_analysis_recommendation,
@@ -30,9 +32,11 @@ from services.ai_service import (
     build_ai_explanation_prompt,
     get_ai_explanation,
     recommend_fallback_visualizations,
-    generate_fallback_ai_explanation,
     extract_explanation_components,
-    generate_deterministic_insights
+    format_explanation_text,
+    prepare_explanation_evidence,
+    get_quick_goal_column_role,
+    validate_selected_goals,
 )
 
 
@@ -40,14 +44,22 @@ from services.dataset_service import (
     get_dataset_for_user,
     read_saved_dataset,
     validate_selected_columns,
-    normalize_missing_values
 )
 
 from services.pdf_service import generate_pdf_report
+from services.export_service import combine_chart_images, render_export_charts, resolve_export_charts
 
 
 
 analysis_bp = Blueprint("analysis", __name__)
+
+# Types in the same group show the same underlying measure or observations.
+CHART_SWITCH_GROUPS = (
+    ("line_chart", "area_chart", "step_line_chart"),
+    ("vertical_bar_chart", "horizontal_bar_chart", "lollipop_chart"),
+    ("frequency_bar_chart", "pie_chart", "donut_chart"),
+    ("frequency_histogram", "box_plot", "density_area_curve"),
+)
 
 
 # اقتراح أنواع التحليل المناسبة للأعمدة المختارة
@@ -251,12 +263,17 @@ def ai_recommend_analysis():
     )
 
     # توليد توصية التحليل والتحقق منها مع Fallback
-    rec_result = generate_ai_analysis_recommendation(
-        context=context,
-        dataframe=dataframe,
-        selected_columns=selected_columns,
-        selected_goals=selected_goals
-    )
+    goal_errors = []
+    try:
+        rec_result = generate_ai_analysis_recommendation(
+            context=context,
+            dataframe=dataframe,
+            selected_columns=selected_columns,
+            selected_goals=selected_goals,
+            goal_errors=goal_errors,
+        )
+    except ValueError as error:
+        return {"error": str(error)}, 400
 
     return {
         "dataset_id": dataset_id,
@@ -265,7 +282,8 @@ def ai_recommend_analysis():
         "backend_analysis_type": rec_result["backend_analysis_type"],
         "reason": rec_result["reason"],
         "compatible_analysis_types": rec_result["compatible_analysis_types"],
-        "recommendation_source": rec_result["recommendation_source"]
+        "recommendation_source": rec_result["recommendation_source"],
+        "goal_errors": goal_errors,
     }, 200
 
 
@@ -399,6 +417,22 @@ def select_analysis_type():
 # ثم تنفيذ ثلاثة رسوم بيانية موصى بها من الـAI
 # ثم الحصول على AI Explanation وحفظ جلسة التحليل
 
+def explanation_column_roles(dataframe):
+    return {column: get_quick_goal_column_role(dataframe.iloc[:, index])
+            for index, column in enumerate(dataframe.columns)}
+
+
+def explain_verified_results(evidence, column_roles=None):
+    if any(not group.get("facts") for group in evidence):
+        print("[AI Explanation] Fallback: saved evidence does not include structured facts")
+        return extract_explanation_components(None, evidence=evidence)
+    prompt = build_ai_explanation_prompt(evidence=evidence, column_roles=column_roles)
+    response, error = get_ai_explanation(prompt, timeout=30.0, max_retries=0)
+    if error or not response:
+        print("[AI Explanation] Fallback: provider failed or returned no response (see provider diagnostic)")
+    return extract_explanation_components(None if error else response, evidence=evidence, column_roles=column_roles)
+
+
 @analysis_bp.route(
     "/analysis/execute",
     methods=["POST"]
@@ -424,6 +458,10 @@ def execute_analysis():
     selected_columns = request_data.get(
         "selected_columns"
     )
+
+    trend_intervals = request_data.get("trend_intervals", {})
+    if not isinstance(trend_intervals, dict):
+        return {"error": "trend_intervals must be an object."}, 400
 
     analysis_type = request_data.get(
         "analysis_type"
@@ -502,11 +540,31 @@ def execute_analysis():
         }, 400
 
     # التحقق من أن نوع التحليل مناسب للأعمدة المختارة
-    analysis_validation = validate_analysis_type(
-        dataframe,
-        selected_columns,
-        analysis_type
-    )
+    try:
+        selected_goals = validate_selected_goals(dataframe, selected_columns, selected_goals, goal_errors=[])
+    except ValueError as error:
+        return {"error": str(error)}, 400
+
+    analysis_columns = selected_columns
+    if selected_goals:
+        analysis_option = request_data.get("analysis_option")
+        matching_goal = next((
+            goal for goal in selected_goals
+            if ANALYSIS_ID_TO_BACKEND_TYPE[goal["analysis_type"]] == analysis_type
+            and (analysis_option is None or goal["analysis_type"] == analysis_option)
+        ), None)
+        if matching_goal is None:
+            return {"error": "The selected analysis type does not match any selected Quick Example."}, 400
+        analysis_columns = matching_goal["columns"]
+    elif request_data.get("analysis_option") == "trend" and analysis_type == "comparative":
+        roles = explanation_column_roles(dataframe[selected_columns])
+        date_column = next((column for column in selected_columns if roles.get(column) == "datetime"), None)
+        measure_column = next((column for column in selected_columns if roles.get(column) == "numeric"), None)
+        if date_column is None or measure_column is None:
+            return {"error": "Trend analysis requires a date column and a numeric measure."}, 400
+        analysis_columns = [date_column, measure_column]
+
+    analysis_validation = validate_analysis_type(dataframe, analysis_columns, analysis_type)
 
     # إرجاع الخطأ إذا كان نوع التحليل غير مناسب
     if not analysis_validation["is_valid"]:
@@ -523,42 +581,43 @@ def execute_analysis():
         }, 400
 
     # توحيد Missing Values في نسخة من البيانات
-    dataframe = normalize_missing_values(dataframe)
+    dataframe = prepare_analysis_data(dataframe, selected_columns)
 
     # تنفيذ التحليل المختار
     if analysis_type == "descriptive":
 
         result = execute_descriptive_analysis(
             dataframe,
-            selected_columns
+            analysis_columns
         )
 
     elif analysis_type == "comparative":
 
         result = execute_comparative_analysis(
             dataframe,
-            selected_columns
+            analysis_columns,
+            trend_intervals,
         )
 
     elif analysis_type == "relationship":
 
         result = execute_relationship_analysis(
             dataframe,
-            selected_columns
+            analysis_columns
         )
 
     elif analysis_type == "distribution":
 
         result = execute_distribution_analysis(
             dataframe,
-            selected_columns
+            analysis_columns
         )
 
     elif analysis_type == "outlier":
 
         result = execute_outlier_analysis(
             dataframe,
-            selected_columns
+            analysis_columns
         )
 
     else:
@@ -570,11 +629,14 @@ def execute_analysis():
             )
         }, 501
 
+    if analysis_type in ("comparative", "distribution") and result.get("error"):
+        return result, 400
+
     # Multi-goal execution: when user specified analytical goals / quick examples,
     # execute dedicated statistical analysis and build goal-aligned charts
     goal_results = []
     if selected_goals and isinstance(selected_goals, list) and len(selected_goals) > 0:
-        goal_results = execute_multi_goal_analysis(dataframe, selected_goals)
+        goal_results = execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals)
         if goal_results:
             result["goal_results"] = goal_results
             result["unselected_columns"] = [c for c in dataframe.columns if c not in selected_columns]
@@ -582,12 +644,16 @@ def execute_analysis():
     # تنفيذ الرسوم البيانية المحددة من الأهداف التحليلية أولاً إن وجدت
     charts_results = []
     if goal_results:
-        for g_idx, g in enumerate(goal_results):
+        for g in goal_results:
             g_type = g["analysis_type"]
             g_cols = g["columns"]
             g_label = g["label"]
+            validation_type = "comparative" if g_type in {"trend", "proportion"} else g_type
 
-            if g_type == "trend":
+            if g_type == "proportion":
+                pref_viz = "stacked_proportional_bar"
+                options = [pref_viz]
+            elif g_type == "trend":
                 pref_viz = "line_chart"
                 options = ["line_chart", "area_chart", "step_line_chart"]
             elif g_type == "comparative":
@@ -595,44 +661,61 @@ def execute_analysis():
                 options = ["vertical_bar_chart", "horizontal_bar_chart", "lollipop_chart"]
             elif g_type == "relationship":
                 pref_viz = "scatter_plot_with_trendline"
-                options = ["scatter_plot_with_trendline", "bubble_chart"]
+                options = ["scatter_plot_with_trendline"]
             elif g_type == "distribution":
                 pref_viz = "frequency_histogram"
                 options = ["frequency_histogram", "box_plot", "density_area_curve"]
             else:
                 pref_viz = "donut_chart"
                 options = ["donut_chart", "pie_chart", "frequency_bar_chart"]
+                if not validate_visualization_for_analysis(dataframe, g_cols, validation_type, pref_viz)["is_valid"]:
+                    pref_viz = "frequency_bar_chart"
 
-            viz_res, viz_err = execute_visualization(dataframe, g_cols, pref_viz)
+            if g_type == "proportion":
+                viz_res, viz_err = g["result"], g["result"].get("error")
+            elif g_type == "trend":
+                viz_res, viz_err = build_trend_chart(g["result"], pref_viz)
+            else:
+                viz_res, viz_err = execute_visualization(dataframe, g_cols, pref_viz)
             if not viz_err and viz_res:
                 charts_results.append({
                     "chart_id": len(charts_results) + 1,
+                    "goal_id": g["goal_id"],
                     "purpose": g_label,
                     "reason": f"Visualization for {g_label}",
-                    "visualization_options": options,
+                    "selected_columns": g_cols,
+                    "analysis_type": validation_type if g_type == "proportion" else g_type,
+                    "visualization_options": [
+                        option for option in options
+                        if option == pref_viz or validate_visualization_for_analysis(
+                            dataframe, g_cols, validation_type, option
+                        )["is_valid"]
+                    ],
                     "selected_visualization": pref_viz,
                     "visualization": viz_res
                 })
 
     # إذا كانت الأهداف التحليلية المختارة قد حددت الرسوم البيانية المطلوبة بنجاح،
     # نتجاوز طلب توصيات الرسوم من الذكاء الاصطناعي (AI) لتسريع التنفيذ
-    if charts_results:
-        visualization_recommendation = {
-            "charts": [
-                {
-                    "chart_id": c["chart_id"],
-                    "purpose": c["purpose"],
-                    "reason": c["reason"],
-                    "visualization_options": c["visualization_options"]
-                }
-                for c in charts_results
-            ]
-        }
-    else:
+    if not charts_results and result.get("is_temporal"):
+        visualization, error = build_trend_chart(result, "line_chart")
+        if not error:
+            charts_results.append({
+                "chart_id": 1,
+                "purpose": f'{result["measure_column"]} over time',
+                "reason": f'Grouped by {result["grouping_column"]}',
+                "selected_columns": [visualization["x_column"], visualization["y_column"]],
+                "analysis_type": "trend",
+                "visualization_options": list(CHART_SWITCH_GROUPS[0]),
+                "selected_visualization": "line_chart",
+                "visualization": visualization,
+            })
+
+    if not charts_results:
         # الحصول على سياق البيانات الخاص بالـAI
         context = get_analysis_context(
             dataset.file_path,
-            selected_columns
+            analysis_columns
         )
 
         # بناء Prompt الخاص بتوصية الـVisualization
@@ -655,7 +738,7 @@ def execute_analysis():
             print(f"[Analysis Execute] AI visualization recommendation error: {error}. Activating rule-based fallback.")
             visualization_recommendation = recommend_fallback_visualizations(
                 dataframe,
-                selected_columns,
+                analysis_columns,
                 analysis_type
             )
 
@@ -674,7 +757,7 @@ def execute_analysis():
             for opt in options:
                 val_res = validate_visualization_for_analysis(
                     dataframe,
-                    selected_columns,
+                    analysis_columns,
                     analysis_type,
                     opt
                 )
@@ -711,8 +794,14 @@ def execute_analysis():
             else:
                 default_viz = valid_options[0]
 
+            switch_group = next(
+                (group for group in CHART_SWITCH_GROUPS if default_viz in group),
+                (default_viz,),
+            )
+            valid_options = [option for option in valid_options if option in switch_group]
+
             # تحديد النطاق التحليلي لمنع تكرار بطاقات متعددة لنفس المتغير والتحليل
-            cols_key = "_".join(str(c) for c in sorted(selected_columns))
+            cols_key = "_".join(str(c) for c in sorted(analysis_columns))
             if default_viz in ["frequency_bar_chart", "pie_chart", "donut_chart"]:
                 scope_key = f"cat_dist_{cols_key}"
             elif default_viz in ["line_chart", "area_chart", "step_line_chart"]:
@@ -751,7 +840,7 @@ def execute_analysis():
             sel_viz = c_chart["selected_visualization"]
             visualization_result, visualization_error = execute_visualization(
                 dataframe,
-                selected_columns,
+                analysis_columns,
                 sel_viz
             )
 
@@ -763,79 +852,67 @@ def execute_analysis():
                 "chart_id": c_chart["chart_id"],
                 "purpose": c_chart["purpose"],
                 "reason": c_chart["reason"],
+                "selected_columns": [
+                    visualization_result["category_column"], visualization_result["value_column"]
+                ] if "category_column" in visualization_result and "value_column" in visualization_result else analysis_columns,
+                "analysis_type": analysis_type,
                 "visualization_options": c_chart["visualization_options"],
                 "selected_visualization": sel_viz,
                 "visualization": visualization_result
             })
 
+    # A comparison can also receive a separate share-of-total chart without Quick Examples.
+    if not goal_results and analysis_type == "comparative" and any(
+        chart["selected_visualization"] == "stacked_proportional_bar" for chart in charts_results
+    ):
+        for chart in charts_results:
+            kind = chart["selected_visualization"]
+            if kind == "stacked_proportional_bar":
+                goal_type, stats = "proportion", chart["visualization"]
+            elif kind in CHART_SWITCH_GROUPS[1]:
+                goal_type, stats = "comparative", result.copy()
+            else:
+                continue
+            chart["goal_id"] = f"goal_{chart['chart_id']}"
+            goal_results.append({
+                "goal_id": chart["goal_id"], "label": chart["purpose"], "columns": chart["selected_columns"],
+                "analysis_type": goal_type, "result": stats,
+            })
+        result["goal_results"] = goal_results
+
+    visualization_recommendation = {
+        "charts": [
+            {
+                key: value for key, value in chart.items()
+                if key != "visualization" or chart["selected_visualization"] in (
+                    *CHART_SWITCH_GROUPS[0], *CHART_SWITCH_GROUPS[1], "stacked_proportional_bar"
+                )
+            }
+            for chart in charts_results
+        ]
+    }
+
     defer_insights = bool(request_data.get("defer_insights", False))
+    evidence = prepare_explanation_evidence(analysis_type, analysis_columns, result)
+    column_roles = explanation_column_roles(dataframe)
 
     if defer_insights:
-        explanation_source = "Rule-Based Fallback"
-        fallback_text, _ = generate_fallback_ai_explanation(
-            analysis_type,
-            selected_columns,
-            result
-        )
-        ai_explanation = fallback_text
-        explanation_components = generate_deterministic_insights(
-            analysis_type,
-            selected_columns,
-            result
-        )
-        explanation_components["explanation_source"] = "Rule-Based Fallback"
+        explanation_components = {"summary": "", "insights": [], "recommended_action": "", "explanation_source": None}
+        ai_explanation = ""
     else:
-        # بناء Prompt الخاص بشرح نتائج التحليل
-        explanation_prompt = build_ai_explanation_prompt(
-            analysis_type,
-            selected_columns,
-            result,
-            charts_results,
-            selected_goals=selected_goals
-        )
+        explanation_components = explain_verified_results(evidence, column_roles)
+        ai_explanation = format_explanation_text(explanation_components)
+    explanation_source = explanation_components["explanation_source"]
 
-        # AI First: الحصول على شرح النتائج من Gemini أولاً (مع إعادة المحاولة والمهلة)
-        print("[Analysis Execute] Requesting primary AI explanation from Gemini...")
-        ai_explanation, explanation_error = get_ai_explanation(
-            explanation_prompt,
-            timeout=15.0,
-            max_retries=2
-        )
-
-        # تفعيل الـ Fallback بدقة فقط كحل أخير (Last Resort) عند الفشل المؤكد لـ Gemini
-        if ai_explanation and not explanation_error and "temporarily unavailable" not in str(ai_explanation):
-            explanation_components = extract_explanation_components(
-                ai_explanation,
-                analysis_type,
-                selected_columns,
-                result
-            )
-            explanation_source = explanation_components.get("explanation_source", "AI")
-        else:
-            explanation_source = "Rule-Based Fallback"
-            print(f"[Analysis Execute] Confirmed AI failure: {explanation_error}. Activating rule-based fallback as last resort.")
-            fallback_text, _ = generate_fallback_ai_explanation(
-                analysis_type,
-                selected_columns,
-                result
-            )
-            ai_explanation = fallback_text
-            explanation_components = generate_deterministic_insights(
-                analysis_type,
-                selected_columns,
-                result
-            )
-            explanation_components["explanation_source"] = "Rule-Based Fallback"
-
-        print(f"[Analysis Execute] Explanation source: {explanation_source}")
-
-    # إنشاء جلسة تحليل جديدة بعد تجهيز النتائج والشرح
     analysis_session = AnalysisSession(
         user_id=user_id,
         dataset_id=dataset_id,
         analysis_type=analysis_type,
         selected_columns=selected_columns,
-        visualization_recommendation=visualization_recommendation,
+        visualization_recommendation={**visualization_recommendation, "explanation_evidence": evidence,
+                                       "export_dataset_path": dataset.file_path,
+                                       "export_record_count": len(dataframe),
+                                       "explanation_column_roles": column_roles},
         ai_explanation=ai_explanation
     )
 
@@ -855,17 +932,8 @@ def execute_analysis():
         "summary": explanation_components["summary"],
         "insights": explanation_components["insights"],
         "recommended_action": explanation_components["recommended_action"],
-        "visualization_recommendation": {
-            "charts": [
-                {
-                    "chart_id": c["chart_id"],
-                    "purpose": c["purpose"],
-                    "reason": c["reason"],
-                    "visualization_options": c["visualization_options"]
-                }
-                for c in charts_results
-            ]
-        },
+        "recommended_action_source": explanation_components.get("recommended_action_source"),
+        "visualization_recommendation": visualization_recommendation,
         "charts": charts_results,
         "insights_pending": defer_insights
     }, 200
@@ -897,24 +965,23 @@ def generate_analysis_insights():
     selected_columns = analysis_session.selected_columns
     dataset_id = analysis_session.dataset_id
 
-    selected_goals = (
-        request_data.get("selected_goals")
-        or request_data.get("quick_examples")
-        or []
-    )
-
-    result = request_data.get("result")
-    charts_results = request_data.get("charts") or []
-
-    # إذا لم يتم تمرير النتيجة، نقوم بإعادة قراءة البيانات وحسابها
-    if not result:
+    session_metadata = analysis_session.visualization_recommendation or {}
+    evidence = session_metadata.get("explanation_evidence")
+    column_roles = session_metadata.get("explanation_column_roles") or {}
+    if evidence and not column_roles:
+        dataset = get_dataset_for_user(dataset_id, user_id)
+        dataframe = read_saved_dataset(dataset.file_path) if dataset else None
+        if dataframe is not None:
+            column_roles = explanation_column_roles(dataframe)
+    # Older sessions have chart scopes instead of saved explanation evidence.
+    if not evidence:
         dataset = get_dataset_for_user(dataset_id, user_id)
         if not dataset:
             return {"error": "Dataset not found."}, 404
         dataframe = read_saved_dataset(dataset.file_path)
         if dataframe is None:
             return {"error": "Could not read dataset."}, 400
-        dataframe = normalize_missing_values(dataframe)
+        dataframe = prepare_analysis_data(dataframe, selected_columns)
 
         if analysis_type == "descriptive":
             result = execute_descriptive_analysis(dataframe, selected_columns)
@@ -929,56 +996,20 @@ def generate_analysis_insights():
         else:
             return {"error": "Unsupported analysis type."}, 400
 
-        if selected_goals and isinstance(selected_goals, list) and len(selected_goals) > 0:
-            goal_results = execute_multi_goal_analysis(dataframe, selected_goals)
-            if goal_results:
-                result["goal_results"] = goal_results
-                result["unselected_columns"] = [c for c in dataframe.columns if c not in selected_columns]
+        goals = [
+            {"label": chart["purpose"], "columns": chart["selected_columns"]}
+            for chart in session_metadata.get("charts", [])
+            if chart.get("goal_id") and chart.get("selected_columns") and chart.get("purpose")
+        ]
+        if goals:
+            result["goal_results"] = execute_multi_goal_analysis(dataframe, goals)
+        evidence = prepare_explanation_evidence(analysis_type, selected_columns, result)
+        column_roles = explanation_column_roles(dataframe)
 
-    # بناء Prompt الخاص بشرح نتائج التحليل
-    explanation_prompt = build_ai_explanation_prompt(
-        analysis_type,
-        selected_columns,
-        result,
-        charts_results,
-        selected_goals=selected_goals
-    )
+    explanation_components = explain_verified_results(evidence, column_roles)
+    explanation_source = explanation_components["explanation_source"]
+    ai_explanation = format_explanation_text(explanation_components)
 
-    # طلب الشرح من Gemini
-    print(f"[Generate Insights] Requesting primary AI explanation from Gemini for session {analysis_session_id}...")
-    ai_explanation, explanation_error = get_ai_explanation(
-        explanation_prompt,
-        timeout=15.0,
-        max_retries=2
-    )
-
-    if ai_explanation and not explanation_error and "temporarily unavailable" not in str(ai_explanation):
-        explanation_components = extract_explanation_components(
-            ai_explanation,
-            analysis_type,
-            selected_columns,
-            result
-        )
-        explanation_source = explanation_components.get("explanation_source", "AI")
-    else:
-        explanation_source = "Rule-Based Fallback"
-        print(f"[Generate Insights] Confirmed AI failure: {explanation_error}. Activating rule-based fallback as last resort.")
-        fallback_text, _ = generate_fallback_ai_explanation(
-            analysis_type,
-            selected_columns,
-            result
-        )
-        ai_explanation = fallback_text
-        explanation_components = generate_deterministic_insights(
-            analysis_type,
-            selected_columns,
-            result
-        )
-        explanation_components["explanation_source"] = "Rule-Based Fallback"
-
-    print(f"[Generate Insights] Explanation source: {explanation_source}")
-
-    # تحديث جلسة التحليل في قاعدة البيانات
     try:
         analysis_session.ai_explanation = ai_explanation
         db.session.commit()
@@ -993,6 +1024,7 @@ def generate_analysis_insights():
         "summary": explanation_components["summary"],
         "insights": explanation_components["insights"],
         "recommended_action": explanation_components["recommended_action"],
+        "recommended_action_source": explanation_components.get("recommended_action_source"),
         "insights_pending": False
     }, 200
 
@@ -1074,12 +1106,6 @@ def execute_selected_visualization():
     # استرجاع بيانات التحليل المحفوظة
     dataset_id = analysis_session.dataset_id
 
-    selected_columns = (
-        analysis_session.selected_columns
-    )
-
-    analysis_type = analysis_session.analysis_type
-
     # استرجاع شرح الذكاء الاصطناعي المحفوظ
     ai_explanation = analysis_session.ai_explanation
 
@@ -1122,6 +1148,12 @@ def execute_selected_visualization():
         return {
             "error": "Chart not found in analysis recommendations."
         }, 404
+
+    selected_columns = chart.get("selected_columns")
+    analysis_type = chart.get("analysis_type")
+    if not selected_columns or not analysis_type:
+        return {"error": "Run the analysis again to switch charts for this session."}, 409
+    validation_type = "comparative" if analysis_type == "trend" else analysis_type
 
     # استرجاع الخيارات الأصلية لهذا الرسم
     visualization_options = chart.get(
@@ -1192,8 +1224,9 @@ def execute_selected_visualization():
     analysis_validation = validate_analysis_type(
         dataframe,
         selected_columns,
-        analysis_type
+        validation_type
     )
+    dataframe = prepare_analysis_data(dataframe, selected_columns)
 
     # إرجاع الخطأ إذا كان نوع التحليل غير مناسب
     if not analysis_validation["is_valid"]:
@@ -1215,7 +1248,7 @@ def execute_selected_visualization():
         validate_visualization_for_analysis(
             dataframe,
             selected_columns,
-            analysis_type,
+            validation_type,
             visualization_type
         )
     )
@@ -1233,16 +1266,18 @@ def execute_selected_visualization():
         }, 400
 
     # توحيد Missing Values
-    dataframe = normalize_missing_values(dataframe)
-
     # تنفيذ الـVisualization
-    visualization_result, visualization_error = (
-        execute_visualization(
-            dataframe,
-            selected_columns,
-            visualization_type
+    if visualization_type in CHART_SWITCH_GROUPS[0] and chart.get("visualization"):
+        visualization_result = {**chart["visualization"], "visualization_type": visualization_type}
+        visualization_error = None
+    else:
+        visualization_result, visualization_error = (
+            execute_visualization(
+                dataframe,
+                selected_columns,
+                visualization_type
+            )
         )
-    )
 
     # التعامل مع خطأ التنفيذ
     if visualization_error:
@@ -1266,424 +1301,59 @@ def execute_selected_visualization():
     }, 200
 
 # تصدير رسم بياني بصيغة PNG
-@analysis_bp.route(
-    "/analysis/export/png",
-    methods=["POST"]
-)
+@analysis_bp.route("/analysis/export/png", methods=["POST"])
 @jwt_required()
 def export_visualization_png():
+    return export_storyboard("png")
 
-    # الحصول على معرف المستخدم من JWT
-    user_id = int(get_jwt_identity())
 
-    # الحصول على البيانات المرسلة من المستخدم
-    request_data = request.get_json()
-
-    if not request_data:
-        return {
-            "error": "Request body is required"
-        }, 400
-
-    analysis_session_id = request_data.get(
-        "analysis_session_id"
-    )
-
-    chart_id = request_data.get("chart_id")
-
-    visualization_type = request_data.get(
-        "visualization_type"
-    )
-
-    # التحقق من البيانات المطلوبة
-    if not analysis_session_id or not chart_id or not visualization_type:
-        return {
-            "error": "Missing required fields"
-        }, 400
-
-    # التحقق من صحة chart_id
-    if chart_id not in [1, 2, 3]:
-        return {
-            "error": "Invalid chart_id"
-        }, 400
-
-    # التحقق من ملكية جلسة التحليل
-    analysis_session = AnalysisSession.query.filter_by(
-        id=analysis_session_id,
-        user_id=user_id
-    ).first()
-
-    if not analysis_session:
-        return {
-            "error": "Analysis session not found"
-        }, 404
-
-    # الحصول على بيانات جلسة التحليل
-    dataset_id = analysis_session.dataset_id
-    selected_columns = analysis_session.selected_columns
-    analysis_type = analysis_session.analysis_type
-    visualization_recommendation = (
-        analysis_session.visualization_recommendation
-    )
-
-    # التحقق من توصيات الرسوم البيانية
-    if not isinstance(visualization_recommendation, dict):
-        return {
-            "error": "Visualization recommendation not found"
-        }, 400
-
-    charts = visualization_recommendation.get("charts", [])
-
-    # البحث عن الرسم المطلوب
-    selected_chart = next(
-        (
-            chart for chart in charts
-            if chart.get("chart_id") == chart_id
-        ),
-        None
-    )
-
-    if not selected_chart:
-        return {
-            "error": "Chart not found"
-        }, 404
-
-    # التحقق من أن نوع الرسم ضمن الخيارات الموصى بها
-    visualization_options = selected_chart.get(
-        "visualization_options", []
-    )
-
-    if visualization_type not in visualization_options:
-        return {
-            "error": "Invalid visualization type for this chart"
-        }, 400
-
-    # الحصول على Dataset الخاص بالمستخدم
-    dataset = get_dataset_for_user(
-        dataset_id,
-        user_id
-    )
-
-    if not dataset:
-        return {
-            "error": "Dataset not found"
-        }, 404
-
-    # قراءة بيانات الملف
-    dataframe = read_saved_dataset(
-        dataset.file_path
-    )
-
-    # التحقق من وجود الأعمدة المطلوبة
-    if not all(
-        column in dataframe.columns
-        for column in selected_columns
-    ):
-        return {
-            "error": "Selected columns not found in dataset"
-        }, 400
-
-    # التحقق من صلاحية نوع التحليل مع الرسم
-    validation_result = validate_visualization_for_analysis(
-        dataframe,
-        selected_columns,
-        analysis_type,
-        visualization_type
-    )
-
-    if not validation_result["is_valid"]:
-        return {
-            "error": validation_result["error"]
-        }, 400
-
-    # معالجة القيم المفقودة
-    dataframe = normalize_missing_values(dataframe)
-
-    # تنفيذ الرسم البياني
-    visualization_result, error = execute_visualization(
-        dataframe,
-        selected_columns,
-        visualization_type
-    )
-    if error:
-        print("Visualization Execution Error:", repr(error))
-
-        return {
-         "error": "Visualization execution failed",
-            "details": repr(error)
-    }, 400
-
-    # تحويل نتيجة الرسم إلى صورة PNG
-    try:
-
-        image_buffer = generate_visualization_png(
-            visualization_result
-        )
-
-        image_buffer.seek(0)
-
-        return send_file(
-            image_buffer,
-            mimetype="image/png",
-            as_attachment=True,
-            download_name=f"chart_{chart_id}.png"
-        )
-
-    except Exception as e:
-        print("PNG Export Error:", repr(e))
-        print("Visualization Result Type:", type(visualization_result))
-        print("Visualization Result:", visualization_result)
-
-        return {
-            "error": "Failed to generate PNG image",
-            "details": str(e),
-            "result_type": str(type(visualization_result)),
-            "result_data": str(visualization_result)[:1000]
-    }, 500
-
-# تصدير تقرير التحليل بصيغة PDF
-@analysis_bp.route(
-    "/analysis/export/pdf",
-    methods=["POST"]
-)
+@analysis_bp.route("/analysis/export/pdf", methods=["POST"])
 @jwt_required()
 def export_analysis_pdf():
+    return export_storyboard("pdf")
 
-    # الحصول على معرف المستخدم من JWT
+
+def export_storyboard(file_format):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or type(payload.get("analysis_session_id")) is not int:
+        return {"error": "A valid analysis_session_id is required."}, 400
+
     user_id = int(get_jwt_identity())
+    session = AnalysisSession.query.filter_by(id=payload["analysis_session_id"], user_id=user_id).first()
+    if session is None:
+        return {"error": "Analysis session not found."}, 404
+    dataset = get_dataset_for_user(session.dataset_id, user_id)
+    if dataset is None:
+        return {"error": "Dataset not found."}, 404
 
-    # الحصول على البيانات المرسلة
-    request_data = request.get_json()
+    metadata = session.visualization_recommendation or {}
+    selections = payload.get("charts")
+    legacy_request = "charts" not in payload
+    if legacy_request:
+        selections = [{"chart_id": payload.get("chart_id"), "visualization_type": payload.get("visualization_type")}]
+    single_png = file_format == "png" and payload.get("single_chart") is True
+    if single_png and (not isinstance(selections, list) or len(selections) != 1):
+        return {"error": "Select exactly one chart for an individual download."}, 400
 
-    if not request_data:
-        return {
-            "error": "Request body is required"
-        }, 400
-
-    analysis_session_id = request_data.get(
-        "analysis_session_id"
-    )
-
-    chart_id = request_data.get("chart_id")
-
-    visualization_type = request_data.get(
-        "visualization_type"
-    )
-
-    # التحقق من البيانات المطلوبة
-    if not all([
-        analysis_session_id,
-        chart_id,
-        visualization_type
-    ]):
-        return {
-            "error": "Missing required fields"
-        }, 400
-
-    # التحقق من صحة chart_id
-    if chart_id not in [1, 2, 3]:
-        return {
-            "error": "Invalid chart_id"
-        }, 400
-
-    # البحث عن جلسة التحليل الخاصة بالمستخدم
-    analysis_session = AnalysisSession.query.filter_by(
-        id=analysis_session_id,
-        user_id=user_id
-    ).first()
-
-    if not analysis_session:
-        return {
-            "error": "Analysis session not found"
-        }, 404
-
-    # استرجاع بيانات التحليل
-    dataset_id = analysis_session.dataset_id
-    selected_columns = analysis_session.selected_columns
-    analysis_type = analysis_session.analysis_type
-    ai_explanation = analysis_session.ai_explanation
-
-    visualization_recommendation = (
-        analysis_session.visualization_recommendation
-    )
-
-    # التحقق من توصيات الرسوم البيانية
-    if not isinstance(visualization_recommendation, dict):
-        return {
-            "error": "Invalid visualization recommendation"
-        }, 400
-
-    charts = visualization_recommendation.get("charts", [])
-
-    # البحث عن الرسم المطلوب
-    selected_chart = next(
-        (
-            chart for chart in charts
-            if (
-                isinstance(chart, dict)
-                and chart.get("chart_id") == chart_id
-            )
-        ),
-        None
-    )
-
-    if not selected_chart:
-        return {
-            "error": "Chart not found"
-        }, 404
-
-    # التحقق من نوع الرسم المختار
-    visualization_options = selected_chart.get(
-        "visualization_options", []
-    )
-
-    if visualization_type not in visualization_options:
-        return {
-            "error": "Invalid visualization type"
-        }, 400
-
-    # الحصول على Dataset الخاص بالمستخدم
-    dataset = get_dataset_for_user(
-        dataset_id,
-        user_id
-    )
-
-    if not dataset:
-        return {
-            "error": "Dataset not found"
-        }, 404
-
-    # قراءة بيانات الملف
-    dataframe = read_saved_dataset(
-        dataset.file_path
-    )
-
-    if dataframe is None:
-        return {
-            "error": "Could not read dataset"
-        }, 400
-
-    # التحقق من الأعمدة المختارة
-    validation_result = validate_selected_columns(
-        dataframe,
-        selected_columns
-    )
-
-    if not validation_result["is_valid"]:
-        return {
-            "error": "Selected columns are invalid",
-            "invalid_columns": validation_result["invalid_columns"]
-        }, 400
-
-    # التحقق من صلاحية نوع التحليل
-    analysis_validation = validate_analysis_type(
-        dataframe,
-        selected_columns,
-        analysis_type
-    )
-
-    if not analysis_validation["is_valid"]:
-        return {
-            "error": "Invalid analysis type"
-        }, 400
-
-    # توحيد القيم المفقودة
-    dataframe = normalize_missing_values(dataframe)
-
-    # تنفيذ التحليل المختار
-    if analysis_type == "descriptive":
-        result = execute_descriptive_analysis(
-            dataframe,
-            selected_columns
-        )
-
-    elif analysis_type == "comparative":
-        result = execute_comparative_analysis(
-            dataframe,
-            selected_columns
-        )
-
-    elif analysis_type == "relationship":
-        result = execute_relationship_analysis(
-            dataframe,
-            selected_columns
-        )
-
-    elif analysis_type == "distribution":
-        result = execute_distribution_analysis(
-            dataframe,
-            selected_columns
-        )
-
-    elif analysis_type == "outlier":
-        result = execute_outlier_analysis(
-            dataframe,
-            selected_columns
-        )
-
-    else:
-        return {
-            "error": "Unsupported analysis type"
-        }, 400
-
-    # التحقق من ملاءمة الرسم المختار
-    visualization_validation = (
-        validate_visualization_for_analysis(
-            dataframe,
-            selected_columns,
-            analysis_type,
-            visualization_type
-        )
-    )
-
-    if not visualization_validation["is_valid"]:
-        return {
-            "error": visualization_validation["error"]
-        }, 400
-
-    # تنفيذ الرسم الذي اختاره المستخدم
-    visualization_result, error = execute_visualization(
-        dataframe,
-        selected_columns,
-        visualization_type
-    )
-
-    if error:
-        return {
-            "error": "Visualization execution failed",
-            "details": str(error)
-        }, 400
+    metrics = payload.get("metrics", [])
+    narrative = payload.get("narrative", {"summary": session.ai_explanation or ""})
+    if file_format == "pdf" and (
+        not isinstance(metrics, list) or any(not isinstance(metric, dict) for metric in metrics)
+        or not isinstance(narrative, dict) or not isinstance(narrative.get("findings", []), list)
+        or any(not isinstance(finding, dict) for finding in narrative.get("findings", []))
+    ):
+        return {"error": "Invalid Storyboard report content."}, 400
 
     try:
-
-        # تحويل الرسم إلى صورة PNG مؤقتة
-        image_buffer = generate_visualization_png(
-            visualization_result
-        )
-
-        # إنشاء تقرير PDF
-        pdf_buffer = generate_pdf_report(
-            dataset_name=dataset.file_name,
-            created_at=analysis_session.created_at,
-            analysis_type=analysis_type,
-            selected_columns=selected_columns,
-            result=result,
-            image_buffer=image_buffer,
-            ai_explanation=ai_explanation
-        )
-
-        # إرسال ملف PDF للتنزيل
-        return send_file(
-            pdf_buffer,
-            mimetype="application/pdf",
-            as_attachment=True,
-            download_name="DataNarrator_Report.pdf"
-        )
-
-    except Exception as e:
-
-        print("PDF Export Error:", repr(e))
-
-        return {
-            "error": "Failed to generate PDF report",
-            "details": str(e)
-        }, 500
+        charts = resolve_export_charts(metadata, selections, metadata.get("export_dataset_path", dataset.file_path),
+                                       require_all=not legacy_request and not single_png)
+        if file_format == "png":
+            return send_file(combine_chart_images(charts, payload.get("palette")), mimetype="image/png",
+                             as_attachment=True, download_name="DataNarrator_Charts.png")
+        rendered = list(render_export_charts(charts, payload.get("palette"), for_pdf=True))
+        count = metadata.get("export_record_count", payload.get("record_count"))
+        report = generate_pdf_report(dataset.file_name, session.created_at, metrics, rendered, narrative, record_count=count)
+        return send_file(report, mimetype="application/pdf",
+                         as_attachment=True, download_name="DataNarrator_Report.pdf")
+    except ValueError as error:
+        return {"error": str(error)}, 400

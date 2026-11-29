@@ -16,18 +16,28 @@ export interface MetricCard {
   isWarm?: boolean
 }
 
+export interface MetricGroup {
+  id: string
+  label: string
+  columns: string[]
+  cards: MetricCard[]
+}
+
 export interface TrendPoint {
-  x: number // svg coordinate 40 to 460
+  x: number // SVG coordinate
   y: number // svg coordinate
   label: string
   val: number
   displayVal: string
   isPeak?: boolean
+  isLow?: boolean
+  zeroY?: number
+  time?: number
 }
 
 export interface BarItem {
   name: string
-  val: number // percentage 0-100 or metric
+  val: number
   displayVal: string
   isWarm?: boolean
 }
@@ -41,22 +51,32 @@ export interface DonutSegment {
 }
 
 export interface BoxPlotData {
-  min: number
+  column: string
+  category?: string
+  minimum: number
   q1: number
   median: number
   q3: number
-  max: number
-  outlierValue: number
-  outlierLabel: string
-  unit: string
+  maximum: number
+  outliers: number[]
 }
 
-export interface ScatterPoint {
-  x: number // 0-100 percentage in svg
-  y: number // 0-100 percentage in svg
-  name: string
-  xVal: string
-  yVal: string
+export interface HistogramData {
+  column: string
+  bins: { start: number; end: number; count: number }[]
+}
+
+export interface DensityCurveData {
+  column: string
+  data: { x: number; density: number }[]
+}
+
+export interface ScatterChartData {
+  xColumn: string
+  yColumn: string
+  sizeColumn?: string
+  trendline?: { slope: number; intercept: number } | null
+  points: { x: number; y: number; size?: number }[]
 }
 
 export interface StructuredInsight {
@@ -86,20 +106,23 @@ export interface StoryBoardConfig {
   metrics: MetricCard[]
   insights: (string | StructuredInsight | any)[]
   trendData?: TrendPoint[]
+  trendInterval?: string
+  trendMeasureLabel?: string
   barData?: BarItem[]
+  barCategoryCount?: number
   donutData?: DonutSegment[]
-  boxPlotData?: BoxPlotData
-  scatterData?: ScatterPoint[]
-  histogramBars?: number[]
+  boxPlots?: BoxPlotData[]
+  scatterData?: ScatterChartData
+  histograms?: HistogramData[]
+  densityCurves?: DensityCurveData[]
 }
 
 export interface AnalyticalGoalBundle {
-  id: string
-  title: string
-  question: string
-  targetColumns: string[]
-  recommendedAnalysis: string
-  badge?: string
+  label: string
+  hint: string
+  columns: string[]
+  analysis_type?: string
+  visualization_type?: "stacked_proportional_bar"
 }
 
 export interface ColumnCombinationInsight {

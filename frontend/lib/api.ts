@@ -1,5 +1,7 @@
 "use client";
 
+import type { AnalyticalGoalBundle } from "@/lib/dataset-models"
+
 // ==============================================================================
 // DataNarrator backend API client
 // All requests go to "/api/*", which next.config.mjs proxies to the Flask
@@ -97,6 +99,20 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
 }
 
 /** Download a binary response (PNG / PDF) as a file in the browser. */
+export interface StoryboardExport {
+  analysis_session_id: number
+  record_count?: number
+  palette?: { primary: string; secondary: string; series: string[] }
+  charts: { chart_id: number; visualization_type: string }[]
+  metrics: { label: string; value: string; badge: string; group?: number }[]
+  narrative: {
+    source?: string
+    summary: string
+    next_step: string
+    findings: { title: string; takeaway: string; meaning?: string; scope?: string; goal_id?: string }[]
+  }
+}
+
 export async function apiDownload(path: string, body: any, fileName: string): Promise<void> {
   const response = await apiRequest<Response>(path, { method: "POST", body, raw: true });
   const blob = await response.blob();
@@ -201,7 +217,7 @@ export const datasetApi = {
   columns: (id: number) => apiRequest<{ column_names: string[] }>(`/dataset/${id}/columns`),
   preview: (id: number) => apiRequest(`/dataset/${id}/preview`),
   aiRecommendColumns: (id: number) => apiRequest(`/dataset/${id}/ai-recommend-columns`),
-  quickExamples: (id: number) => apiRequest(`/dataset/${id}/quick-examples`),
+  quickExamples: (id: number) => apiRequest<{ quick_examples: AnalyticalGoalBundle[] }>(`/dataset/${id}/quick-examples`),
   selectColumns: (id: number, selected_columns: string[]) =>
     apiRequest(`/dataset/${id}/select-columns`, { method: "POST", body: { selected_columns } }),
   cleanMissing: (
@@ -268,7 +284,7 @@ export const analysisApi = {
   aiRecommend: (
     dataset_id: number,
     selected_columns: string[],
-    selected_goals?: Array<{ label: string; hint?: string; columns?: string[] }>
+    selected_goals?: Array<{ label: string; hint?: string; columns?: string[]; analysis_type?: string }>
   ) =>
     apiRequest<{
       dataset_id: number
@@ -277,6 +293,7 @@ export const analysisApi = {
       backend_analysis_type: string
       reason: string
       compatible_analysis_types: string[]
+      goal_errors?: string[]
       recommendation_source: "AI" | "Rule-Based Fallback"
     }>("/analysis/ai-recommend", {
       method: "POST",
@@ -287,17 +304,16 @@ export const analysisApi = {
     selected_columns: string[],
     analysis_type: string,
     selected_goals?: any,
-    defer_insights?: boolean
+    defer_insights?: boolean,
+    analysis_option?: string,
+    trend_intervals?: Record<string, string>
   ) =>
     apiRequest("/analysis/execute", {
       method: "POST",
-      body: { dataset_id, selected_columns, analysis_type, selected_goals, defer_insights },
+      body: { dataset_id, selected_columns, analysis_type, selected_goals, defer_insights, analysis_option, trend_intervals },
     }),
   generateInsights: (
     analysis_session_id: number,
-    result?: any,
-    charts?: any[],
-    selected_goals?: any,
     signal?: AbortSignal
   ) =>
     apiRequest<{
@@ -310,7 +326,7 @@ export const analysisApi = {
       insights_pending?: boolean;
     }>("/analysis/generate-insights", {
       method: "POST",
-      body: { analysis_session_id, result, charts, selected_goals },
+      body: { analysis_session_id },
       signal,
     }),
   visualization: (analysis_session_id: number, chart_id: number, visualization_type: string) =>
@@ -318,10 +334,13 @@ export const analysisApi = {
       method: "POST",
       body: { analysis_session_id, chart_id, visualization_type },
     }),
-  exportPng: (analysis_session_id: number, chart_id: number, visualization_type: string, fileName: string) =>
-    apiDownload("/analysis/export/png", { analysis_session_id, chart_id, visualization_type }, fileName),
-  exportPdf: (analysis_session_id: number, chart_id: number, visualization_type: string, fileName: string) =>
-    apiDownload("/analysis/export/pdf", { analysis_session_id, chart_id, visualization_type }, fileName),
+  exportPng: (
+    { analysis_session_id, charts, palette }: Pick<StoryboardExport, "analysis_session_id" | "charts" | "palette">,
+    fileName: string,
+    singleChart = false,
+  ) => apiDownload("/analysis/export/png", { analysis_session_id, charts, palette, single_chart: singleChart }, fileName),
+  exportPdf: (report: StoryboardExport, fileName: string) =>
+    apiDownload("/analysis/export/pdf", report, fileName),
 };
 
 // ------------------------------------------------------------------------------

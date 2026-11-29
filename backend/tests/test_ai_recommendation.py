@@ -1,16 +1,23 @@
+import json
 import sys
 import os
 import unittest
+from unittest.mock import patch
 import pandas as pd
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from services.ai_service import (
     determine_compatible_analysis_options,
+    generate_ai_quick_examples,
+    generate_fallback_quick_examples,
+    validate_ai_quick_examples,
+    validate_selected_goals,
     build_analysis_recommendation_prompt,
     parse_ai_analysis_recommendation,
     validate_ai_analysis_recommendation,
     generate_fallback_analysis_recommendation,
+    generate_ai_analysis_recommendation,
     ANALYSIS_ID_TO_BACKEND_TYPE
 )
 
@@ -23,6 +30,96 @@ class TestAiRecommendation(unittest.TestCase):
             "Sales": [150.0, 200.5, 310.2, 85.0],
             "Discount": [0.1, 0.15, 0.05, 0.2]
         })
+
+    def test_ai_keeps_valid_goals_and_discards_invalid_or_duplicate_examples(self):
+        self.df["Quantity"] = ["10", "12", "fourteen", "invalid"]
+        distribution = {
+            "label": "Distribution of Quantity", "hint": "See the spread.",
+            "columns": ["Quantity"], "analysis_type": "desc_numeric",
+        }
+        trend = {
+            "label": "Quantity over time", "hint": "See the trend.",
+            "columns": ["Order_Date", "Quantity"], "analysis_type": "trend",
+        }
+        examples = [
+            {**distribution, "columns": ["Category"]},
+            {**trend, "columns": ["Missing", "Quantity"]},
+            distribution,
+            {**distribution, "label": "Quantity spread"},
+            trend,
+        ]
+        with patch("services.ai_service.read_saved_dataset", return_value=self.df), patch(
+            "services.ai_service.get_ai_quick_examples",
+            return_value=(json.dumps({"quick_examples": examples}), None),
+        ):
+            goals, error = generate_ai_quick_examples("sales.csv")
+
+        self.assertIsNone(error)
+        self.assertEqual(goals, [distribution, trend])
+        self.assertEqual(validate_selected_goals(self.df, ["Order_Date", "Quantity"], goals), goals)
+
+    def test_fallback_returns_one_example_for_one_numeric_text_column(self):
+        frame = pd.DataFrame({"Quantity": ["10", "12", "fourteen", "invalid"]})
+        with patch("services.ai_service.read_saved_dataset", return_value=frame), patch(
+            "services.ai_service.get_ai_quick_examples", return_value=(None, "offline")
+        ):
+            goals, error = generate_ai_quick_examples("sales.csv")
+
+        self.assertIsNone(error)
+        self.assertEqual(len(goals), 1)
+        self.assertEqual(goals[0]["analysis_type"], "desc_numeric")
+        self.assertEqual(validate_selected_goals(frame, ["Quantity"], goals), goals)
+
+    def test_fallback_returns_no_examples_for_dates_alone(self):
+        frame = self.df[["Order_Date"]]
+        self.assertEqual(generate_fallback_quick_examples(dataframe=frame), [])
+
+    def test_fallback_examples_match_step_three_validation(self):
+        goals = generate_fallback_quick_examples(dataframe=self.df)
+        self.assertEqual(len(goals), 3)
+        self.assertEqual(validate_selected_goals(self.df, self.df.columns, goals), goals)
+
+    def test_comparison_examples_describe_the_average_per_group(self):
+        frame = pd.DataFrame({"Item": ["Salad", "Salad", "Cookie"], "Total Spent": [10, 20, 4]})
+        example = {"label": "Total Revenue by Item", "hint": "Compare total revenue.",
+                   "columns": ["Item", "Total Spent"], "analysis_type": "comparison"}
+        ai_goals = validate_ai_quick_examples({"quick_examples": [example]}, frame)
+        fallback_goals = generate_fallback_quick_examples(dataframe=frame)
+        for goals in (ai_goals, fallback_goals):
+            comparison = next(goal for goal in goals if goal["analysis_type"] == "comparison")
+            self.assertEqual(comparison["label"], "Average Total Spent by Item")
+            self.assertIn("average", comparison["hint"])
+            self.assertEqual(validate_selected_goals(frame, frame.columns, [comparison]), [comparison])
+
+    def test_distribution_goal_uses_its_own_column(self):
+        goal = {"label": "Distribution of Sales", "columns": ["Sales"], "analysis_type": "desc_numeric"}
+        with patch("services.ai_service.get_ai_analysis_recommendation", return_value=(None, "offline")):
+            result = generate_ai_analysis_recommendation({}, self.df, ["Order_Date", "Sales", "Discount"], [goal])
+
+        self.assertEqual(result["compatible_analysis_types"], ["desc_numeric"])
+        self.assertEqual(result["recommended_analysis_type"], "desc_numeric")
+
+    def test_multiple_goals_keep_their_own_compatible_types(self):
+        goals = [
+            {"label": "Distribution of Sales", "columns": ["Sales"], "analysis_type": "desc_numeric"},
+            {"label": "Sales over time", "columns": ["Order_Date", "Sales"], "analysis_type": "trend"},
+        ]
+        with patch("services.ai_service.get_ai_analysis_recommendation", return_value=(None, "offline")):
+            result = generate_ai_analysis_recommendation({}, self.df, ["Sales", "Order_Date"], goals)
+
+        self.assertEqual(result["compatible_analysis_types"], ["desc_numeric", "trend"])
+        self.assertIn(result["recommended_analysis_type"], result["compatible_analysis_types"])
+
+    def test_manual_selection_uses_the_selected_columns(self):
+        with patch("services.ai_service.get_ai_analysis_recommendation", return_value=(None, "offline")):
+            result = generate_ai_analysis_recommendation({}, self.df, ["Order_Date", "Sales"])
+
+        self.assertEqual(result["compatible_analysis_types"], ["trend"])
+
+    def test_goal_cannot_enable_a_type_that_does_not_match_its_columns(self):
+        goal = {"label": "Distribution of Sales", "columns": ["Order_Date", "Sales"], "analysis_type": "desc_numeric"}
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            generate_ai_analysis_recommendation({}, self.df, ["Order_Date", "Sales"], [goal])
 
     def test_determine_compatible_date_and_numeric(self):
         compat = determine_compatible_analysis_options(self.df, ["Order_Date", "Sales"])
