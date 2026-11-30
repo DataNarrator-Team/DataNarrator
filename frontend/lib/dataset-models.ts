@@ -3,6 +3,8 @@
 // ==========================================
 
 export interface ColumnDefinition {
+  originalIssuePercentage?: number
+  qualityWarningThreshold?: number
   name: string
   isAiPick: boolean
   reason: string

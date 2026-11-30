@@ -43,7 +43,6 @@ import {
   DensityCurveData,
   ScatterChartData,
 } from "@/lib/dataset-models"
-import { QuickGoalExample } from "@/components/column-recommendation-step"
 import { analysisApi, ANALYSIS_TYPE_MAP, ApiError, StoryboardExport } from "@/lib/api"
 import { buildUnifiedGoalKpis } from "@/lib/analysis-kpis"
 import { applyAnalysisResultToStory, mergeVisualization, CHART_ID_TO_VISUALIZATION } from "@/lib/backend-mappers"
@@ -1140,7 +1139,7 @@ function DistributionCharts({
 }
 
 // 4.0 Standalone Compact Chart Canvas
-function ChartCanvas({
+const ChartCanvas = React.memo(function ChartCanvas({
   analysisTypeId,
   activeChartId,
   storyConfig,
@@ -1198,7 +1197,7 @@ function ChartCanvas({
         )}
     </div>
   )
-}
+})
 
 function ExpandedChartView(props: React.ComponentProps<typeof ChartCanvas>) {
   const [view, setView] = useState(FULL_CHART_WINDOW)
@@ -1651,7 +1650,7 @@ function InsightsBox({
               </h3>
               <span className="rounded-full bg-purple-500/10 border border-purple-500/20 px-2.5 py-0.5 text-[10px] font-bold text-[#7c3aed] dark:text-purple-300 flex items-center gap-1.5">
                 <Sparkles className="size-3 animate-spin text-[#7c3aed]" />
-                Synthesizing AI Insights...
+                Generating insights from your data...
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
@@ -1901,9 +1900,9 @@ export function StoryDashboard({
   onBack: () => void
   onNewProject?: () => void
 }) {
-  const compatibleList = (
+  const compatibleList = useMemo(() => (
     COMPATIBLE_CHARTS_BY_ANALYSIS[analysisTypeId] || COMPATIBLE_CHARTS_BY_ANALYSIS.trend
-  ).filter((option) => option.id !== "stacked")
+  ).filter((option) => option.id !== "stacked"), [analysisTypeId])
 
   const initialChartId =
     selectedChartId && compatibleList.some((c) => c.id === selectedChartId)
@@ -1939,11 +1938,14 @@ export function StoryDashboard({
   // ==============================================================================
   const backendId = datasetMeta?.backendId
   const [backendResult, setBackendResult] = useState<any>(null)
-  const [backendStatus, setBackendStatus] = useState<"idle" | "loading" | "error" | "done">("idle")
+  const [backendStatus, setBackendStatus] = useState<"idle" | "loading" | "error" | "done">(backendId ? "loading" : "idle")
   const [backendError, setBackendError] = useState<string | null>(null)
-  const [isInsightsLoading, setIsInsightsLoading] = useState(false)
+  const [isInsightsLoading, setIsInsightsLoading] = useState(Boolean(backendId))
+  const [insightsResult, setInsightsResult] = useState<Awaited<ReturnType<typeof analysisApi.generateInsights>> | null>(null)
+  const [insightsError, setInsightsError] = useState(false)
   const [extraVisualizations, setExtraVisualizations] = useState<Record<string, any>>({})
   const [densityErrors, setDensityErrors] = useState<Record<string, string | null>>({})
+  const [pendingCharts, setPendingCharts] = useState<Record<string, boolean>>({})
   const [runCounter, setRunCounter] = useState(0)
   const [trendOverride, setTrendOverride] = useState<{ scope: string; intervals: Record<string, string> }>({ scope: "", intervals: {} })
   const [isRegrouping, setIsRegrouping] = useState(false)
@@ -1964,6 +1966,8 @@ export function StoryDashboard({
   const activeSessionIdRef = useRef<number | null>(null)
   const abortControllerRef = useRef<AbortController | null>(null)
   const chartRequests = useRef<Record<string, symbol>>({})
+  const chartPromises = useRef(new Map<string, ReturnType<typeof analysisApi.visualization>>())
+  const executionRequest = useRef<{ key: string; promise: ReturnType<typeof analysisApi.execute> } | null>(null)
 
   useEffect(() => {
     if (!backendId || confirmedColumns.length === 0) return
@@ -1978,8 +1982,11 @@ export function StoryDashboard({
     const abortCtrl = new AbortController()
     abortControllerRef.current = abortCtrl
     setIsRegrouping(keepCharts)
-    setIsInsightsLoading(false)
+    setIsInsightsLoading(true)
+    setInsightsResult(null)
+    setInsightsError(false)
     setBackendError(null)
+    setPendingCharts({})
     if (!keepCharts) {
       activeSessionIdRef.current = null
       setBackendStatus("loading")
@@ -1990,16 +1997,20 @@ export function StoryDashboard({
     }
 
     const requested = ANALYSIS_TYPE_MAP[analysisTypeId] || "descriptive"
-    analysisApi
-      .execute(backendId, confirmedColumns, requested, selectedGoals, true, analysisTypeId, trendIntervals)
-      .catch((err: any) => {
-        // Retry with a type the backend supports for these columns
-        const supported: string[] = err instanceof ApiError ? err.data?.supported_analysis_types || [] : []
-        if (selectedGoals.length === 0 && supported.length && !supported.includes(requested)) {
-          return analysisApi.execute(backendId, confirmedColumns, supported[0], selectedGoals, true, undefined, trendIntervals)
-        }
-        throw err
-      })
+    const requestKey = JSON.stringify([analysisScope, trendIntervals, runCounter])
+    if (executionRequest.current?.key !== requestKey) {
+      const promise = analysisApi
+        .execute(backendId, confirmedColumns, requested, selectedGoals, true, analysisTypeId, trendIntervals)
+        .catch((err: any) => {
+          const supported: string[] = err instanceof ApiError ? err.data?.supported_analysis_types || [] : []
+          if (selectedGoals.length === 0 && supported.length && !supported.includes(requested)) {
+            return analysisApi.execute(backendId, confirmedColumns, supported[0], selectedGoals, true, undefined, trendIntervals)
+          }
+          throw err
+        })
+      executionRequest.current = { key: requestKey, promise }
+    }
+    executionRequest.current.promise
       .then((result) => {
         if (cancelled) return
         // Display charts, KPIs, and statistical results as soon as they are ready
@@ -2019,25 +2030,17 @@ export function StoryDashboard({
               if (cancelled || abortCtrl.signal.aborted) return
               if (activeSessionIdRef.current !== sessionId) return // Prevent stale results
 
-              setBackendResult((prev: any) => {
-                if (!prev || prev.analysis_session_id !== sessionId) return prev
-                return {
-                  ...prev,
-                  ai_explanation: insightsData.ai_explanation,
-                  explanation_source: insightsData.explanation_source,
-                  summary: insightsData.summary,
-                  insights: insightsData.insights,
-                  recommended_action: insightsData.recommended_action,
-                  insights_pending: false,
-                }
-              })
+              setInsightsResult(insightsData)
               setIsInsightsLoading(false)
             })
-            .catch((err) => {
+            .catch(() => {
               if (cancelled || abortCtrl.signal.aborted) return
               if (activeSessionIdRef.current !== sessionId) return
+              setInsightsError(true)
               setIsInsightsLoading(false)
             })
+        } else {
+          setIsInsightsLoading(false)
         }
       })
       .catch((err: any) => {
@@ -2051,6 +2054,7 @@ export function StoryDashboard({
       cancelled = true
       abortCtrl.abort()
       chartRequests.current = {}
+      chartPromises.current.clear()
     }
   }, [analysisScope, trendIntervals, runCounter])
 
@@ -2069,33 +2073,29 @@ export function StoryDashboard({
   // Per-card chart selection state
   const [cardSelections, setCardSelections] = useState<Record<string, string>>({})
 
-  // Multi-goal fallback detection for demo/preview
-  const quickGoals: QuickGoalExample[] = Array.isArray(datasetMeta?.goalBundles)
-    ? (datasetMeta.goalBundles as any).map((g: any) => ({
-        label: g.label || g.title || "Goal",
-        hint: g.hint || g.question || "",
-        columns: g.columns || g.targetColumns || [],
-      }))
-    : []
+  const goalStories = useMemo(() => {
+    const quickGoals = (datasetMeta?.goalBundles ?? []).filter(
+      (goal) => goal.columns.length > 0 && goal.columns.every((column) => confirmedColumns.includes(column))
+    )
+    const goals = selectedGoals.length ? selectedGoals : quickGoals
+    return goals.map((goal) => {
+      const analysisType = mapGoalToAnalysisType(goal.label)
+      return { goal, analysisType, story: getDashboardStory(datasetMeta || null, analysisType, goal.columns) }
+    })
+  }, [selectedGoals, confirmedColumns, datasetMeta])
 
-  const activeGoals = (selectedGoals && selectedGoals.length > 0)
-    ? selectedGoals
-    : quickGoals.filter((g) => g.columns.length > 0 && g.columns.every((c) => confirmedColumns.includes(c)))
+  const storyConfig = useMemo(() => {
+    const base = getDashboardStory(datasetMeta || null, analysisTypeId, confirmedColumns)
+    return backendResult ? applyAnalysisResultToStory(base, backendResult, datasetMeta) : base
+  }, [datasetMeta, analysisTypeId, confirmedColumns, backendResult])
 
-  const goalStories = activeGoals.map((g) => {
-    const aType = mapGoalToAnalysisType(g.label)
-    return {
-      goal: g,
-      analysisType: aType,
-      story: getDashboardStory(datasetMeta || null, aType, g.columns),
-    }
-  })
-
-  // Full dataset storyboard configuration (dynamic KPIs, summary, insights, action)
-  let storyConfig = getDashboardStory(datasetMeta || null, analysisTypeId, confirmedColumns)
-  if (backendResult) {
-    storyConfig = applyAnalysisResultToStory(storyConfig, backendResult, datasetMeta)
-  }
+  const narrative = insightsResult ? {
+    chartExplanation: insightsResult.summary,
+    takeawayMessage: insightsResult.summary,
+    insights: insightsResult.insights,
+    actionRecommendation: insightsResult.recommended_action,
+    explanationSource: insightsResult.explanation_source,
+  } : storyConfig
 
   // Handle switching visualization on any chart card
   const handleSelectCardChart = async (card: StoryboardCard, optionId: string) => {
@@ -2107,6 +2107,7 @@ export function StoryDashboard({
 
     // The original payload and cached charts can be displayed immediately.
     if (!card.backendChartId || card.analysisType === "trend" || optionId === card.originalChartId || extraVisualizations[cacheKey]) {
+      setPendingCharts((prev) => prev[cardKey] ? { ...prev, [cardKey]: false } : prev)
       setCardSelections((prev) => ({ ...prev, [cardKey]: optionId }))
       return
     }
@@ -2117,8 +2118,16 @@ export function StoryDashboard({
     // A later click on this card takes priority over any earlier response.
     const requestId = Symbol()
     chartRequests.current[cardKey] = requestId
+    setPendingCharts((prev) => prev[cardKey] ? prev : { ...prev, [cardKey]: true })
     try {
-      const response: any = await analysisApi.visualization(sessionId, card.backendChartId, vizType)
+      const requestKey = `${sessionId}:${cacheKey}`
+      let pending = chartPromises.current.get(requestKey)
+      if (!pending) {
+        pending = analysisApi.visualization(sessionId, card.backendChartId, vizType)
+          .finally(() => { chartPromises.current.delete(requestKey) })
+        chartPromises.current.set(requestKey, pending)
+      }
+      const response: any = await pending
       if (chartRequests.current[cardKey] !== requestId || activeSessionIdRef.current !== sessionId) return
       if (response.visualization?.visualization_type !== vizType) return
 
@@ -2133,7 +2142,10 @@ export function StoryDashboard({
         setDensityErrors((prev) => ({ ...prev, [cardKey]: message }))
       }
     } finally {
-      if (chartRequests.current[cardKey] === requestId) delete chartRequests.current[cardKey]
+      if (chartRequests.current[cardKey] === requestId) {
+        delete chartRequests.current[cardKey]
+        setPendingCharts((prev) => ({ ...prev, [cardKey]: false }))
+      }
     }
   }
 
@@ -2296,8 +2308,8 @@ export function StoryDashboard({
     const visualization = CHART_ID_TO_VISUALIZATION[card.activeChartId]
     return card.backendChartId && visualization ? [{ chart_id: card.backendChartId, visualization_type: visualization }] : []
   })
-  const displayedNarrative = getPipelineStoryData(datasetMeta?.name, storyConfig.takeawayMessage, storyConfig.insights,
-    confirmedColumns, storyConfig.chartExplanation, storyConfig.actionRecommendation)
+  const displayedNarrative = getPipelineStoryData(datasetMeta?.name, narrative.takeawayMessage, narrative.insights,
+    confirmedColumns, narrative.chartExplanation, narrative.actionRecommendation)
   const backendExport: StoryboardExport | null = backendResult?.analysis_session_id && exportCharts.length && !isRegrouping
     ? {
         analysis_session_id: backendResult.analysis_session_id,
@@ -2310,12 +2322,12 @@ export function StoryDashboard({
           group: "group" in metric && typeof metric.group === "number" ? metric.group : undefined,
         })),
         narrative: {
-          source: storyConfig.explanationSource,
+          source: narrative.explanationSource,
           summary: displayedNarrative.bottomLine,
           next_step: displayedNarrative.actionRecommendation,
           findings: displayedNarrative.stages.map((stage, index) => ({
             title: stage.title, takeaway: stage.takeaway, meaning: stage.whatItMeans,
-            scope: storyConfig.insights[index]?.highlight_sub,
+            scope: narrative.insights[index]?.highlight_sub,
             goal_id: stage.goalId,
           })),
         },
@@ -2493,6 +2505,9 @@ export function StoryDashboard({
 
             {/* Chart Canvas & Legend */}
             <div className="pt-2 flex-1 flex flex-col justify-center">
+              {pendingCharts[card.key] && (
+                <p role="status" className="text-xs text-slate-600 dark:text-zinc-300">Preparing chart...</p>
+              )}
               <div className="flex items-center justify-end gap-2.5 text-[9px] font-medium text-slate-400 dark:text-zinc-500 mb-1">
                 <span className="flex items-center gap-1">
                   <span
@@ -2567,16 +2582,20 @@ export function StoryDashboard({
       </dialog>
 
       {/* 3. Plain English Explanation, In Simple Words, and Recommended Next Step */}
-      <InsightsBox
-        datasetName={datasetMeta?.name}
-        chartExplanation={storyConfig.chartExplanation}
-        takeawayMessage={storyConfig.takeawayMessage}
-        insights={storyConfig.insights}
-        confirmedColumns={confirmedColumns}
-        actionRecommendation={storyConfig.actionRecommendation}
-        isLoading={backendStatus === "loading" || isInsightsLoading}
-        explanationSource={storyConfig.explanationSource}
-      />
+      {insightsError ? (
+        <p role="status" className="mt-6 text-sm text-rose-700 dark:text-rose-300">Insights could not be loaded. Your statistics and charts are available.</p>
+      ) : backendStatus !== "error" && (
+        <InsightsBox
+          datasetName={datasetMeta?.name}
+          chartExplanation={narrative.chartExplanation}
+          takeawayMessage={narrative.takeawayMessage}
+          insights={narrative.insights}
+          confirmedColumns={confirmedColumns}
+          actionRecommendation={narrative.actionRecommendation}
+          isLoading={backendStatus === "loading" || isInsightsLoading}
+          explanationSource={narrative.explanationSource}
+        />
+      )}
     </div>
   )
 }

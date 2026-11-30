@@ -43,9 +43,15 @@ export function buildDatasetMetaFromBackend(
   datasetId: number
 ): DatasetMeta {
   const names: string[] = inspect?.column_names || []
-  const columns: ColumnDefinition[] = names.map((name) => {
+  const blocked = new Set<string>(inspect?.analysis_blocked_columns || [])
+  const columns: ColumnDefinition[] = names.flatMap((name, index) => {
+    if (blocked.has(name)) return []
     const dataType = categoryOf(inspect, name)
-    return { name, dataType, isAiPick: false, reason: REASONS[dataType] }
+    return [{
+      name, dataType, isAiPick: false, reason: REASONS[dataType],
+      originalIssuePercentage: inspect?.issue_percentages?.[`${name} (column ${index + 1})`],
+      qualityWarningThreshold: inspect?.missing_percentage?.threshold,
+    }]
   })
 
   // Default picks until the AI recommendation arrives: first date/category + numerics
@@ -82,7 +88,7 @@ export function buildDatasetMetaFromBackend(
     size: file.size,
     type: file.type,
     rowCount: Number(inspect?.rows) || 0,
-    colCount: columns.length,
+    colCount: names.length,
     desc: `Uploaded dataset: ${file.name}`,
     recommendedAnalysisId,
     analysisReason: "Recommended from the detected column types of your dataset.",
@@ -304,24 +310,11 @@ export function formatDateUs(date: Date): string {
 }
 
 /** Build format choices for date columns */
-export function buildDateFormatOptions(sample?: any): FormatOption[] {
-  let iso = "2026-03-15"
-  let eu = "15/03/2026"
-  let us = "03/15/2026"
-
-  if (sample) {
-    const d = new Date(String(sample))
-    if (!isNaN(d.getTime())) {
-      iso = formatDateIso(d)
-      eu = formatDateEu(d)
-      us = formatDateUs(d)
-    }
-  }
-
+export function buildDateFormatOptions(): FormatOption[] {
   return [
-    { id: "iso", label: "YYYY-MM-DD", example: iso, frequency: "82% rows" },
-    { id: "eu", label: "DD/MM/YYYY", example: eu, frequency: "14% rows" },
-    { id: "us", label: "MM/DD/YYYY", example: us, frequency: "4% rows" },
+    { id: "iso", label: "YYYY-MM-DD", example: "2026-03-15" },
+    { id: "eu", label: "DD/MM/YYYY", example: "15/03/2026" },
+    { id: "us", label: "MM/DD/YYYY", example: "03/15/2026" },
   ]
 }
 
@@ -426,7 +419,7 @@ export function buildColumnDetectedFormats(
     ]
   }
   if (isDate) {
-    return buildDateFormatOptions(sample)
+    return buildDateFormatOptions()
   }
   if (isIdentifier) {
     const options: FormatOption[] = []
@@ -591,7 +584,7 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
 
   const missingValues = Object.entries(inspect?.missing_values_by_column || {}).map(([key, count]) => {
     const columnName = cleanColumnKey(key)
-    const isId = identifiers.has(columnName)
+    const isId = identifiers.has(columnName) || recByColumn[columnName]?.recommended_strategy === "custom"
     const dataType: "text" | "numeric" | "date" | "identifier" = isId
       ? "identifier"
       : numeric.has(columnName)
@@ -600,7 +593,7 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       ? "date"
       : "text"
     const percentage = percentages[columnName] !== undefined
-      ? Math.round(percentages[columnName])
+      ? percentages[columnName]
       : inspect?.rows ? Math.round((Number(count) / Number(inspect.rows)) * 100) : undefined
     return {
       columnName,
@@ -610,7 +603,7 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       defaultFill: isId
         ? ""
         : recByColumn[columnName]?.recommended_strategy === "leave_missing"
-        ? (dataType === "numeric" ? "NaN" : dataType === "date" ? "NaT" : "null")
+        ? "leave_missing"
         : recByColumn[columnName]?.recommended_strategy || (dataType === "numeric" ? "mean" : "mode"),
       percentage,
       isExceededLimit: percentage !== undefined ? percentage > threshold : false,
@@ -624,22 +617,36 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
   const formatErrors = Object.entries(inspect?.invalid_formats?.columns || {}).map(([key, count]) => {
     const columnName = cleanColumnKey(key)
     const isBool = booleans.has(columnName)
-    const isDate = !isBool && isDateColumn(columnName, dates, booleans)
-    const isId = !isBool && !isDate && (identifiers.has(columnName) || isIdentifierColumn(columnName, identifiers, previewRows))
-    const isNumeric = !isBool && !isDate && !isId && isNumericColumn(columnName, numeric, booleans)
+    const isDate = dates.has(columnName)
+    const isId = identifiers.has(columnName)
+    const isNumeric = numeric.has(columnName)
     const columnValues = previewRows.map((r) => r?.[columnName]).filter((v) => v !== null && v !== undefined && v !== "")
     const sampleVal = findColumnSample(columnName, previewRows)
-    const detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal, isBool, columnValues, isId)
+    let detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal, isBool, columnValues, isId)
+    const sourceIssues: string[] = Object.values(inspect?.invalid_formats?.issue_rows?.[key] || {})
+    const dateIssueSummary = ["inconsistent", "ambiguous", "invalid"].flatMap((issue) => {
+      const count = sourceIssues.filter((value) => value === issue).length
+      return count ? [`${count} ${issue}`] : []
+    }).join(", ")
+    if (inspect?.analysis_blocked_columns?.includes(columnName)) {
+      detectedFormats = inspect?.safe_currency_columns?.includes(columnName)
+        ? [{ id: "clean_currency", label: "Clean Currency & Separators", example: "1250.50" }]
+        : []
+    }
 
     return {
       columnName,
       backendKey: key,
       count: Number(count),
       columnType: isId ? "Identifier" : isDate ? "Date" : isNumeric ? "Numeric" : isBool ? "Boolean" : "Text",
-      detail: isId
+      preserveFormat: isBool || (!isDate && !isId && !isNumeric) ||
+        (inspect?.analysis_blocked_columns?.includes(columnName) && !detectedFormats.length),
+      detail: inspect?.analysis_blocked_columns?.includes(columnName)
+        ? "Contains currencies or units. This column is unavailable for analysis while those labels remain."
+        : isId
         ? "Corrupted identifier values, invalid characters, or formatting errors detected"
         : isDate
-        ? "Mixed date notations or inconsistent separators detected across rows"
+        ? dateIssueSummary
         : isNumeric
         ? "Non-numeric values, currency symbols, or inconsistent numeric formats detected"
         : isBool
@@ -650,19 +657,8 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
     }
   })
   const rawDupList = inspect?.duplicate_rows?.duplicate_rows || preview?.duplicate_rows?.duplicate_rows || []
-  const rowSeenMap = new Map<string, number>()
   const duplicateRows = rawDupList.map((d: any) => {
-    let original = d.row
-    if (Array.isArray(d.values) && d.values.length > 0) {
-      const key = d.values.join("|__SEP__|")
-      const firstSeen = rowSeenMap.get(key)
-      if (firstSeen !== undefined) {
-        original = firstSeen
-      } else {
-        rowSeenMap.set(key, d.row)
-      }
-    }
-
+    const original = d.original_row
     const rowData: Record<string, string> = {}
     ;(d.values || []).slice(0, 6).forEach((v: any, i: number) => {
       rowData[previewColumns[i] ?? `Column ${i + 1}`] = v === null || v === undefined ? "" : String(v)
@@ -671,10 +667,11 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       id: `dup-row-${d.row}`,
       rowIndex: d.row,
       duplicateOfIndex: original,
+      newlyCreated: d.newly_created === true,
       matchType: "exact" as const,
       matchRate: "100%",
       rowData,
-      reason: `Row #${d.row} is an exact duplicate${original !== d.row ? ` of Row #${original}` : ""}`,
+      reason: `Row #${d.row} duplicates Row #${original}${d.newly_created ? " after cleaning" : ""}`,
     }
   })
 
@@ -685,6 +682,12 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
     formatErrors,
     duplicateRows,
     isCleaned: isClean,
+    datasetRevision: inspect?.dataset_revision,
+    originalIssuePercentages: Object.fromEntries(
+      Object.entries(inspect?.issue_percentages || {}).map(([key, value]) => [cleanColumnKey(key), Number(value)])
+    ),
+    formatIssueRows: inspect?.invalid_formats?.issue_rows,
+
     previewRows,
     previewColumns,
     booleanColumns: Array.from(booleans) as string[],
@@ -705,13 +708,20 @@ export function mapCleaningToStrategies(decisions: CleaningDecisions, report?: V
     const choice = decisions.missingFillValues?.[m.columnName] ?? m.defaultFill
     const key = (m as any).backendKey || m.columnName
 
-    if (choice === "mean" && m.dataType === "numeric") {
+    if (choice === "leave_missing") {
+      strategies[key] = "leave_missing"
+    } else if (decisions.customFillColumns?.includes(m.columnName)) {
+      strategies[key] = "constant"
+      custom_values[key] = choice
+    } else if (m.dataType === "identifier") {
+      strategies[key] = "leave_missing"
+    } else if (choice === "mean" && m.dataType === "numeric") {
       strategies[key] = "mean"
     } else if (choice === "median" && m.dataType === "numeric") {
       strategies[key] = "median"
-    } else if (choice === "mode" && m.dataType !== "identifier") {
+    } else if (choice === "mode") {
       strategies[key] = "mode"
-    } else if (choice === "leave_missing" || choice === "__EXCLUDE__") {
+    } else if (choice === "__EXCLUDE__") {
       strategies[key] = "leave_missing"
     } else if (choice !== undefined && choice !== null && String(choice).trim() !== "") {
       // Separate strategy string ("constant") and custom replacement value
@@ -883,10 +893,8 @@ export function applyAnalysisResultToStory(
   meta?: DatasetMeta | null
 ): StoryBoardConfig {
   if (!result) return base
-  let story: StoryBoardConfig = { ...base }
-  ;(result.charts || []).forEach((c: any) => {
-    story = mergeVisualization(story, c.visualization)
-  })
+  // Each chart card prepares its own visualization using its column context.
+  const story: StoryBoardConfig = { ...base }
 
   const cols: string[] = result.selected_columns || []
   story.datasetTitle = meta?.name || story.datasetTitle

@@ -12,6 +12,7 @@ import {
 import type { AnalyticalGoalBundle, ColumnDefinition } from "@/lib/dataset-models"
 
 export type QuickGoalExample = AnalyticalGoalBundle
+export type QuickExamplesStatus = "loading" | "success" | "error"
 
 // ==============================================================================
 // Pure Helper Functions (Single Responsibility Principle)
@@ -180,12 +181,14 @@ function ColumnCard({
   reason,
   isSelected,
   onToggle,
+  showQualityWarning,
 }: {
   name: string
   isAiPick: boolean
   reason: string
   isSelected: boolean
   onToggle: () => void
+  showQualityWarning: boolean
 }) {
   return (
     <div
@@ -225,6 +228,11 @@ function ColumnCard({
         <p className="text-[11px] text-slate-400 dark:text-zinc-500 truncate mt-0.5" title={reason}>
           {reason}
         </p>
+        {showQualityWarning && (
+          <p className="mt-1 text-[11px] text-amber-800 dark:text-amber-300">
+            More than 20% of this column's original values had data quality issues. Cleaning may affect the reliability of analysis results.
+          </p>
+        )}
       </div>
     </div>
   )
@@ -260,6 +268,7 @@ function AvailableColumnsSection({
             reason={col.reason}
             isSelected={isColumnSelected(selectedColumns, col.name)}
             onToggle={() => onToggleColumn(col.name)}
+            showQualityWarning={(col.originalIssuePercentage ?? 0) > (col.qualityWarningThreshold ?? 20)}
           />
         ))}
       </div>
@@ -275,6 +284,7 @@ function NavigationActionButtons({
   onResetToRecommended,
   onAcceptRecommended,
   onConfirmSelection,
+  isValidating,
 }: {
   isMatchingAi: boolean
   selectedCount: number
@@ -282,6 +292,7 @@ function NavigationActionButtons({
   onResetToRecommended: () => void
   onAcceptRecommended: () => void
   onConfirmSelection: () => void
+  isValidating: boolean
 }) {
   return (
     <footer className="sticky bottom-0 z-10 mt-3 flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-white pt-3 dark:border-zinc-800 dark:bg-[#22252c]">
@@ -309,9 +320,10 @@ function NavigationActionButtons({
             <button
               type="button"
               onClick={onConfirmSelection}
+              disabled={isValidating}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#4a7ff7] text-white text-xs font-semibold hover:bg-[#3870ec] shadow-sm cursor-pointer transition-colors"
             >
-              <span>Continue ({selectedCount})</span>
+              <span>{isValidating ? "Checking columns..." : `Continue (${selectedCount})`}</span>
               <ArrowRight className="size-3.5" />
             </button>
           </>
@@ -319,10 +331,11 @@ function NavigationActionButtons({
           <button
             type="button"
             onClick={onAcceptRecommended}
+            disabled={isValidating}
             className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#4a7ff7] text-white text-xs font-semibold hover:bg-[#3870ec] shadow-sm cursor-pointer transition-colors"
           >
             <Sparkles className="size-3.5 text-[#e99842]" />
-            <span>Use AI Recommendation</span>
+            <span>{isValidating ? "Checking columns..." : "Use AI Recommendation"}</span>
             <ArrowRight className="size-3.5" />
           </button>
         )}
@@ -338,6 +351,8 @@ function NavigationActionButtons({
 export function ColumnRecommendationStep({
   columns = [],
   goalBundles,
+  quickExamplesStatus,
+  isValidating = false,
   datasetName,
   initialColumns,
   initialGoals,
@@ -347,6 +362,8 @@ export function ColumnRecommendationStep({
 }: {
   columns?: ColumnDefinition[]
   goalBundles?: QuickGoalExample[]
+  quickExamplesStatus?: QuickExamplesStatus
+  isValidating?: boolean
   datasetName?: string
   initialColumns?: string[]
   initialGoals?: QuickGoalExample[]
@@ -355,6 +372,9 @@ export function ColumnRecommendationStep({
   onSelectionChange?: (chosenCols: string[], selectedGoals: QuickGoalExample[]) => void
 }) {
   const activeColumns = columns || []
+  const availableGoals = goalBundles?.filter((goal) =>
+    goal.columns.length > 0 && filterValidColumnsForGoal(goal.columns, activeColumns).length === goal.columns.length
+  )
   
   const [selectedGoals, setSelectedGoals] = useState<QuickGoalExample[]>(initialGoals || [])
   const [columnSelection, setColumnSelection] = useState<string[] | null>(initialColumns?.length ? initialColumns : null)
@@ -419,12 +439,24 @@ export function ColumnRecommendationStep({
     <div className="my-auto flex w-full max-w-2xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
       <StepHeader datasetName={datasetName} />
 
-      {goalBundles && goalBundles.length > 0 && (
+      {availableGoals && availableGoals.length > 0 && (
         <QuickGoalsSection
-          goals={goalBundles}
+          goals={availableGoals}
           selectedGoals={selectedGoals}
           onToggleGoal={handleToggleQuickGoal}
         />
+      )}
+      {quickExamplesStatus === "loading" && (
+        <div role="status" className="mb-3 space-y-2 text-xs text-slate-600 dark:text-zinc-300">
+          <p>Finding suitable examples...</p>
+          <div aria-hidden="true" className="h-10 animate-pulse rounded-lg bg-slate-100 dark:bg-zinc-800" />
+        </div>
+      )}
+      {quickExamplesStatus === "success" && !availableGoals?.length && (
+        <p role="status" className="mb-3 text-xs text-slate-600 dark:text-zinc-300">No suitable examples found.</p>
+      )}
+      {quickExamplesStatus === "error" && (
+        <p role="status" className="mb-3 text-xs text-rose-700 dark:text-rose-300">Quick Examples could not be loaded. You can still select columns manually.</p>
       )}
 
       <AvailableColumnsSection
@@ -440,6 +472,7 @@ export function ColumnRecommendationStep({
         onResetToRecommended={handleResetToAi}
         onAcceptRecommended={handleConfirm}
         onConfirmSelection={handleConfirm}
+        isValidating={isValidating}
       />
     </div>
   )

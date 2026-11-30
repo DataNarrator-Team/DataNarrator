@@ -128,7 +128,8 @@ export async function apiDownload(path: string, body: any, fileName: string): Pr
 
 /** Backend keys columns as "Name (column 3)" — strip that suffix. */
 export function cleanColumnKey(key: string): string {
-  return String(key).replace(/\s*\(column \d+\)$/, "");
+  // Remove the separator added by the backend and preserve whitespace in the header itself.
+  return String(key).replace(/ ?\(column \d+\)$/, "");
 }
 
 // ------------------------------------------------------------------------------
@@ -202,7 +203,7 @@ export const datasetApi = {
     return apiRequest("/dataset/test-upload", { method: "POST", body: form, auth: false });
   },
   /** Saves the file for the logged in user, performs quality inspection, and returns dataset_id and quality report in a single request. */
-  upload: (file: File) => {
+  upload: (file: File, signal?: AbortSignal) => {
     const form = new FormData();
     form.append("file", file);
     return apiRequest<{
@@ -212,6 +213,7 @@ export const datasetApi = {
     }>("/dataset/upload", {
       method: "POST",
       body: form,
+      signal,
     });
   },
   columns: (id: number) => apiRequest<{ column_names: string[] }>(`/dataset/${id}/columns`),
@@ -240,8 +242,8 @@ export const datasetApi = {
   ) => apiRequest(`/dataset/${id}/standardize-formats`, { method: "POST", body: payload }),
   detectDuplicateRows: (id: number) =>
     apiRequest(`/dataset/${id}/detect-duplicate-rows`, { method: "POST", body: {} }),
-  purgeDuplicates: (id: number, duplicate_rows?: number[]) =>
-    apiRequest(`/dataset/${id}/purge-duplicates`, { method: "POST", body: { duplicate_rows } }),
+  purgeDuplicates: (id: number, duplicate_rows: number[], dataset_revision: string) =>
+    apiRequest(`/dataset/${id}/purge-duplicates`, { method: "POST", body: { duplicate_rows, dataset_revision } }),
   applyCleaning: (
     id: number,
     payload: {
@@ -252,7 +254,7 @@ export const datasetApi = {
       strategies?: Record<string, string>;
       custom_values?: Record<string, string>;
       duplicate_rows?: number[];
-      quality_report?: any;
+      dataset_revision?: string;
     }
   ) =>
     apiRequest<{ dataset_id: number; message: string; rows: number; columns: number; [key: string]: any }>(

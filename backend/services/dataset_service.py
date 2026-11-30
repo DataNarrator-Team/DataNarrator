@@ -11,6 +11,9 @@ import numpy as np
 import uuid
 import re
 import csv
+from datetime import date, datetime
+from collections import Counter
+from decimal import Decimal, InvalidOperation
 
 
 
@@ -33,6 +36,25 @@ def get_identifier_dtypes_for_csv(columns, sample_rows=None):
                         break
     return dtypes
 
+
+def read_excel_dataset(source):
+    with pd.ExcelFile(source) as workbook:
+        # Inspect the stored cell values before Pandas infers numeric types.
+        raw = workbook.parse(dtype=object, keep_default_na=False, na_values=[""])
+        identifier_dtypes = {
+            column: str
+            for position, column in enumerate(raw.columns)
+            if check_identifier_name(column) or requires_custom_imputation(
+                column, is_identifier_column(raw.iloc[:, position], column)
+            )
+        }
+        dataframe = workbook.parse(dtype=identifier_dtypes or None, keep_default_na=False, na_values=[""])
+        for column in identifier_dtypes:
+            dataframe[column] = dataframe[column].map(
+                lambda value: None if pd.isna(value) else value.strip()
+            )
+        return dataframe
+
 # قراءة ملفات CSV وExcel مع الاحتفاظ بأسماء الأعمدة المكررة والحفاظ على الأصفار في البداية
 def read_dataset(file_path):
 
@@ -52,7 +74,7 @@ def read_dataset(file_path):
 
         str_dtypes = get_identifier_dtypes_for_csv(original_columns, sample_rows)
 
-        dataframe = pd.read_csv(file_path, dtype=str_dtypes if str_dtypes else None)
+        dataframe = pd.read_csv(file_path, dtype=str_dtypes if str_dtypes else None, float_precision="round_trip", keep_default_na=False, na_values=[""])
 
         if len(original_columns) == len(dataframe.columns):
             dataframe.columns = original_columns
@@ -68,15 +90,7 @@ def read_dataset(file_path):
         return dataframe
 
     elif file_name.endswith((".xlsx", ".xls")):
-
-        dataframe = pd.read_excel(file_path)
-        for position, col in enumerate(dataframe.columns):
-            if is_identifier_column(dataframe.iloc[:, position], col):
-                col_data = dataframe.iloc[:, position]
-                dataframe.iloc[:, position] = col_data.apply(
-                    lambda v: None if (pd.isna(v) or v is None) else str(v).strip()
-                )
-        return dataframe
+        return read_excel_dataset(file_path)
 
     return None
 
@@ -95,7 +109,7 @@ def read_saved_dataset(file_path):
         str_dtypes = get_identifier_dtypes_for_csv(original_columns, sample_rows)
 
         # قراءة البيانات
-        dataframe = pd.read_csv(file_path, dtype=str_dtypes if str_dtypes else None)
+        dataframe = pd.read_csv(file_path, dtype=str_dtypes if str_dtypes else None, float_precision="round_trip", keep_default_na=False, na_values=[""])
 
         # استعادة أسماء الأعمدة الأصلية
         if len(original_columns) == len(dataframe.columns):
@@ -112,14 +126,7 @@ def read_saved_dataset(file_path):
         return dataframe
 
     elif file_path.lower().endswith((".xlsx", ".xls")):
-        dataframe = pd.read_excel(file_path)
-        for position, col in enumerate(dataframe.columns):
-            if is_identifier_column(dataframe.iloc[:, position], col):
-                col_data = dataframe.iloc[:, position]
-                dataframe.iloc[:, position] = col_data.apply(
-                    lambda v: None if (pd.isna(v) or v is None) else str(v).strip()
-                )
-        return dataframe
+        return read_excel_dataset(file_path)
 
     return None
 
@@ -246,10 +253,17 @@ def detect_duplicate_rows(dataframe):
     duplicate_rows = []
 
     if len(dup_indices) > 0:
+        group_keys = dataframe.copy(deep=False)
+        group_keys.columns = range(dataframe.shape[1])
+        origins = pd.Series(np.arange(1, len(dataframe) + 1)).groupby(
+            [group_keys.iloc[:, i].reset_index(drop=True) for i in group_keys.columns],
+            dropna=False, sort=False,
+        ).transform("first")
         dup_df = dataframe.iloc[dup_indices]
         for position, row_values in zip(dup_indices, dup_df.values.tolist()):
             duplicate_rows.append({
                 "row": int(position + 1),
+                "original_row": int(origins.iloc[position]),
                 "values": [
                     None if pd.isna(value) else (
                         value.item() if hasattr(value, "item") else value
@@ -322,23 +336,17 @@ def count_missing_values(dataframe):
     return int(sum(missing_columns.values()))
 
 # حذف الصفوف المكررة من Dataset
-def remove_duplicate_rows(dataframe, duplicate_row_indices=None):
-    """
-    حذف الصفوف المكررة من Dataset:
-    - إما بحذف الصفوف ذات الأرقام المحددة من المستخدم (1-based row numbers)
-    - أو حذف الصفوف المكررة تماماً مع الإبقاء على أول ظهور (drop_duplicates)
-    """
-    if duplicate_row_indices and len(duplicate_row_indices) > 0:
-        clean_indices = []
-        for idx in duplicate_row_indices:
-            try:
-                clean_indices.append(int(idx))
-            except (ValueError, TypeError):
-                pass
-        indices_to_drop = [idx - 1 for idx in clean_indices if 1 <= idx <= len(dataframe)]
-        if indices_to_drop:
-            return dataframe.drop(index=indices_to_drop).reset_index(drop=True)
-    return dataframe.drop_duplicates(keep="first").reset_index(drop=True)
+def remove_duplicate_rows(dataframe, duplicate_row_indices):
+    """Remove only the selected duplicate copies, retaining original row labels."""
+    if not isinstance(duplicate_row_indices, list):
+        raise CleaningValidationError("Duplicate rows must be a list of row numbers.")
+    copies = dataframe.duplicated(keep="first").to_numpy()
+    keep = np.ones(len(dataframe), dtype=bool)
+    for row in duplicate_row_indices:
+        if type(row) is not int or not 1 <= row <= len(dataframe) or not copies[row - 1]:
+            raise CleaningValidationError("A selected row is no longer a duplicate copy. Review the current report.")
+        keep[row - 1] = False
+    return dataframe.iloc[keep]
 
 # توحيد القيم التي تمثل Missing Values
 def normalize_missing_values(dataframe):
@@ -375,8 +383,9 @@ def detect_missing_values(dataframe):
 # دالة حساب النسبة للقيم المفتودة 
 
 # Calculate the percentage of missing values in each column
-def calculate_missing_percentage(dataframe):
-    missing_values = detect_missing_values(dataframe)
+def calculate_missing_percentage(dataframe, missing_values=None):
+    if missing_values is None:
+        missing_values = detect_missing_values(dataframe)
 
     total_rows = len(dataframe)
     threshold = 20
@@ -419,20 +428,19 @@ def calculate_missing_percentage(dataframe):
 
 # الحصول على نوع البيانات لكل عمود
 # القيم النصية المقبولة كـ Boolean
-VALID_BOOLEAN_STRINGS = {"true", "false"}
+VALID_BOOLEAN_STRINGS = {"true", "false", "yes", "no"}
 
 def is_valid_boolean_value(value):
     """
     التحقق مما إذا كانت القيمة تمثل قيمة منطقية صالحة (Boolean):
     - نوع bool أو np.bool_
-    - أو نص مطابق لـ "true" أو "false" بغض النظر عن حالة الأحرف والمسافات.
-    ملاحظة: لا يشمل 0 و 1 أو yes و no.
+    - true/false, yes/no, or 0/1 once a Boolean column is established.
     """
     if isinstance(value, (bool, np.bool_)):
         return True
     if isinstance(value, str):
-        return value.strip().lower() in VALID_BOOLEAN_STRINGS
-    return False
+        return value.strip().lower() in VALID_BOOLEAN_STRINGS | {"0", "1"}
+    return isinstance(value, (int, float, np.integer, np.floating)) and value in (0, 1)
 
 def calculate_boolean_confidence(column_data):
     """
@@ -455,19 +463,26 @@ def calculate_boolean_confidence(column_data):
 
     return (valid_boolean_count / total_non_missing) * 100.0
 
-def is_boolean_column(column_data, threshold=90.0):
+def is_boolean_column(column_data, threshold=90.0, column_name=None):
     """
     التحقق مما إذا كان العمود يمثل عمود Boolean وفقاً لخطوات الفحص:
     الخطوة 1: فحص نوع البيانات الأصلي (إذا كان bool مصنف مسبقاً).
     الخطوة 2 و 3: فحص القيم وحساب نسبة الثقة واستبعاد القيم المفقودة.
     """
     # الخطوة 1: التحقق من نوع البيانات الأصلي
+    name = column_name or getattr(column_data, "name", "") or ""
+    if check_identifier_name(name):
+        return False
     if pd.api.types.is_bool_dtype(column_data):
         return True
 
     # الخطوة 2 و 3: حساب نسبة الثقة
-    confidence = calculate_boolean_confidence(column_data)
-    return confidence >= threshold
+    words = any(isinstance(value, (bool, np.bool_)) or
+                (isinstance(value, str) and value.strip().lower() in VALID_BOOLEAN_STRINGS)
+                for value in column_data)
+    flag_name = re.search(r"(?:^(?:is|has|can|was)[ _]|\b(?:flag|boolean|active|enabled)\b)", str(name).lower().replace("_", " "))
+    return bool((words or flag_name) and calculate_boolean_confidence(column_data) >= threshold
+                and not is_identifier_column(column_data, name))
 
 def detect_boolean_columns(dataframe, threshold=90.0):
     """
@@ -476,7 +491,7 @@ def detect_boolean_columns(dataframe, threshold=90.0):
     boolean_columns = []
     for position, column in enumerate(dataframe.columns):
         column_data = dataframe.iloc[:, position]
-        if is_boolean_column(column_data, threshold=threshold):
+        if is_boolean_column(column_data, threshold=threshold, column_name=column):
             column_key = f"{column} (column {position + 1})"
             boolean_columns.append(column_key)
     return boolean_columns
@@ -536,25 +551,53 @@ def word_to_number(text):
         return None
     return total + current
 
-def clean_numeric_str(val_str):
+CURRENCY_CODES = r"USD|SAR|EUR|GBP|CAD|AUD|AED|KWD|QAR|BHD|OMR|JPY|CNY|INR|CHF|NZD|EGP|HKD|SGD|MXN"
+CURRENCY_MARKER = re.compile(rf"(?<![A-Za-z])(?:{CURRENCY_CODES})(?![A-Za-z])|[$€£¥₹]", re.I)
+CURRENCY_AT_EDGE = re.compile(rf"^([+-]?)(?:{CURRENCY_MARKER.pattern})\s*|\s*(?:{CURRENCY_MARKER.pattern})$", re.I)
+MEASURED_VALUE = re.compile(r"^[+-]?\d[\d.,]*\s*(?:%|[A-Za-zµ°]+(?:[ /][A-Za-zµ°]+)?)$")
+
+
+def currency_markers(value):
+    if not isinstance(value, str) or not re.search(r"\d", value):
+        return []
+    markers = CURRENCY_MARKER.findall(value)
+    aliases = {"€": "EUR", "£": "GBP", "₹": "INR"}
+    return [aliases.get(marker, marker.upper()) for marker in markers]
+
+
+def has_labelled_measurements(column):
+    if pd.api.types.is_numeric_dtype(column):
+        return False
+    return any(
+        isinstance(value, str) and (currency_markers(value) or MEASURED_VALUE.fullmatch(value.strip()))
+        for value in column
+    )
+
+
+def clean_numeric_str(val_str, remove_currency=False):
     """تنظيف النص الرقمي من رموز العملات والمسافات وفواصل الآلاف للاختبار"""
     s = val_str.strip()
-    s = re.sub(r"^[\$€£¥₹\s]+|[\$€£¥₹\s]+$", "", s)
-    s = re.sub(r"(?i)\s*(usd|eur|gbp|cad|aud)\b", "", s)
-    s = re.sub(r"%$", "", s).strip()
     if s.startswith("(") and s.endswith(")"):
         s = "-" + s[1:-1].strip()
-    if "," in s and "." in s:
-        if s.rfind(",") < s.rfind("."):
-            s = s.replace(",", "")
-        else:
-            s = s.replace(".", "").replace(",", ".")
-    elif "," in s:
-        if re.search(r"^\d{1,3}(,\d{3})+$", s):
-            s = s.replace(",", "")
-        else:
-            s = s.replace(",", ".")
+    if remove_currency:
+        s = CURRENCY_AT_EDGE.sub(lambda match: match.group(1) or "", s).strip()
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+\.\d+", s) or re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3}){2,}", s):
+        s = s.replace(",", "")
+    elif re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+,\d+", s):
+        s = s.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"[+-]?\d+,\d{1,2}", s):
+        s = s.replace(",", ".")
     return s
+
+
+def can_remove_currency(values):
+    amounts = [value for value in values if not is_missing_value(value)]
+    markers = [currency_markers(value) for value in amounts]
+    return bool(markers and len(markers[0]) == 1 and all(
+        marker == markers[0] and is_clean_numeric_format(clean_numeric_str(value, remove_currency=True))
+        for marker, value in zip(markers, amounts)
+    ))
+
 
 def is_numeric_candidate_value(val):
     """التحقق مما إذا كانت القيمة تمثل رقماً أو صيغة رقمية (مع عملات أو فواصل أو سالبة أو كلمات رقمية)"""
@@ -563,14 +606,15 @@ def is_numeric_candidate_value(val):
     if isinstance(val, (bool, np.bool_)):
         return False
     if isinstance(val, (int, float, np.integer, np.floating)):
-        return True
+        return bool(np.isfinite(val))
     if isinstance(val, str):
-        cleaned = clean_numeric_str(val)
+        cleaned = clean_numeric_str(val, remove_currency=True)
+        if MEASURED_VALUE.fullmatch(val.strip()):
+            cleaned = re.split(r"[%A-Za-zµ°]", cleaned, maxsplit=1)[0].strip()
         if not cleaned:
             return False
         try:
-            float(cleaned)
-            return True
+            return bool(np.isfinite(float(cleaned)))
         except ValueError:
             return word_to_number(val) is not None
     return False
@@ -581,89 +625,102 @@ def is_clean_numeric_format(val):
     الأرقام السالبة والأرقام الكبيرة تعتبر صالحة ونظيفة طالما كانت بصيغة رقمية قياسية.
     """
     if isinstance(val, (int, float, np.integer, np.floating)):
-        return True
+        return bool(np.isfinite(val))
     if isinstance(val, str):
         s = val.strip()
-        if re.match(r"^-?\d+(\.\d+)?$", s):
-            return True
+        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", s):
+            return bool(np.isfinite(float(s)))
     return False
 
-def get_date_pattern(val_str):
-    """استخراج النمط وتنسيق التاريخ للتحقق من عدم اتساق التنسيق"""
-    s = str(val_str).strip()
-    if re.match(r"^\d{4}-\d{1,2}-\d{1,2}", s):
-        return "YYYY-MM-DD"
-    if re.match(r"^\d{4}/\d{1,2}/\d{1,2}", s):
-        return "YYYY/MM/DD"
-    if re.match(r"^\d{1,2}/\d{1,2}/\d{4}", s):
-        return "DD/MM/YYYY"
-    if re.match(r"^\d{1,2}-\d{1,2}-\d{4}", s):
-        return "DD-MM-YYYY"
-    if re.match(r"^\d{4}\.\d{1,2}\.\d{1,2}", s):
-        return "YYYY.MM.DD"
-    if re.match(r"^\d{1,2}\.\d{1,2}\.\d{4}", s):
-        return "DD.MM.YYYY"
-    return "OTHER_DATE"
+LOCAL_DATE = re.compile(r"(\d{1,2})([-/.])(\d{1,2})\2(\d{4})")
+YEAR_FIRST_DATE = re.compile(r"(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T]\d{2}:\d{2}.*)?")
+NAMED_MONTH_DATE = re.compile(
+    r"(?:[A-Za-z]{3,9} \d{1,2},? \d{4}|\d{1,2}[- ]+[A-Za-z]{3,9}[- ,]+\d{4})"
+)
 
-def parse_strict_date(val_str):
-    """
-    تحليل صارم للتاريخ للتحقق من صحته دون تبديل خاطئ بين اليوم والشهر:
-    - التحقق من التواريخ بصيغة YYYY-MM-DD: يجب أن يكون الشهر بين 1 و 12 واليوم بين 1 و 31
-    - التحقق من التواريخ بصيغة DD/MM/YYYY أو DD-MM-YYYY
-    - أي تاريخ بقيم غير صالحة مثل 2026-14-01 يرجع None
-    """
-    s = str(val_str).strip()
-    # الصيغ التي تبدأ بسنة مكونة من 4 أرقام
-    m_year_first = re.match(r"^(\d{4})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])$", s)
-    if m_year_first:
-        y, m, d = int(m_year_first.group(1)), int(m_year_first.group(2)), int(m_year_first.group(3))
+
+def date_parts(value, order=None):
+    if isinstance(value, (date, datetime, np.datetime64)):
+        return pd.Timestamp(value), "iso", None
+    text = str(value).strip()
+    match = YEAR_FIRST_DATE.fullmatch(text)
+    if match:
+        year, separator, month, day = match.groups()
         try:
-            return pd.Timestamp(year=y, month=m, day=d)
-        except Exception:
-            return None
-
-    # الصيغ التي تبدأ بيوم أو شهر
-    m_day_first = re.match(r"^(0?[1-9]|[12]\d|3[01])[-/.](0?[1-9]|[12]\d|3[01])[-/.](\d{4})$", s)
-    if m_day_first:
-        p1, p2, y = int(m_day_first.group(1)), int(m_day_first.group(2)), int(m_day_first.group(3))
-        if p1 > 12 and 1 <= p2 <= 12:
-            try:
-                return pd.Timestamp(year=y, month=p2, day=p1)
-            except Exception:
-                return None
-        if p2 > 12 and 1 <= p1 <= 12:
-            try:
-                return pd.Timestamp(year=y, month=p1, day=p2)
-            except Exception:
-                return None
+            if len(text.split("T")[0].split(" ")[0]) < len(text):
+                timestamp = pd.Timestamp(text)
+            else:
+                timestamp = pd.Timestamp(year=int(year), month=int(month), day=int(day))
+            return timestamp, "iso" if separator == "-" else f"year{separator}", None
+        except (ValueError, OverflowError):
+            return None, None, "invalid"
+    match = LOCAL_DATE.fullmatch(text)
+    if match:
+        first, separator, second, year = match.groups()
+        first, second, year = int(first), int(second), int(year)
+        if not (1 <= first <= 31 and 1 <= second <= 31) or min(first, second) > 12:
+            return None, None, "invalid"
+        if first > 12:
+            order = "day"
+        elif second > 12:
+            order = "month"
+        elif first != second and order is None:
+            return None, None, "ambiguous"
         try:
-            return pd.Timestamp(year=y, month=p2, day=p1)
-        except Exception:
-            return None
+            month, day = (first, second) if order == "month" else (second, first)
+            return pd.Timestamp(year=year, month=month, day=day), f"{order or 'either'}{separator}", None
+        except (ValueError, OverflowError):
+            return None, None, "invalid"
+    if NAMED_MONTH_DATE.fullmatch(text):
+        try:
+            return pd.Timestamp(text), "named", None
+        except (ValueError, OverflowError):
+            pass
+    return None, None, "invalid"
 
-    return None
 
-def is_date_candidate_value(val):
-    """التحقق مما إذا كانت القيمة تمثل تاريخاً أو طابعاً زمنياً صالحاً وحقيقياً"""
-    if val is None or pd.isna(val) or is_missing_value(val):
+def established_date_order(values):
+    evidence = set()
+    for value in values:
+        timestamp, pattern, _ = date_parts(value)
+        if timestamp is not None and pattern.startswith(("day", "month")):
+            evidence.add(pattern[:-1])
+            if len(evidence) > 1:
+                return None
+    return next(iter(evidence), None)
+
+
+def parse_strict_date(value, order=None):
+    return date_parts(value, order)[0]
+
+
+def parse_date_column(values):
+    order = established_date_order(values)
+    return values.map(lambda value: parse_strict_date(value, order))
+
+
+def is_date_candidate_value(value):
+    if is_missing_value(value):
         return False
-    if isinstance(val, (bool, np.bool_)):
-        return False
-    if isinstance(val, (pd.Timestamp, np.datetime64)):
-        return True
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return False
-        if re.match(r"^-?\d+(\.\d+)?$", s):
-            return False
-        if re.search(r"[\-/.]", s) and re.search(r"\d", s):
-            parsed = parse_strict_date(s)
-            if parsed is not None and 1900 <= parsed.year <= 2100:
-                return True
-    return False
+    timestamp, _, issue = date_parts(value)
+    return issue == "ambiguous" or (timestamp is not None and 1900 <= timestamp.year <= 2100)
 
-# التحقق من دلالة اسم العمود على كونه معرّف (Identifier)
+
+def date_format_issues(values):
+    order = established_date_order(values)
+    parsed = [(row, date_parts(value, order)) for row, value in values.items()]
+    patterns = Counter(pattern for _, (_, pattern, issue) in parsed if issue is None)
+    ranked = patterns.most_common(2)
+    dominant = ranked[0][0] if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]) else None
+    issues = {}
+    for row, (_, pattern, issue) in parsed:
+        if issue:
+            issues[row] = issue
+        elif len(patterns) > 1 and pattern != dominant:
+            issues[row] = "inconsistent"
+    return issues
+
+
 def check_identifier_name(column_name):
     """
     التحقق مما إذا كان اسم العمود يدل على معرّف أو رقم هاتف أو هوية أو كود أو رمز مرجعي:
@@ -935,6 +992,8 @@ def infer_column_data_type(column_data, column_name=None):
     """
     col_name = column_name or getattr(column_data, "name", "") or ""
 
+    if check_identifier_name(col_name):
+        return "identifier"
     if pd.api.types.is_bool_dtype(column_data):
         return "boolean"
     if pd.api.types.is_datetime64_any_dtype(column_data):
@@ -942,8 +1001,11 @@ def infer_column_data_type(column_data, column_name=None):
 
     missing_mask = column_data.apply(is_missing_value)
     non_missing_values = column_data[~missing_mask]
+    date_name = re.search(r"(?:^|[^a-z])(?:date|datetime|timestamp|created|updated)(?:[^a-z]|$)", str(col_name).lower())
 
     if len(non_missing_values) < 2:
+        if date_name and any(is_date_candidate_value(value) for value in non_missing_values):
+            return "datetime"
         if is_identifier_column(column_data, col_name):
             return "identifier"
         if pd.api.types.is_numeric_dtype(column_data) and not pd.api.types.is_bool_dtype(column_data):
@@ -953,12 +1015,17 @@ def infer_column_data_type(column_data, column_name=None):
     total = len(non_missing_values)
 
     # 1. فحص Boolean أولاً
-    if is_boolean_column(column_data):
+    if is_boolean_column(column_data, column_name=col_name):
         return "boolean"
 
     # 2. فحص Datetime (نسبة ثقة >= 70%)
     date_count = sum(1 for val in non_missing_values if is_date_candidate_value(val))
-    if date_count >= 2 and (date_count / total) >= 0.70:
+    if date_count and (date_name or (date_count >= 2 and (date_count / total) >= 0.70)):
+        return "datetime"
+    if date_name and any(
+        LOCAL_DATE.fullmatch(str(value).strip()) or YEAR_FIRST_DATE.fullmatch(str(value).strip())
+        for value in non_missing_values
+    ):
         return "datetime"
 
     # 3. فحص Identifier (أرقام الهواتف، الهويات، معرّفات العملاء)
@@ -992,65 +1059,24 @@ def infer_dataset_column_types(dataframe):
         column_types[column_key] = infer_column_data_type(column_data, column_name=column)
     return column_types
 
-def detect_column_format_errors(column_data, expected_type, column_name=None):
-    """
-    اكتشاف جميع أخطاء التنسيق وعدم اتساق التنسيق داخل العمود:
-    - القيم المفقودة (MISSING_VALUES) لا تُحسب كأخطاء تنسيق أبداً.
-    - الأرقام السالبة الصالحة والأرقام الكبيرة لا تُحسب كأخطاء تنسيق.
-    - الأعمدة المعرفة (Identifier): تكتشف عدم اتساق أطوال الأرقام (مثل 12 رقماً مقابل 9 أرقام للهاتف) والقيم غير الرقمية.
-    - الأعمدة الرقمية: تكتشف القيم غير الرقمية، رموز العملات، فواصل الآلاف غير القياسية، واختلافات الفواصل.
-    - أعمدة التاريخ: تكتشف التواريخ غير الصالحة، عدم اتساق التنسيق، واختلاف الفواصل عن التنسيق الغالب.
-    - أعمدة Boolean: تكتشف القيم غير المنطقية (مثل maybe).
-    - الأعمدة النصية: تكتشف رموز الخطأ البرمجية والتالفة (#VALUE!).
-    """
-    missing_mask = column_data.apply(is_missing_value)
-    non_missing_values = column_data[~missing_mask]
-
-    if non_missing_values.empty:
-        return 0
-
-    invalid_count = 0
-
+def column_format_issues(column_data, expected_type, column_name=None):
+    values = column_data[~column_data.map(is_missing_value)]
+    if expected_type == "datetime":
+        return date_format_issues(values)
     if expected_type == "boolean":
-        for val in non_missing_values:
-            if not is_valid_boolean_value(val):
-                invalid_count += 1
-
-    elif expected_type == "datetime":
-        patterns = {}
-        valid_dates = []
-        for val in non_missing_values:
-            if is_date_candidate_value(val):
-                pat = get_date_pattern(val)
-                patterns[pat] = patterns.get(pat, 0) + 1
-                valid_dates.append((val, pat))
-            else:
-                invalid_count += 1  # تاريخ غير صالح
-
-        if patterns:
-            dominant_pattern = max(patterns, key=patterns.get)
-            for val, pat in valid_dates:
-                if pat != dominant_pattern:
-                    invalid_count += 1  # عدم اتساق في تنسيق التاريخ أو الفاصل
-
+        valid = is_valid_boolean_value
     elif expected_type == "identifier":
-        for val in non_missing_values:
-            if not is_valid_identifier_value(val, column_name=column_name):
-                invalid_count += 1
-
+        valid = lambda value: is_valid_identifier_value(value, column_name=column_name)
     elif expected_type == "numeric":
-        for val in non_missing_values:
-            if not is_numeric_candidate_value(val):
-                invalid_count += 1  # قيمة غير رقمية
-            elif not is_clean_numeric_format(val):
-                invalid_count += 1  # عدم اتساق التنسيق (عملات أو فواصل)
+        valid = is_clean_numeric_format
+    else:
+        valid = lambda value: not is_corrupted_token(value)
+    return {row: "invalid" for row, value in values.items() if not valid(value)}
 
-    elif expected_type == "text":
-        for val in non_missing_values:
-            if is_corrupted_token(val):
-                invalid_count += 1
 
-    return invalid_count
+def detect_column_format_errors(column_data, expected_type, column_name=None):
+    return len(column_format_issues(column_data, expected_type, column_name))
+
 
 def get_column_data_types(dataframe, inferred_types=None):
 
@@ -1118,24 +1144,14 @@ def detect_invalid_dates(dataframe, date_columns):
         column_data = dataframe.iloc[:, position]
 
         # فحص كل قيمة في العمود
-        for row_position, value in enumerate(column_data):
-
-            if pd.isna(value) or str(value).strip() == "":
-                continue
-
-            converted_date = pd.to_datetime(
-                value,
-                errors="coerce",
-                dayfirst=True
-            )
-
-            if pd.isna(converted_date):
-                invalid_values.append({
-                    "column": column_key,
-                    "row": row_position + 1,
-                    "value": str(value),
-                    "reason": "Invalid date format or date value."
-                })
+        issues = column_format_issues(column_data.reset_index(drop=True), "datetime")
+        for row, issue in issues.items():
+            invalid_values.append({
+                "column": column_key,
+                "row": row + 1,
+                "value": str(column_data.iloc[row]),
+                "reason": issue,
+            })
 
     return {
         "total": len(invalid_values),
@@ -1221,22 +1237,13 @@ def apply_date_corrections(dataframe, date_columns, corrections):
         if pd.isna(original_value) or str(original_value).strip() == "":
             raise ValueError("Original value is missing.")
 
-        original_date = pd.to_datetime(
-            original_value,
-            errors="coerce"
-        )
-
-        if not pd.isna(original_date):
+        order = established_date_order(cleaned_data.iloc[:, position])
+        if parse_strict_date(original_value, order) is not None:
             raise ValueError("The original date is already valid.")
 
-        # التحقق من صحة التاريخ الجديد
-        corrected_date = pd.to_datetime(
-            new_value,
-            errors="coerce"
-        )
-
-        if pd.isna(corrected_date):
-            raise ValueError("The new date is invalid.")
+        corrected_date = parse_strict_date(new_value, order)
+        if corrected_date is None:
+            raise ValueError("The new date is invalid or ambiguous.")
 
         # حفظ التاريخ بالصيغة الموحدة
         cleaned_data.iloc[row - 1, position] = corrected_date.strftime("%Y-%m-%d")
@@ -1269,10 +1276,12 @@ def standardize_date_formats(dataframe, date_columns, format_decisions=None):
             position = raw_col_names.index(column_key)
             raw_name = column_key
 
-        target_fmt = format_decisions.get(column_key) or format_decisions.get(raw_name) or "iso"
+        target_fmt = format_decisions.get(column_key, format_decisions.get(raw_name))
         if isinstance(target_fmt, (list, tuple)) and len(target_fmt) > 0:
             target_fmt = target_fmt[0]
 
+        if target_fmt not in ("iso", "eu", "us"):
+            continue
         date_pattern = "%Y-%m-%d"
         if target_fmt == "eu":
             date_pattern = "%d/%m/%Y"
@@ -1280,6 +1289,9 @@ def standardize_date_formats(dataframe, date_columns, format_decisions=None):
             date_pattern = "%m/%d/%Y"
 
         col_vals = standardized_data.iloc[:, position].tolist()
+        order = established_date_order(col_vals)
+        if target_fmt in ("eu", "us") and any(date_parts(value, order)[2] == "ambiguous" for value in col_vals):
+            raise CleaningValidationError(f"{raw_name}: choose YYYY-MM-DD to leave ambiguous source dates untouched.")
         new_vals = []
         changed = False
 
@@ -1288,7 +1300,7 @@ def standardize_date_formats(dataframe, date_columns, format_decisions=None):
                 new_vals.append(val)
                 continue
 
-            parsed_date = parse_strict_date(val)
+            parsed_date = parse_strict_date(val, order)
             if parsed_date is not None:
                 formatted = parsed_date.strftime(date_pattern)
                 new_vals.append(formatted)
@@ -1297,12 +1309,26 @@ def standardize_date_formats(dataframe, date_columns, format_decisions=None):
             else:
                 new_vals.append(val)
 
+        if changed and target_fmt in ("eu", "us") and established_date_order(new_vals) is None:
+            if any(date_parts(value)[2] == "ambiguous" for value in new_vals):
+                raise CleaningValidationError(f"{raw_name}: choose YYYY-MM-DD so the saved dates remain unambiguous.")
         if changed:
             standardized_data.isetitem(position, new_vals)
 
     return standardized_data
 
 # توحيد تنسيق الأعمدة الرقمية وتصحيح الأخطاء التنسيقية
+class CleaningValidationError(ValueError):
+    pass
+
+
+def get_numeric_format_choices(format_decisions, column_key, raw_name):
+    choices = format_decisions.get(column_key) or format_decisions.get(raw_name) or []
+    if isinstance(choices, str):
+        return [choice.strip() for choice in choices.replace("+", ",").split(",") if choice.strip()]
+    return choices if isinstance(choices, (list, set, tuple)) else []
+
+
 def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=None):
     """
     توحيد تنسيق الأعمدة الرقمية وتصحيح الأخطاء التنسيقية المختارة في تسلسل محدد:
@@ -1331,11 +1357,7 @@ def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=Non
             pos = raw_col_names.index(col_key)
             raw_name = col_key
 
-        col_choices = format_decisions.get(col_key) or format_decisions.get(raw_name) or []
-        if isinstance(col_choices, str):
-            col_choices = [c.strip() for c in col_choices.replace("+", ",").split(",") if c.strip()]
-        elif not isinstance(col_choices, (list, set, tuple)):
-            col_choices = []
+        col_choices = get_numeric_format_choices(format_decisions, col_key, raw_name)
 
         should_convert_words = "convert_words" in col_choices
         should_clean_currency = "clean_currency" in col_choices or "currency" in col_choices
@@ -1345,9 +1367,12 @@ def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=Non
         # إذا لم يتم تمرير خيارات صريحة للعمود ولكنه محدد للتنظيف، يتم تفعيل التصحيحات التلقائية
         if not col_choices:
             should_convert_words = True
-            should_clean_currency = True
 
         col_vals = cleaned.iloc[:, pos].tolist()
+        if should_clean_currency and any(currency_markers(value) for value in col_vals) and not can_remove_currency(col_vals):
+            raise CleaningValidationError(
+                f"{raw_name}: currency removal requires one consistent currency and no unlabelled values."
+            )
         new_vals = []
         changed = False
 
@@ -1364,32 +1389,39 @@ def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=Non
                     cur_val = word_num
 
             if should_clean_currency and isinstance(cur_val, str):
-                cleaned_str = clean_numeric_str(cur_val)
+                cleaned_str = clean_numeric_str(cur_val, remove_currency=True)
                 if cleaned_str is not None:
                     cur_val = cleaned_str
 
             # الخطوة 2: Standardization (التوحيد ثانياً)
             try:
-                num = float(cur_val)
+                num = Decimal(str(cur_val))
+                if not num.is_finite():
+                    new_vals.append(val)
+                    continue
+
                 if target_integer:
-                    res_val = int(round(num))
-                elif target_decimal:
-                    res_val = round(num, 2)
+                    res_val = round(num)
+                elif not target_decimal and not isinstance(cur_val, str):
+                    res_val = cur_val
+                elif not target_decimal and num == num.to_integral_value():
+                    res_val = int(num)
                 else:
-                    if num.is_integer():
-                        res_val = int(num)
-                    else:
-                        res_val = num
+                    # Keep the original representation if a float would lose digits.
+                    decimal_value = float(num)
+                    res_val = decimal_value if Decimal(str(decimal_value)) == num else cur_val
                 new_vals.append(res_val)
-                if res_val != val:
+                if res_val != val or (target_integer and isinstance(val, (float, np.floating))) or (
+                    target_decimal and isinstance(res_val, float) and isinstance(val, (int, np.integer))
+                ):
                     changed = True
-            except (ValueError, TypeError):
+            except (InvalidOperation, TypeError):
                 new_vals.append(cur_val)
                 if cur_val != val:
                     changed = True
 
         if changed:
-            cleaned.isetitem(pos, new_vals)
+            cleaned.isetitem(pos, pd.Series(new_vals, index=cleaned.index, dtype=object))
 
     return cleaned
 
@@ -1511,7 +1543,13 @@ def classify_columns(dataframe, inferred_types=None):
 
 
 # اقتراح طريقة معالجة القيم المفقودة حسب نوع العمود
-def recommend_missing_value_strategy(dataframe, column_categories=None, inferred_types=None):
+def requires_custom_imputation(column_name, is_identifier):
+    return is_identifier or (
+        is_phone_column_name(column_name) and not check_numeric_measurement_name(column_name)
+    )
+
+
+def recommend_missing_value_strategy(dataframe, column_categories=None, inferred_types=None, missing_values=None):
 
     if column_categories is not None:
         if isinstance(column_categories, dict) and any(k in ("numerical", "categorical", "datetime", "boolean", "identifier") for k in column_categories):
@@ -1523,7 +1561,8 @@ def recommend_missing_value_strategy(dataframe, column_categories=None, inferred
     if column_categories is None:
         column_categories = classify_columns(dataframe, inferred_types=inferred_types)
 
-    missing_values = detect_missing_values(dataframe)
+    if missing_values is None:
+        missing_values = detect_missing_values(dataframe)
 
     recommendations = {}
 
@@ -1533,7 +1572,7 @@ def recommend_missing_value_strategy(dataframe, column_categories=None, inferred
             continue
 
         # مقارنة اسم العمود المميز مباشرة (أعمدة المعرّفات: لا نقترح Mode أو Mean بل Custom Data تلقائياً)
-        if column in column_categories.get("identifier", []):
+        if requires_custom_imputation(column, column in column_categories.get("identifier", [])):
             strategy = "custom"
             options = ["custom", "leave_missing"]
 
@@ -1566,150 +1605,150 @@ def recommend_missing_value_strategy(dataframe, column_categories=None, inferred
     return recommendations
 
 # تطبيق طرق معالجة القيم المفقودة حسب اختيارات المستخدم
-def apply_missing_value_strategies(dataframe, strategies, custom_values=None):
-
-    # التحقق من أن الاختيارات عبارة عن قاموس
+def apply_missing_value_strategies(
+    dataframe, strategies, custom_values=None, numeric_columns=(), format_decisions=None, original_data=None
+):
     if not isinstance(strategies, dict):
-        raise ValueError("Invalid strategies.")
+        raise CleaningValidationError("Cleaning strategies must be an object.")
+    if custom_values is not None and not isinstance(custom_values, dict):
+        raise CleaningValidationError("Custom values must be an object.")
 
     custom_values = custom_values or {}
-
-    # توحيد القيم المفقودة أولاً
-    cleaned_dataframe = normalize_missing_values(dataframe)
-
-    # إنشاء أسماء الأعمدة مع أرقامها
-    column_names = [
-        f"{column} (column {position + 1})"
-        for position, column in enumerate(cleaned_dataframe.columns)
-    ]
+    cleaned_dataframe = dataframe.copy()
+    column_names = get_available_column_names(cleaned_dataframe)
 
     for column, strategy_config in strategies.items():
-
-        # التحقق من وجود العمود
         if column not in column_names:
-            raise ValueError(f"Invalid column: {column}")
+            raise CleaningValidationError(f"Invalid column: {column}")
 
-        # استخراج موقع العمود
-        column_position = column_names.index(column)
+        position = column_names.index(column)
+        column_data = cleaned_dataframe.iloc[:, position]
+        raw_name = cleaned_dataframe.columns[position]
+        custom_value = custom_values.get(column)
 
-        # الحصول على بيانات العمود
-        column_data = cleaned_dataframe.iloc[:, column_position]
-
-        # 1. التمييز بين الاستراتيجية (strategy) والقيمة المخصصة (replacement value)
         if isinstance(strategy_config, dict):
-            strategy = str(strategy_config.get("strategy", "")).lower().strip()
-            custom_value = strategy_config.get("value", custom_values.get(column))
+            strategy = str(strategy_config.get("strategy", "")).strip().lower()
+            custom_value = strategy_config.get("value", custom_value)
         elif isinstance(strategy_config, str):
-            cfg_str = strategy_config.strip()
-            if cfg_str.lower() in ["mean", "median", "mode", "leave_missing"]:
-                strategy = cfg_str.lower()
-                custom_value = custom_values.get(column)
-            elif cfg_str.lower().startswith("constant:"):
+            strategy = strategy_config.strip().lower()
+            if strategy.startswith(("constant:", "custom:")):
+                custom_value = strategy_config.split(":", 1)[1]
                 strategy = "constant"
-                custom_value = cfg_str.split("constant:", 1)[1]
-            elif cfg_str.lower().startswith("custom:"):
-                strategy = "constant"
-                custom_value = cfg_str.split("custom:", 1)[1]
-            elif cfg_str.lower() in ["constant", "custom", "custom data"]:
-                strategy = "constant"
-                custom_value = custom_values.get(column)
-            elif cfg_str.lower() == "":
-                strategy = "constant"
-                custom_value = None
-            else:
-                # إذا تم إرسال القيمة البديلة مباشرة كـ string (مثل "1234" أو "0000")
-                strategy = "constant"
-                custom_value = cfg_str
         else:
-            strategy = "constant"
-            custom_value = custom_values.get(column, strategy_config)
+            raise CleaningValidationError(f"Invalid cleaning strategy for {column}.")
 
-        # 2. تنفيذ الاستراتيجية
         if strategy == "leave_missing":
             continue
 
-        elif strategy == "mean":
+        missing = column_data.map(is_missing_value)
+        observations = column_data[~missing]
+        column_type = infer_column_data_type(column_data, column_name=raw_name)
+        format_key = column if column in numeric_columns else raw_name
+        format_choices = get_numeric_format_choices(
+            format_decisions or {}, format_key, raw_name
+        ) if format_key in numeric_columns else []
+        target_integer = "integer" in format_choices
+        if target_integer and column_type != "numeric" and original_data is not None:
+            # Rounding a numeric column to 0 and 1 can make it look Boolean.
+            original_type = infer_column_data_type(original_data.iloc[:, position], column_name=raw_name)
+            if original_type == "numeric":
+                column_type = original_type
+        if requires_custom_imputation(raw_name, column_type == "identifier"):
+            column_type = "identifier"
+            if strategy in ("mean", "median", "mode"):
+                raise CleaningValidationError(f"{column} only supports leaving values missing or entering a custom value.")
 
-            # تحويل القيم لرقمية لحساب المتوسط، مع استبعاد القيم النصية المخالفة من الحساب دون حذفها من الجدول
-            numeric_series = pd.to_numeric(column_data, errors="coerce")
-            valid_numbers = numeric_series.dropna()
-
+        if strategy in ("mean", "median"):
+            if has_labelled_measurements(observations):
+                raise CleaningValidationError(f"{column} still contains currency or units. Choose Leave Missing or clean the format first.")
+            observations = observations[~observations.map(lambda value: isinstance(value, (bool, np.bool_)))]
+            numbers = pd.to_numeric(observations, errors="coerce")
+            valid_numbers = numbers[np.isfinite(numbers)]
             if valid_numbers.empty:
-                raise ValueError(
-                    f"Mean strategy is not valid for column: {column}"
-                )
-
-            mean_val = float(valid_numbers.mean())
-            if all(float(v).is_integer() for v in valid_numbers):
-                fill_value = int(round(mean_val))
-            else:
-                fill_value = round(mean_val, 2)
-
-        elif strategy == "median":
-
-            numeric_series = pd.to_numeric(column_data, errors="coerce")
-            valid_numbers = numeric_series.dropna()
-
-            if valid_numbers.empty:
-                raise ValueError(
-                    f"Median strategy is not valid for column: {column}"
-                )
-
-            median_val = float(valid_numbers.median())
-            if all(float(v).is_integer() for v in valid_numbers):
-                fill_value = int(round(median_val))
-            else:
-                fill_value = round(median_val, 2)
-
+                raise CleaningValidationError(f"{column} has no valid finite numbers for {strategy}.")
+            if column_type != "numeric":
+                raise CleaningValidationError(f"{strategy.capitalize()} requires a numeric column: {column}.")
+            fill_value = valid_numbers.mean() if strategy == "mean" else valid_numbers.median()
+            if not np.isfinite(fill_value):
+                raise CleaningValidationError(f"{column} could not produce a finite {strategy}.")
+            if not target_integer and missing.any():
+                decimal_places = 1
+                if (valid_numbers % 1 != 0).any():
+                    valid_observations = observations[np.isfinite(numbers)]
+                    if original_data is not None and format_key in numeric_columns:
+                        original_observations = original_data.iloc[:, position].loc[valid_numbers.index]
+                        if {"clean_currency", "currency"}.intersection(format_choices):
+                            original_observations = original_observations.map(
+                                lambda value: clean_numeric_str(value, remove_currency=True) if isinstance(value, str) else value
+                            )
+                        original_numbers = pd.to_numeric(original_observations, errors="coerce")
+                        valid_observations = original_observations.where(np.isfinite(original_numbers), valid_observations)
+                    observed_precision = max(-Decimal(str(value)).as_tuple().exponent for value in valid_observations)
+                    decimal_places = max(1, observed_precision)
+                fill_value = round(float(fill_value), decimal_places)
         elif strategy == "mode":
-
-            modes = column_data.mode(dropna=True)
-
+            modes = observations.mode()
             if modes.empty:
                 continue
-
             fill_value = modes.iloc[0]
 
-        elif strategy in ["constant", "custom", "value"]:
-
-            if custom_value is None or str(custom_value).strip() == "":
-                # إذا لم يكتب المستخدم قيمة، نترك العمود كما هو
-                continue
-
-            # استخراج اسم العمود بدون رقم العمود
-            raw_column_name = re.sub(r"\s*\(column\s*\d+\)$", "", column).strip()
-            is_id = is_identifier_column(column_data, column_name=raw_column_name)
-
-            if is_id:
-                # أعمدة المعرّفات (Identifier): الحفاظ التام على الأصفار في البداية كنصوص (مثل "0000" أو "001234567")
-                fill_value = str(custom_value).strip()
-                cleaned_dataframe.iloc[:, column_position] = (
-                    cleaned_dataframe.iloc[:, column_position].astype(object).fillna(fill_value)
-                )
-                continue
-            else:
-                val_str = str(custom_value).strip()
-                expected_type = infer_column_data_type(column_data, column_name=raw_column_name)
-                # إذا كان العمود رقمياً وكانت القيمة رقماً صالحاً
-                if expected_type == "numeric" and re.match(r"^-?\d+(\.\d+)?$", val_str):
-                    fill_value = float(val_str) if "." in val_str else int(val_str)
-                else:
-                    fill_value = val_str
-
+        elif strategy in ("constant", "custom", "custom data", "value"):
+            fill_value = validate_custom_fill(custom_value, column_type, raw_name)
         else:
-            raise ValueError(f"Unsupported strategy: {strategy}")
+            raise CleaningValidationError(f"Unsupported cleaning strategy for {column}: {strategy or '(empty)'}.")
 
-        # تعبئة القيم المفقودة
-        cleaned_dataframe.iloc[:, column_position] = (
-            cleaned_dataframe.iloc[:, column_position].fillna(fill_value)
-        )
+        if missing.any():
+            if target_integer and column_type == "numeric" and strategy != "mode":
+                fill_value = round(Decimal(str(fill_value)))
+            elif "decimal" in format_choices and column_type == "numeric" and isinstance(fill_value, (int, np.integer)):
+                decimal_value = float(fill_value)
+                if Decimal(str(decimal_value)) == Decimal(str(fill_value)):
+                    fill_value = decimal_value
+            updated_column = column_data.astype(object)
+            updated_column.loc[missing] = fill_value
+            cleaned_dataframe.isetitem(position, updated_column)
 
     return cleaned_dataframe
+
+
+def validate_custom_fill(value, column_type, column_name):
+    if not isinstance(value, (str, int, float, bool)) or is_missing_value(value):
+        raise CleaningValidationError(f"Enter a valid custom value for {column_name}.")
+
+    text = str(value).strip()
+    if text.lower() == "leave_missing":
+        raise CleaningValidationError(f"Select Leave Missing to keep missing values in {column_name}.")
+    if column_type == "numeric":
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            number = Decimal("NaN")
+        if not number.is_finite() or not np.isfinite(float(number)):
+            raise CleaningValidationError(f"Enter a finite number for {column_name}.")
+        if number == number.to_integral_value():
+            return int(number)
+        decimal_value = float(number)
+        return decimal_value if Decimal(str(decimal_value)) == number else str(number)
+
+    if column_type == "datetime" and not is_date_candidate_value(text):
+        raise CleaningValidationError(f"Enter a valid date for {column_name}.")
+    if column_type == "boolean":
+        if not is_valid_boolean_value(text):
+            raise CleaningValidationError(f"Enter True or False for {column_name}.")
+        return text.lower() == "true"
+    if column_type == "identifier" and not is_valid_identifier_value(text, column_name):
+        raise CleaningValidationError(f"Enter a valid identifier for {column_name}.")
+    if column_type == "text" and is_corrupted_token(text):
+        raise CleaningValidationError(f"Enter valid text for {column_name}.")
+
+    return text
+
 
 # Detect cells containing invalid data formats
 def detect_invalid_column_formats(dataframe, inferred_types=None):
 
     invalid_by_column = {}
+    issue_rows = {}
     column_types = {}
 
     # Check each column by its position to support duplicate names
@@ -1727,15 +1766,17 @@ def detect_invalid_column_formats(dataframe, inferred_types=None):
 
         column_types[column_key] = expected_type
 
-        invalid_count = detect_column_format_errors(column_data, expected_type, column_name=column)
-        if invalid_count > 0:
-            invalid_by_column[column_key] = int(invalid_count)
+        issues = column_format_issues(column_data.reset_index(drop=True), expected_type, column_name=column)
+        if issues:
+            invalid_by_column[column_key] = len(issues)
+            issue_rows[column_key] = {int(row) + 1: issue for row, issue in issues.items()}
 
     total_invalid = sum(invalid_by_column.values())
 
     return {
         "total": int(total_invalid),
         "columns": invalid_by_column,
+        "issue_rows": issue_rows,
         "column_types": column_types
     }
 # اكتشاف القيم الرقمية التي تتجاوز الحدود المحددة
@@ -1965,14 +2006,15 @@ def save_uploaded_file(file, upload_folder):
     return file_path
 
 # Searching for a User Dataset
-def get_dataset_for_user(dataset_id, user_id):
-    return Dataset.query.filter_by(
+def get_dataset_for_user(dataset_id, user_id, lock=False):
+    query = Dataset.query.filter_by(
         id=dataset_id,
         user_id=user_id
-    ).first()
+    )
+    return (query.with_for_update() if lock else query).first()
 
 # حفظ البيانات بعد تنظيفها
-def save_cleaned_dataset(dataframe, file_path):
+def save_cleaned_dataset(dataframe, file_path, numeric_columns=(), format_decisions=None):
 
     # حفظ ملفات CSV
     if file_path.lower().endswith(".csv"):
@@ -1980,7 +2022,27 @@ def save_cleaned_dataset(dataframe, file_path):
 
     # حفظ ملفات Excel بصيغة XLSX
     elif file_path.lower().endswith(".xlsx"):
-        dataframe.to_excel(file_path, index=False)
+        decimal_positions = []
+        for position, name in enumerate(dataframe.columns, start=1):
+            column_key = f"{name} (column {position})"
+            if column_key not in numeric_columns:
+                column_key = name
+            if column_key in numeric_columns:
+                choices = get_numeric_format_choices(format_decisions or {}, column_key, name)
+                if "decimal" in choices and "integer" not in choices:
+                    decimal_positions.append(position)
+
+        if not decimal_positions:
+            dataframe.to_excel(file_path, index=False)
+            return
+
+        with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
+            dataframe.to_excel(writer, index=False)
+            sheet = writer.sheets["Sheet1"]
+            for position in decimal_positions:
+                for (cell,) in sheet.iter_rows(min_col=position, max_col=position, min_row=2):
+                    if type(cell.value) in (int, float) and cell.value % 1 == 0:
+                        cell.number_format = "0.0"
 
     else:
         raise ValueError(
@@ -2016,8 +2078,19 @@ def validate_selected_columns(
         dataframe,
         selected_columns
     )
+    blocked_columns = analysis_blocked_columns(dataframe, selected_columns)
 
     return {
-        "is_valid": len(invalid_columns) == 0,
-        "invalid_columns": invalid_columns
+        "is_valid": not invalid_columns and not blocked_columns,
+        "invalid_columns": invalid_columns + blocked_columns,
+        "blocked_columns": blocked_columns,
     }
+
+
+def analysis_blocked_columns(dataframe, selected_columns=None):
+    return [
+        column for position, column in enumerate(dataframe.columns)
+        if (selected_columns is None or column in selected_columns)
+        and has_labelled_measurements(dataframe.iloc[:, position])
+        and infer_column_data_type(dataframe.iloc[:, position], column_name=column) == "numeric"
+    ]

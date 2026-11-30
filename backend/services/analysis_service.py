@@ -7,7 +7,9 @@ from services.dataset_service import (
     clean_numeric_str,
     detect_datetime_columns,
     infer_column_data_type,
+    has_labelled_measurements,
     normalize_missing_values,
+    parse_date_column,
     word_to_number,
 )
 
@@ -22,7 +24,14 @@ def prepare_analysis_data(dataframe, selected_columns):
         column_type = infer_column_data_type(values, column_name=column)
         stored_as_number = pd.api.types.is_numeric_dtype(values)
 
-        if column_type == "numeric" and not stored_as_number:
+        if column_type == "datetime" and not pd.api.types.is_datetime64_any_dtype(values):
+            prepared.isetitem(position, pd.to_datetime(parse_date_column(values), errors="coerce", utc=True).dt.tz_convert(None))
+        elif column_type == "numeric" and stored_as_number:
+            prepared.isetitem(position, prepared.iloc[:, position].where(np.isfinite(values)))
+        elif column_type == "numeric" and not stored_as_number:
+            if has_labelled_measurements(values):
+                prepared.isetitem(position, pd.Series(np.nan, index=values.index))
+                continue
             input_values = prepared.iloc[:, position]
             input_values = input_values.mask(input_values.map(lambda value: isinstance(value, (bool, np.bool_))))
             numeric_text = input_values.map(
@@ -31,7 +40,7 @@ def prepare_analysis_data(dataframe, selected_columns):
             numbers = pd.to_numeric(numeric_text, errors="coerce")
             number_words = numeric_text[numbers.isna()].map(word_to_number).dropna()
             numbers.loc[number_words.index] = number_words
-            prepared.isetitem(position, numbers)
+            prepared.isetitem(position, numbers.where(np.isfinite(numbers)))
         elif column_type != "numeric" and stored_as_number:
             prepared.isetitem(position, prepared.iloc[:, position].astype(object))
 

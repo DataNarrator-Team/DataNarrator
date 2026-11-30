@@ -30,7 +30,7 @@ import { DecorativeBackground } from "@/components/decorative-background"
 import { AppFooter } from "@/components/app-footer"
 import { ErrorModal } from "@/components/error-modal"
 import DataValidationModal, { DataCleaningModal, CleaningDecisions, ValidationReport, resolveFormatOptionsForColumn } from "@/components/data-validation-modal"
-import { ColumnRecommendationStep, type QuickGoalExample } from "@/components/column-recommendation-step"
+import { ColumnRecommendationStep, type QuickGoalExample, type QuickExamplesStatus } from "@/components/column-recommendation-step"
 import { AnalysisType, type AiRecommendationPayload } from "@/components/analysis-type"
 import { resolveDynamicChartRecommendation } from "@/components/chart-selection-step"
 import { StoryDashboard } from "@/components/story-dashboard"
@@ -68,8 +68,7 @@ function reportTimingLog(label: string, durationMs?: number) {
  */
 function applyCleaningDecisionsToColumns(
   currentColumns: ColumnDefinition[],
-  decisions: CleaningDecisions,
-  validationReport?: ValidationReport
+  decisions: CleaningDecisions
 ): ColumnDefinition[] {
   let updatedColumns = [...currentColumns]
 
@@ -108,51 +107,19 @@ function buildFormatRuleLabels(
 function revalidateDatasetAfterCleaning(
   prevReport: ValidationReport,
   decisions: CleaningDecisions,
-  freshPreview?: any,
-  qualitySummary?: any
+  qualitySummary: any
 ): ValidationReport {
-  let cleanedRows = freshPreview?.rows
-  if (!cleanedRows && prevReport?.previewRows) {
-    const removedIndices = new Set(decisions.removedDuplicateRowIndices || [])
-    const fills = decisions.missingFillValues || {}
-
-    cleanedRows = prevReport.previewRows
-      .filter((r: any, i: number) => !removedIndices.has(r.rowNum ?? i + 1))
-      .map((r: any, i: number) => {
-        const row = { ...r, rowNum: i + 1 }
-        Object.entries(fills).forEach(([col, fillVal]) => {
-          const v = row[col]
-          if (v === null || v === undefined || v === "" || String(v).trim() === "") {
-            row[col] = fillVal === "leave_missing" ? v : fillVal
-          }
-        })
-        return row
-      })
-  }
-
   const formatLabels = buildFormatRuleLabels(decisions.selectedFormats, prevReport.formatErrors)
-  const cleaningSummary = { ...decisions, formatLabels }
-
-  // If backend returned an updated quality summary, build the updated report from it
-  if (qualitySummary) {
-    const backendReport = buildValidationReportFromBackend(qualitySummary)
-    return {
-      ...backendReport,
-      previewRows: cleanedRows || prevReport.previewRows,
-      previewColumns: qualitySummary.column_names || prevReport.previewColumns,
-      isCleaned: true,
-      cleaningSummary,
-    }
+  for (const issue of prevReport.formatErrors || []) {
+    formatLabels[issue.columnName] ??= "Kept original format"
   }
-
   return {
-    ...prevReport,
-    missingValues: [],
-    formatErrors: [],
-    duplicateRows: [],
-    previewRows: cleanedRows || prevReport.previewRows,
-    isCleaned: true,
-    cleaningSummary,
+    ...buildValidationReportFromBackend(qualitySummary),
+    cleaningSummary: {
+      ...decisions,
+      formatLabels,
+      counts: qualitySummary.cleaning_counts,
+    },
   }
 }
 
@@ -477,16 +444,19 @@ function SuccessCard({
 
   const cleaningSummary = report?.cleaningSummary
   const missingRules = Object.entries(cleaningSummary?.missingFillValues || {})
-  const filledColumns = missingRules.filter(([, rule]) => rule !== "leave_missing").length
+  const ruleCounts = Object.fromEntries(Object.entries(cleaningSummary?.counts?.columns || {})
+    .map(([key, counts]) => [cleanColumnKey(key), counts]))
+  const filledColumns = Object.values(ruleCounts).filter((counts) => counts.filled > 0).length
   const formatRules = cleaningSummary
     ? Object.entries({
         ...buildFormatRuleLabels(cleaningSummary.selectedFormats),
         ...cleaningSummary.formatLabels,
       })
     : []
-  const duplicatesToRemove = cleaningSummary?.removedDuplicateRowIndices?.length || 0
+  const selectedFormatCount = Object.keys(buildFormatRuleLabels(cleaningSummary?.selectedFormats || {})).length
+  const duplicatesRemoved = cleaningSummary?.counts?.duplicates_removed || 0
   const { missingValues = [], formatErrors = [], duplicateRows = [] } = report || {}
-  const hasIssues = !report?.isCleaned && Boolean(
+  const hasIssues = Boolean(
     missingValues.length ||
     formatErrors.length ||
     duplicateRows.length
@@ -512,10 +482,10 @@ function SuccessCard({
             </div>
           </div>
 
-          {report?.isCleaned ? (
+          {cleaningSummary ? (
             <span className="rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 border border-emerald-300/80 dark:border-emerald-600/50 shadow-2xs flex items-center gap-1">
               <CheckCircle2 className="size-3 text-emerald-600 dark:text-emerald-400" />
-              <span>Cleaned &amp; Standardized</span>
+              <span>{hasIssues ? "Cleaning applied · Issues remain" : "Cleaning applied"}</span>
             </span>
           ) : hasIssues ? (
             <div className="flex items-center gap-2">
@@ -551,7 +521,7 @@ function SuccessCard({
         </div>
 
         {/* Automated Quality Issues Inspection: Missing Values, Wrong Format, Duplicate Rows */}
-        {hasIssues ? (
+        {hasIssues && !cleaningSummary ? (
           <div className="mt-4 rounded-xl border border-slate-200/80 dark:border-zinc-700/80 bg-slate-50/50 dark:bg-zinc-800/40 p-4 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-200/60 dark:border-zinc-700/60 pb-2.5">
               <div className="flex items-center gap-2">
@@ -670,12 +640,12 @@ function SuccessCard({
               </div>
             </div>
           </div>
-        ) : report?.isCleaned ? (
+        ) : cleaningSummary ? (
           <div className="mt-4 rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 space-y-3 text-xs shadow-2xs">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 font-bold text-emerald-800 dark:text-emerald-300">
                 <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <span>Dataset Cleaned &amp; Standardized</span>
+                <span>{hasIssues ? "Cleaning applied. Some issues remain." : "Cleaning applied. No remaining issues detected."}</span>
               </div>
               {cleaningSummary && (
                 <button
@@ -690,6 +660,12 @@ function SuccessCard({
                 </button>
               )}
             </div>
+            {hasIssues && (
+              <div className="flex flex-wrap items-center gap-3 text-amber-800 dark:text-amber-300">
+                <span>{totalMissingCells} missing · {totalFormatErrors} format issues · {totalDuplicateRows} duplicate copies</span>
+                <button type="button" onClick={onOpenPreview} className="cursor-pointer underline">View Full Report</button>
+              </div>
+            )}
             {cleaningSummary && (
               <div id="cleaning-rules-summary" ref={rulesRef} hidden={!showRules} className="max-h-56 scroll-mt-3 overflow-y-auto rounded-lg border border-slate-200 bg-white p-3 text-slate-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
                 <ul className="space-y-2 text-sm">
@@ -699,12 +675,12 @@ function SuccessCard({
                   </li>
                   <li>
                     <strong>Formats</strong>
-                    <span className="ml-2">{formatRules.length ? `${formatRules.length} columns standardized` : "No format changes selected"}</span>
+                    <span className="ml-2">{selectedFormatCount ? `${selectedFormatCount} column rules selected` : "No format changes selected"}</span>
                   </li>
                   <li>
                     <strong>Duplicate rows</strong>
-                    <span className="ml-2">{cleaningSummary.duplicateRowsAction === "remove_duplicates" && duplicatesToRemove
-                      ? `${duplicatesToRemove.toLocaleString()} selected for removal`
+                    <span className="ml-2">{duplicatesRemoved
+                      ? `${duplicatesRemoved.toLocaleString()} removed`
                       : "None selected for removal"}</span>
                   </li>
                   {Boolean(cleaningSummary.excludedColumns?.length) && (
@@ -722,7 +698,7 @@ function SuccessCard({
                             {missingRules.map(([column, rule]) => (
                               <li key={column} className="break-words">
                                 <strong className="block">{column}</strong>
-                                <span className="text-slate-600 dark:text-zinc-400">{missingRuleLabels.get(rule) || `Filled with "${rule}"`}</span>
+                                <span className="text-slate-600 dark:text-zinc-400">{missingRuleLabels.get(rule) || `Custom value "${rule}"`} · {ruleCounts[column]?.filled ?? 0} filled · {missingValues.find((item: any) => item.columnName === column)?.count ?? 0} remaining</span>
                               </li>
                             ))}
                           </ul>
@@ -735,7 +711,7 @@ function SuccessCard({
                             {formatRules.map(([column, format]) => (
                               <li key={column} className="break-words">
                                 <strong className="block">{column}</strong>
-                                <span className="text-slate-600 dark:text-zinc-400">{format}</span>
+                                <span className="text-slate-600 dark:text-zinc-400">{format} · {ruleCounts[column]?.format_changed ?? 0} changed · {formatErrors.find((item: any) => item.columnName === column)?.count ?? 0} remaining</span>
                               </li>
                             ))}
                           </ul>
@@ -756,7 +732,7 @@ function SuccessCard({
       </div>
 
       {/* Actions Section: Sticky Fixed Bar for easy access without scrolling */}
-      {report?.isCleaned ? (
+      {cleaningSummary ? (
         <div className="sticky bottom-0 z-20 flex flex-col sm:flex-row items-center gap-3 pt-3 pb-1 -mx-2 px-2 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border-t border-slate-100 dark:border-zinc-800/80">
           <button
             type="button"
@@ -848,21 +824,29 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   const [cleaningRevision, setCleaningRevision] = useState(0)
   const quickExamplesDatasetId = activeDataset?.backendId
 
-  useEffect(() => {
-    if (!quickExamplesDatasetId) return
-    let cancelled = false
-    const startedAt = performance.now()
+  const quickExamplesKey = quickExamplesDatasetId ? `${quickExamplesDatasetId}:${cleaningRevision}` : null
+  const quickExamplesRequest = useRef<{ key: string; promise: ReturnType<typeof datasetApi.quickExamples> } | null>(null)
+  const [quickExamplesState, setQuickExamplesState] = useState<{ key: string; status: QuickExamplesStatus } | null>(null)
 
-    datasetApi.quickExamples(quickExamplesDatasetId).then(({ quick_examples }) => {
+  useEffect(() => {
+    if (!quickExamplesDatasetId || !quickExamplesKey) return
+    let cancelled = false
+    if (quickExamplesRequest.current?.key !== quickExamplesKey) {
+      quickExamplesRequest.current = { key: quickExamplesKey, promise: datasetApi.quickExamples(quickExamplesDatasetId) }
+    }
+    const startedAt = performance.now()
+    quickExamplesRequest.current.promise.then(({ quick_examples }) => {
       if (cancelled) return
-      reportTimingLog("Concurrent Background AI Quick Examples (Frontend)", performance.now() - startedAt)
+      reportTimingLog("Background Quick Examples", performance.now() - startedAt)
       setActiveDataset((prev) =>
         prev?.backendId === quickExamplesDatasetId ? { ...prev, goalBundles: quick_examples } : prev
       )
-    }).catch(() => {})
-
+      setQuickExamplesState({ key: quickExamplesKey, status: "success" })
+    }).catch(() => {
+      if (!cancelled) setQuickExamplesState({ key: quickExamplesKey, status: "error" })
+    })
     return () => { cancelled = true }
-  }, [quickExamplesDatasetId, cleaningRevision])
+  }, [quickExamplesDatasetId, quickExamplesKey])
   const [confirmedColumns, setConfirmedColumns] = useState<string[]>([])
   const [selectedGoals, setSelectedGoals] = useState<QuickGoalExample[]>([])
   const [selectedAnalysisType, setSelectedAnalysisType] = useState<string>("")
@@ -891,19 +875,21 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
       setIsRecommendationLoading(request instanceof Promise)
 
       return Promise.resolve(request).then((data) => {
-        if (recommendationCacheRef.current.get(key) === request) {
+        const isCurrent = recommendationCacheRef.current.get(key) === request
+        if (isCurrent) {
           recommendationCacheRef.current.set(key, data)
         }
-        if (latestRecommendationKey.current === key) {
+        if (isCurrent && latestRecommendationKey.current === key) {
           setCachedRecommendation({ key, data })
           setIsRecommendationLoading(false)
         }
         return data
       }).catch((error) => {
-        if (recommendationCacheRef.current.get(key) === request) {
+        const isCurrent = recommendationCacheRef.current.get(key) === request
+        if (isCurrent) {
           recommendationCacheRef.current.delete(key)
         }
-        if (latestRecommendationKey.current === key) setIsRecommendationLoading(false)
+        if (isCurrent && latestRecommendationKey.current === key) setIsRecommendationLoading(false)
         throw error
       })
     },
@@ -923,7 +909,6 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   const [isDragging, setIsDragging] = useState(false)
   const [selectedFile, setSelectedFile] = useState<any>(null)
   const [uploadStatus, setUploadStatus] = useState<"idle" | "uploading" | "complete">("idle")
-  const [uploadProgress, setUploadProgress] = useState(0)
   const [uploadNotice, setUploadNotice] = useState<string | null>(null)
   const [modalState, setModalState] = useState({ isOpen: false, title: "", message: "" })
   const [isValidationOpen, setIsValidationOpen] = useState(false)
@@ -934,7 +919,37 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   const [validationReport, setValidationReport] = useState<any>({ missingValues: [], formatErrors: [], duplicateRows: [] })
 
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const timerRef = useRef<NodeJS.Timeout | null>(null)
+  const uploadRequest = useRef<AbortController | null>(null)
+  const cleaningRequest = useRef(false)
+  const columnValidation = useRef<symbol | null>(null)
+  const validatedColumns = useRef<string | null>(null)
+  const [isValidatingColumns, setIsValidatingColumns] = useState(false)
+  const previewRequest = useRef<string | null>(null)
+  const activeInspectionRevision = useRef<string | undefined>(undefined)
+
+  function loadCleanedPreview() {
+    const id = activeDataset?.backendId
+    const revision = validationReport.datasetRevision
+    if (!id || !revision || validationReport.previewRows || previewRequest.current === revision) return
+    previewRequest.current = revision
+    setValidationReport((prev: ValidationReport) => ({ ...prev, isPreviewLoading: true }))
+    datasetApi.preview(id).then((preview) => {
+      if (preview.dataset_revision !== revision) return
+      setValidationReport((prev: ValidationReport) => prev.datasetRevision === revision
+        ? { ...prev, previewRows: preview.rows, previewColumns: preview.columns }
+        : prev)
+    }).catch(() => {}).finally(() => {
+      if (previewRequest.current === revision) previewRequest.current = null
+      setValidationReport((prev: ValidationReport) => prev.datasetRevision === revision
+        ? { ...prev, isPreviewLoading: false }
+        : prev)
+    })
+  }
+
+  function cancelColumnValidation() {
+    columnValidation.current = null
+    setIsValidatingColumns(false)
+  }
 
   useEffect(() => {
     function handleNewProjectEvent() {
@@ -943,7 +958,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     window.addEventListener("datanarrator:new-project", handleNewProjectEvent)
     return () => {
       window.removeEventListener("datanarrator:new-project", handleNewProjectEvent)
-      if (timerRef.current) clearInterval(timerRef.current)
+      uploadRequest.current?.abort()
     }
   }, [])
 
@@ -954,7 +969,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   // then GET /dataset/:id/preview asynchronously in the background.
   // ==============================================================================
   async function handleFileSelect(file: File | undefined) {
-    if (!file) return
+    if (!file || uploadRequest.current) return
     if (!isFileSupported(file.name)) {
       setModalState({ isOpen: true, title: "Invalid File Format", message: `The file "${file.name}" is not supported.` })
       return
@@ -970,11 +985,15 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     setSelectedFile(fileInfo)
     setUploadStatus("uploading")
 
+    const controller = new AbortController()
+    uploadRequest.current = controller
     try {
-      const uploadResult = await datasetApi.upload(file)
+      const uploadResult = await datasetApi.upload(file, controller.signal)
+      if (controller.signal.aborted) return
 
       const meta = buildDatasetMetaFromBackend(fileInfo, uploadResult, uploadResult.dataset_id)
       const report = buildValidationReportFromBackend(uploadResult)
+      activeInspectionRevision.current = report.datasetRevision
 
       setSelectedFile({ ...fileInfo, rowCount: meta.rowCount, colCount: meta.colCount })
       setActiveDataset(meta)
@@ -989,6 +1008,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
       // Preview & duplicate row detection load asynchronously in the background
       const tPrevStart = performance.now()
+      previewRequest.current = report.datasetRevision ?? null
       reportTimingLog("Concurrent Initial Preview - Request Dispatched to Backend", 0)
       datasetApi
         .preview(uploadResult.dataset_id)
@@ -1002,18 +1022,11 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             return
           }
           setValidationReport((prev: any) => {
-            const updated = buildValidationReportFromBackend(uploadResult, preview)
-            reportTimingLog("Frontend Processing of Initial Preview & Duplicate Rows", performance.now() - tMapStart)
-            if (prev?.isCleaned) {
-              return {
-                ...updated,
-                isCleaned: prev.isCleaned,
-                cleaningSummary: prev.cleaningSummary,
-                isPreviewLoading: false,
-              }
-            }
+            if (prev?.datasetRevision !== preview.dataset_revision) return prev
             return {
-              ...updated,
+              ...prev,
+              previewRows: preview.rows,
+              previewColumns: preview.columns,
               isPreviewLoading: false,
             }
           })
@@ -1021,7 +1034,12 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         .catch((err) => {
           reportTimingLog(`Concurrent Initial Preview FAILED after ${(performance.now() - tPrevStart).toFixed(1)}ms: ${err?.message}`)
           setIsPreviewLoading(false)
-          setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
+          setValidationReport((prev: ValidationReport) => prev.datasetRevision === report.datasetRevision
+            ? { ...prev, isPreviewLoading: false }
+            : prev)
+        })
+        .finally(() => {
+          if (previewRequest.current === report.datasetRevision) previewRequest.current = null
         })
 
       // AI column recommendation (Gemini) runs in the background
@@ -1029,6 +1047,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
       datasetApi
         .aiRecommendColumns(uploadResult.dataset_id)
         .then((rec) => {
+          if (activeInspectionRevision.current !== report.datasetRevision) return
           reportTimingLog("Concurrent Background AI Column Recommendation (Frontend)", performance.now() - tAiColsStart)
           setActiveDataset((prev) =>
             prev && prev.backendId === uploadResult.dataset_id ? applyAiColumnRecommendation(prev, rec) : prev
@@ -1037,16 +1056,17 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         .catch(() => {})
 
     } catch (err: any) {
-      if (timerRef.current) clearInterval(timerRef.current)
+      if (controller.signal.aborted) return
       setUploadStatus("idle")
       setSelectedFile(null)
-      setUploadProgress(0)
       if (fileInputRef.current) fileInputRef.current.value = ""
       setModalState({
         isOpen: true,
         title: "Upload Failed",
         message: err?.message || "The dataset could not be uploaded.",
       })
+    } finally {
+      if (uploadRequest.current === controller) uploadRequest.current = null
     }
   }
 
@@ -1071,14 +1091,15 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
    * b) Re-validate dataset and issue certified clean quality report
    */
   async function handleApplyCleaningAndRecheck(decisions: CleaningDecisions) {
-    if (!activeDataset || isApplyingCleaning) return
+    if (!activeDataset?.backendId || cleaningRequest.current) return
+    cleaningRequest.current = true
 
     setIsApplyingCleaning(true)
     const tFrontendPipelineStart = performance.now()
     reportTimingLog("Apply Changes Pipeline - Triggered by user", 0)
 
     // Persist all cleaning decisions in a single atomic backend request:
-    // Formats → Missing Values → Duplicate Rows
+    // Selected duplicate copies are removed before format changes and imputation.
     if (activeDataset.backendId) {
       try {
         // 1. Format Cleaning (Dates, Numbers, Words to digits, Identifiers)
@@ -1098,7 +1119,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             : []
 
         const tApplyReqStart = performance.now()
-        const cleaningResult = await datasetApi.applyCleaning(activeDataset.backendId, {
+        const payload = {
           date_columns: dateCols,
           numeric_columns: numericCols,
           identifier_columns: identifierCols,
@@ -1106,34 +1127,37 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           strategies: missingPayload.strategies,
           custom_values: missingPayload.custom_values,
           duplicate_rows: duplicateRows,
-          quality_report: validationReport,
-        })
+          dataset_revision: validationReport.datasetRevision,
+        }
+        const cleaningResult = await datasetApi.applyCleaning(activeDataset.backendId, payload)
         const tApplyReqDuration = performance.now() - tApplyReqStart
         reportTimingLog("Total frontend request duration (applyCleaning API round-trip)", tApplyReqDuration)
 
-        const newRowCount = cleaningResult?.rows ?? (
-          decisions.duplicateRowsAction === "remove_duplicates" && decisions.removedDuplicateRowIndices
-            ? Math.max(0, (activeDataset.rowCount || 0) - decisions.removedDuplicateRowIndices.length)
-            : activeDataset.rowCount
-        )
-
-        // a) Apply column modifications
-        const updatedColumns = applyCleaningDecisionsToColumns(
-          activeDataset.columns,
-          decisions,
-          validationReport
-        )
-
-        const datasetId = activeDataset.backendId
+        const newRowCount = cleaningResult.rows
+        const excludedColumns = Array.from(new Set([
+          ...(validationReport.cleaningSummary?.excludedColumns || []).filter(
+            (name: string) => !validationReport.missingValues?.some((item: { columnName: string }) => item.columnName === name)
+          ),
+          ...(decisions.excludedColumns || []),
+        ]))
+        const updatedDecisions = { ...decisions, excludedColumns }
+        const originalPercentages = activeDataset.columns
+        const savedColumns = buildDatasetMetaFromBackend(activeDataset, cleaningResult, activeDataset.backendId).columns
+        const updatedColumns = applyCleaningDecisionsToColumns(savedColumns, updatedDecisions).map((column) => {
+          const original = originalPercentages.find((item) => item.name === column.name)
+          return { ...column, originalIssuePercentage: original?.originalIssuePercentage ??
+            validationReport.originalIssuePercentages?.[column.name] }
+        })
 
         setActiveDataset({
           ...activeDataset,
           columns: updatedColumns,
-          colCount: updatedColumns.length,
+          colCount: cleaningResult.columns,
           rowCount: newRowCount,
           goalBundles: undefined,
         })
         setSelectedGoals([])
+        setConfirmedColumns([])
         if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
         recommendationCacheRef.current.clear()
         latestRecommendationKey.current = null
@@ -1146,7 +1170,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             ? {
                 ...prev,
                 rowCount: newRowCount,
-                colCount: updatedColumns.length,
+                colCount: cleaningResult.columns,
               }
             : prev
         )
@@ -1154,15 +1178,16 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         // b) Re-validate dataset quality immediately using updated backend summary & non-stale rows
         const cleanVerifiedReport = revalidateDatasetAfterCleaning(
           validationReport,
-          decisions,
-          undefined,
+          updatedDecisions,
           cleaningResult
         )
-        setIsPreviewLoading(true)
+        activeInspectionRevision.current = cleanVerifiedReport.datasetRevision
+        setIsPreviewLoading(false)
         setValidationReport({
           ...cleanVerifiedReport,
+          originalIssuePercentages: validationReport.originalIssuePercentages,
           previewRows: undefined,
-          isPreviewLoading: true,
+          isPreviewLoading: false,
         })
 
         // Close cleaning modal immediately without blocking
@@ -1170,45 +1195,11 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         setIsCleaningOpen(false)
         setIsValidationOpen(false)
         setUploadNotice(
-          "Data cleaning applied successfully: missing values unified, format types standardized, and duplicate rows resolved."
+          "Cleaning applied. Review any remaining issues below."
         )
 
         const tTotalPipeline = performance.now() - tFrontendPipelineStart
         reportTimingLog("Total frontend Apply Changes Pipeline (including UI state update)", tTotalPipeline)
-
-        // Refresh the full dataset preview asynchronously in the background
-        const tBgPreviewStart = performance.now()
-        datasetApi
-          .preview(datasetId)
-          .then((freshPreview) => {
-            const tBgDuration = performance.now() - tBgPreviewStart
-            reportTimingLog("Concurrent Background Preview (Frontend round-trip)", tBgDuration)
-            setIsPreviewLoading(false)
-            if (!freshPreview?.rows) {
-              setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
-              return
-            }
-            setValidationReport((prev: any) => ({
-              ...prev,
-              previewRows: freshPreview.rows,
-              previewColumns: freshPreview.columns || prev.previewColumns,
-              duplicateRows: (freshPreview.duplicate_rows?.duplicate_rows || []).map((d: any) => ({
-                id: `dup-row-${d.row}`,
-                rowIndex: d.row,
-                matchType: "exact" as const,
-                matchRate: "100%",
-                rowData: {},
-                reason: `Row #${d.row} is a duplicate`,
-              })),
-              isPreviewLoading: false,
-            }))
-          })
-          .catch(() => {
-            const tBgDuration = performance.now() - tBgPreviewStart
-            reportTimingLog("Concurrent Background Preview Failed (Frontend)", tBgDuration)
-            setIsPreviewLoading(false)
-            setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
-          })
 
         return
       } catch (err: any) {
@@ -1220,30 +1211,10 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           message: err?.message || "The cleaning rules could not be applied on the server.",
         })
         return
+      } finally {
+        cleaningRequest.current = false
       }
     }
-
-    // Fallback if no backendId
-    const updatedColumns = applyCleaningDecisionsToColumns(
-      activeDataset.columns,
-      decisions,
-      validationReport
-    )
-
-    setActiveDataset({
-      ...activeDataset,
-      columns: updatedColumns,
-      colCount: updatedColumns.length,
-    })
-
-    const cleanVerifiedReport = revalidateDatasetAfterCleaning(validationReport, decisions)
-    setValidationReport(cleanVerifiedReport)
-
-    setIsCleaningOpen(false)
-    setIsValidationOpen(false)
-    setUploadNotice(
-      "Data cleaning rules applied: missing values unified, format types standardized, and duplicate columns resolved."
-    )
   }
 
   /**
@@ -1265,7 +1236,12 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   }
 
   function handleReset() {
-    if (timerRef.current) clearInterval(timerRef.current)
+    uploadRequest.current?.abort()
+    uploadRequest.current = null
+    previewRequest.current = null
+    activeInspectionRevision.current = undefined
+    cancelColumnValidation()
+    validatedColumns.current = null
     if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
     recommendationCacheRef.current.clear()
     setCachedRecommendation(null)
@@ -1280,7 +1256,6 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     setSelectedGoals([])
     setSelectedAnalysisType("")
     setSelectedChartType("")
-    setUploadProgress(0)
     setUploadNotice(null)
     setIsValidationOpen(false)
     setIsCleaningOpen(false)
@@ -1323,10 +1298,12 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         onProceed={handleProceedToNextStep}
         onCancel={() => setIsValidationOpen(false)}
         onOpenCleaning={handleOpenDataCleaningStudio}
+        onInspect={loadCleanedPreview}
       />
 
       {/* 2. Interactive Data Cleaning Studio (modifies data and triggers re-validation) */}
       <DataCleaningModal
+        key={validationReport?.datasetRevision || activeDataset?.id}
         isOpen={isCleaningOpen}
         report={validationReport}
         datasetMeta={activeDataset}
@@ -1341,6 +1318,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           }
         }}
         onApplyCleaning={handleApplyCleaningAndRecheck}
+        onInspect={loadCleanedPreview}
       />
 
       {/* 3. Standalone Cleaned Dataset Table Viewer Modal */}
@@ -1359,6 +1337,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         currentStep={currentStep}
         onBack={() => {
           if (currentStep > 1) {
+            if (currentStep === 2) cancelColumnValidation()
             setCurrentStep((prev) => (prev - 1) as any)
           } else if (uploadStatus === "complete" || uploadStatus === "uploading") {
             handleReset()
@@ -1424,7 +1403,6 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
               {uploadStatus === "uploading" && selectedFile && (
                 <ProgressCard
                   file={selectedFile}
-                  progress={uploadProgress}
                   onCancel={handleReset}
                 />
               )}
@@ -1437,7 +1415,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
                   onOpenPreview={handleOpenQualityReport}
                   onOpenCleaning={handleOpenDataCleaningStudio}
                   onContinue={handleProceedDespiteIssues}
-                  onViewCleanedDataset={() => setIsCleanedViewerOpen(true)}
+                  onViewCleanedDataset={() => { loadCleanedPreview(); setIsCleanedViewerOpen(true) }}
                 />
               )}
 
@@ -1454,26 +1432,42 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           <ColumnRecommendationStep
             columns={activeDataset?.columns}
             goalBundles={activeDataset?.goalBundles}
+            quickExamplesStatus={quickExamplesKey
+              ? quickExamplesState?.key === quickExamplesKey ? quickExamplesState.status : "loading"
+              : undefined}
+            isValidating={isValidatingColumns}
             datasetName={activeDataset?.name}
-            onBack={() => setCurrentStep(1)}
+            onBack={() => { cancelColumnValidation(); setCurrentStep(1) }}
             initialColumns={confirmedColumns}
             initialGoals={selectedGoals}
             onSelectionChange={prefetchRecommendation}
             onNext={async (chosenCols, chosenGoals) => {
+              if (columnValidation.current) return
               if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
               const backendId = activeDataset?.backendId
               if (backendId) {
-                // Ensure prefetch is triggered or reused immediately upon clicking Next
+                const key = JSON.stringify([backendId, cleaningRevision, chosenCols])
                 fetchOrReuseRecommendation(backendId, chosenCols, chosenGoals).catch(() => {})
-                try {
-                  await datasetApi.selectColumns(backendId, chosenCols)
-                } catch (err: any) {
-                  setModalState({
-                    isOpen: true,
-                    title: "Column Selection",
-                    message: err?.message || "The selected columns could not be validated.",
-                  })
-                  return
+                if (validatedColumns.current !== key) {
+                  const request = Symbol()
+                  columnValidation.current = request
+                  setIsValidatingColumns(true)
+                  try {
+                    await datasetApi.selectColumns(backendId, chosenCols)
+                    if (columnValidation.current !== request) return
+                    validatedColumns.current = key
+                  } catch (err: any) {
+                    if (columnValidation.current === request) {
+                      setModalState({
+                        isOpen: true,
+                        title: "Column Selection",
+                        message: err?.message || "The selected columns could not be validated.",
+                      })
+                    }
+                    return
+                  } finally {
+                    if (columnValidation.current === request) cancelColumnValidation()
+                  }
                 }
               }
               setSelectedGoals(chosenGoals || [])

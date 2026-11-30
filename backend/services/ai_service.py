@@ -64,7 +64,7 @@ def get_dataset_context(file_path):
         (".xlsx", ".xls")
     ):
 
-        dataframe = pd.read_excel(
+        dataframe = read_saved_dataset(
             file_path
         )
 
@@ -380,23 +380,23 @@ Use exactly this structure:
     return prompt
 
 # Send Quick Examples request to Gemini with timeout
-def get_ai_quick_examples(prompt, timeout=8.0):
-
-    def _call_gemini():
-        return client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config={
-                "response_mime_type": "application/json",
-                "temperature": 0.3
-            }
-        )
-
+def generate_content_with_deadline(prompt, timeout, config=None):
+    options = {**(config or {}), "http_options": {"timeout": max(1, round(timeout * 1000))}}
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
-        # Wait for Gemini up to the configured timeout
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_call_gemini)
-            response = future.result(timeout=timeout)
+        future = executor.submit(
+            client.models.generate_content, model=GEMINI_MODEL, contents=prompt, config=options
+        )
+        return future.result(timeout=timeout)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def get_ai_quick_examples(prompt, timeout=8.0):
+    try:
+        response = generate_content_with_deadline(
+            prompt, timeout, {"response_mime_type": "application/json", "temperature": 0.3}
+        )
 
         if not response or not response.text:
             return None, "Gemini returned an empty response"
@@ -672,7 +672,7 @@ def generate_ai_quick_examples(file_path):
     """Return compatible AI examples, or use the validated rule-based fallback."""
     dataframe = read_saved_dataset(file_path)
     if dataframe is None:
-        return [], None
+        return [], "Dataset could not be read."
 
     try:
         context = get_quick_examples_context(dataframe)
@@ -731,7 +731,7 @@ def get_analysis_context(
         (".xlsx", ".xls")
     ):
 
-        dataframe = pd.read_excel(
+        dataframe = read_saved_dataset(
             file_path
         )
 
@@ -1048,19 +1048,10 @@ def get_ai_analysis_recommendation(
     timeout_seconds=12
 ):
     try:
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(
-            client.models.generate_content,
-            model=GEMINI_MODEL,
-            contents=prompt
-        )
         try:
-            response = future.result(timeout=timeout_seconds)
+            response = generate_content_with_deadline(prompt, timeout_seconds)
         except concurrent.futures.TimeoutError:
-            executor.shutdown(wait=False, cancel_futures=True)
             return None, "Gemini request timed out"
-        finally:
-            executor.shutdown(wait=False)
 
         if not response or not response.text:
             return None, "Gemini returned an empty response"
@@ -1462,7 +1453,6 @@ def get_ai_explanation(prompt, timeout=15.0, max_retries=2):
     AI is the primary explanation generator; retries protect against transient timeouts.
     """
     import time
-    import concurrent.futures
 
     last_error = None
 
@@ -1470,16 +1460,9 @@ def get_ai_explanation(prompt, timeout=15.0, max_retries=2):
         try:
             print(f"[AI Explanation] Gemini request attempt {attempt + 1}/{max_retries + 1} (timeout={timeout}s)...")
 
-            def _call_gemini():
-                return client.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=prompt,
-                    config={"response_mime_type": "application/json"},
-                )
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(_call_gemini)
-                response = future.result(timeout=timeout)
+            response = generate_content_with_deadline(
+                prompt, timeout, {"response_mime_type": "application/json"}
+            )
 
             if not response or not response.text:
                 last_error = "Gemini returned an empty response"

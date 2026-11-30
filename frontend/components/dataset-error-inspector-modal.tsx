@@ -100,7 +100,6 @@ export const MISSING_VALUE_INDICATORS = new Set([
   "na",
   "n/a",
   "nan",
-  "nat",
   "-",
   "--",
   "unknown",
@@ -108,16 +107,10 @@ export const MISSING_VALUE_INDICATORS = new Set([
 ])
 
 /** Checks if a cell value represents an empty or missing value */
-export function isMissingCellValue(val: any, colName?: string): boolean {
+export function isMissingCellValue(val: any, _colName?: string): boolean {
   if (val === null || val === undefined) return true
   const strVal = String(val).trim().toLowerCase()
-  if (MISSING_VALUE_INDICATORS.has(strVal)) {
-    if (strVal === "n/a" && colName?.toLowerCase().includes("status")) {
-      return false
-    }
-    return true
-  }
-  return false
+  return MISSING_VALUE_INDICATORS.has(strVal)
 }
 
 /** Checks if a cell value is an explicit corruption or error string token */
@@ -439,6 +432,14 @@ export function inferColumnType(
   report?: ValidationReport,
   sampleRows?: any[]
 ): InferredColumnType {
+  if (report?.columnCategories) {
+    const has = (keys?: string[]) => keys?.some((key) => key.replace(/ \(column \d+\)$/, "") === colName)
+    if (has(report.columnCategories.boolean)) return "boolean"
+    if (has(report.columnCategories.identifier)) return "identifier"
+    if (has(report.columnCategories.datetime)) return "date"
+    if (has(report.columnCategories.numerical)) return "numeric"
+    return "other"
+  }
   if (isBooleanColumn(colName, report, sampleRows)) return "boolean"
   if (isIdentifierColumnName(colName, report, sampleRows)) return "identifier"
   if (isDateColumnName(colName, report, sampleRows)) return "date"
@@ -794,75 +795,10 @@ export function DatasetErrorInspectorContent({
     return { copyIndices, originalIndices, pairIndices }
   }, [report?.duplicateRows])
 
-  // Get raw sample dataset rows with cleaning applied if dataset is cleaned
-  const rawRows = useMemo(() => {
-    let rows = getSampleRows(activeDatasetName, allColumns, report)
-
-    if (report?.isCleaned) {
-      const summary = report.cleaningSummary
-      const removedIndices = summary?.removedDuplicateRowIndices || []
-      const fills = summary?.missingFillValues || {}
-
-      // 1. Filter out duplicate rows that were purged if rows still contain them
-      if (removedIndices.length > 0 && (!datasetMeta?.rowCount || rows.length > datasetMeta.rowCount)) {
-        const removedSet = new Set(removedIndices)
-        rows = rows.filter((r) => !removedSet.has(r.rowNum))
-      }
-
-      // 2. Fill missing cells and standardize formats
-      rows = rows.map((r) => {
-        const row = { ...r }
-        allColumns.forEach((col) => {
-          const val = row[col]
-          const colType = columnTypesMap[col] || "other"
-          const { isMissing, isFormatError } = checkCellErrorFast(col, val, colType, report)
-
-          if (isMissing) {
-            const fillType = fills[col] || (colType === "identifier" ? "" : "mode")
-            if (fillType === "mean") {
-              row[col] = "0"
-            } else if (fillType === "mode") {
-              row[col] = "Standard"
-            } else if (fillType === "null") {
-              row[col] = "null"
-            } else if (fillType === "NaN") {
-              row[col] = "NaN"
-            } else if (fillType === "NaT") {
-              row[col] = "NaT"
-            } else if (fillType && String(fillType).trim() !== "") {
-              row[col] = fillType
-            }
-          }
-
-          if (isFormatError && typeof val === "string") {
-            if (isCorruptedOrErrorToken(val)) {
-              if (colType === "numeric") {
-                row[col] = "0.00"
-              } else if (colType === "date") {
-                row[col] = "2024-01-01"
-              } else {
-                row[col] = "Standard"
-              }
-            } else if (val.includes("/")) {
-              const parts = val.split("/")
-              if (parts.length === 3) {
-                row[col] = `${parts[2]}-${parts[1].padStart(2, "0")}-${parts[0].padStart(2, "0")}`
-              }
-            } else if (val.startsWith("$")) {
-              row[col] = val.replace("$", "")
-            } else if (val.toLowerCase().includes("usd")) {
-              row[col] = val.replace(/usd/i, "").trim() + ".00"
-            } else if (colType === "boolean") {
-              row[col] = "True"
-            }
-          }
-        })
-        return row
-      })
-    }
-
-    return rows
-  }, [activeDatasetName, allColumns, report, datasetMeta, columnTypesMap])
+  const rawRows = useMemo(
+    () => getSampleRows(activeDatasetName, allColumns, report),
+    [activeDatasetName, allColumns, report]
+  )
 
   // Single-pass evaluation of all cell issues, row issues, and tab counts
   const datasetEvaluation = useMemo(() => {
@@ -898,7 +834,9 @@ export function DatasetErrorInspectorContent({
 
         if (isMissingCellValue(val, col)) {
           missingCols.add(col)
-        } else if (isCellFormatErrorFast(col, val, colType, report)) {
+        } else if (report?.formatIssueRows
+          ? report.formatIssueRows[`${col} (column ${j + 1})`]?.[rowNum]
+          : isCellFormatErrorFast(col, val, colType, report)) {
           formatCols.add(col)
         }
       }
@@ -1366,10 +1304,15 @@ export function DatasetErrorInspectorContent({
                         const colWidthClass = getColumnMinWidth(col)
                         const canEditThisCell = Boolean(allowCellEditing && isRawMissing)
 
+                        const selectedFormat = report?.cleaningSummary?.selectedFormats[col]
+                        const showDecimal = Array.isArray(selectedFormat) ? selectedFormat.includes("decimal") : selectedFormat === "decimal"
+                        const displayValue = showDecimal && typeof val === "number" && Number.isInteger(val)
+                          ? val.toLocaleString("en-US", { useGrouping: false, minimumFractionDigits: 1 })
+                          : val
                         const cellStyle = getCellStyling({
                           rowNum: row.rowNum,
                           columnName: col,
-                          cellValue: val,
+                          cellValue: displayValue,
                           activeIssue,
                           viewMode,
                           isCellMissing: isMissing,
@@ -1438,9 +1381,7 @@ export function DatasetErrorInspectorContent({
                   ? `${filteredRows.length} rows with format errors`
                   : viewMode === "duplicates"
                   ? `${filteredRows.length} duplicate rows`
-                  : report?.isCleaned
-                  ? `Cleaned Dataset (${filteredRows.length} rows) • 100% Quality Verified`
-                  : `Full Dataset (${filteredRows.length} rows) • Continuous scroll`}
+                  : `Saved dataset (${filteredRows.length} rows)`}
               </span>
             </>
           )}

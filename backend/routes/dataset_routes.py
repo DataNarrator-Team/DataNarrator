@@ -1,9 +1,12 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, current_app, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 import os
 import sys
 import uuid
 import time
+from hashlib import sha256
+from collections import OrderedDict
+from threading import Lock
 
 from models.dataset import Dataset
 from database.database import db
@@ -20,8 +23,6 @@ from services.dataset_service import (
     detect_missing_values,
     calculate_missing_percentage,
     is_missing_value,
-    infer_column_data_type,
-    detect_column_format_errors,
     infer_dataset_column_types,
     get_column_data_types,
     detect_invalid_column_formats,
@@ -31,12 +32,15 @@ from services.dataset_service import (
     apply_date_corrections,
     standardize_date_formats,
     standardize_numeric_formats,
+    CleaningValidationError,
     standardize_identifier_formats,
     remove_duplicate_rows,
     detect_invalid_emails,
     classify_columns,
     recommend_missing_value_strategy,
     apply_missing_value_strategies,
+    analysis_blocked_columns,
+    can_remove_currency,
     save_uploaded_file,
     get_dataset_for_user,
     read_saved_dataset,
@@ -49,14 +53,56 @@ from services.ai_service import (
     build_column_recommendation_prompt,
     get_validated_ai_column_recommendation,
     generate_ai_quick_examples,
-    generate_fallback_quick_examples
 )
 
 dataset_bp = Blueprint("dataset", __name__)
+inspection_cache = OrderedDict()
+inspection_cache_lock = Lock()
+
+
+def inspection_cache_key(file_path):
+    stat = os.stat(file_path)
+    return file_path, stat.st_size, stat.st_mtime_ns
+
+
+def remember_inspection(file_path, report):
+    try:
+        key = inspection_cache_key(file_path)
+    except OSError:
+        return
+    with inspection_cache_lock:
+        inspection_cache[key] = report
+        inspection_cache.move_to_end(key)
+        if len(inspection_cache) > 8:
+            inspection_cache.popitem(last=False)
+
+
+def saved_inspection(file_path):
+    try:
+        key = inspection_cache_key(file_path)
+    except OSError:
+        return None
+    with inspection_cache_lock:
+        report = inspection_cache.get(key)
+        if report is not None:
+            inspection_cache.move_to_end(key)
+        return report
+
+
+def dataset_revision(file_path):
+    return sha256(os.path.basename(file_path).encode()).hexdigest()
+
+
+def selected_duplicate_rows(dataframe, rows, revision, file_path):
+    if not isinstance(rows, list):
+        raise CleaningValidationError("Duplicate rows must be a list of row numbers.")
+    if (rows or revision is not None) and revision != dataset_revision(file_path):
+        raise CleaningValidationError("The dataset has changed. Refresh the quality report before applying cleaning.")
+    return remove_duplicate_rows(dataframe, rows) if rows else dataframe
 
 
 # فحص جودة بيانات الـ DataFrame وإرجاع تقرير الفحص
-def inspect_dataset_dataframe(dataframe, pre_quality_report=None, modified_columns=None, timing_details=None):
+def inspect_dataset_dataframe(dataframe, timing_details=None):
     if timing_details is None:
         timing_details = {}
 
@@ -94,116 +140,13 @@ def inspect_dataset_dataframe(dataframe, pre_quality_report=None, modified_colum
 
     column_names = get_column_names(dataframe)
 
-    # في حال توفر تقرير سابق وقائمة بالأعمدة المعدلة فقط، يمكن إعادة استخدام نتائج الأعمدة غير المعدلة
-    has_reusable_cache = (
-        isinstance(pre_quality_report, dict)
-        and modified_columns is not None
-        and len(dataframe) == pre_quality_report.get("rows", -1)
-    )
-    timing_details["used_reusable_cache"] = has_reusable_cache
+    missing_values_result = detect_missing_values(dataframe)
+    missing_values = missing_values_result["total"]
+    missing_values_by_column = missing_values_result["columns"]
+    missing_percentage_result = calculate_missing_percentage(dataframe, missing_values_result)
+    inferred_types = infer_dataset_column_types(dataframe)
+    invalid_formats = detect_invalid_column_formats(dataframe, inferred_types=inferred_types)
 
-    if has_reusable_cache:
-        # 1. القيم المفقودة: الأعمدة غير المعدلة لم تتغير قيمها المفقودة
-        t0 = time.perf_counter()
-        pre_missing_by_col = pre_quality_report.get("missing_values_by_column", {})
-        missing_values_by_column = {}
-        for pos, col in enumerate(dataframe.columns):
-            col_key = f"{col} (column {pos + 1})"
-            if col_key in modified_columns:
-                col_data = dataframe.iloc[:, pos]
-                cnt = sum(1 for v in col_data if is_missing_value(v))
-                if cnt > 0:
-                    missing_values_by_column[col_key] = cnt
-            else:
-                if col_key in pre_missing_by_col:
-                    missing_values_by_column[col_key] = pre_missing_by_col[col_key]
-
-        missing_values = sum(missing_values_by_column.values())
-
-        # حساب النسبة المئوية للقيم المفقودة
-        total_rows = len(dataframe)
-        threshold = 20
-        missing_percentages = {}
-        exceeded_columns = []
-        for col_key, count in missing_values_by_column.items():
-            pct = (count / total_rows) * 100 if total_rows > 0 else 0
-            exceeds = pct > threshold
-            missing_percentages[col_key] = {
-                "missing_count": count,
-                "missing_percentage": round(pct, 2),
-                "exceeds_threshold": exceeds
-            }
-            if exceeds:
-                exceeded_columns.append({
-                    "column": col_key,
-                    "missing_count": count,
-                    "missing_percentage": round(pct, 2)
-                })
-        missing_percentage_result = {
-            "threshold": threshold,
-            "columns": missing_percentages,
-            "exceeded_columns": exceeded_columns
-        }
-        timing_details["missing_values_eval"] = time.perf_counter() - t0
-
-        # 2. استنتاج أنواع الأعمدة: استنتاج جديد للأعمدة المعدلة، وإعادة استخدام الأنواع للأعمدة غير المعدلة
-        t0 = time.perf_counter()
-        pre_inferred_types = (
-            pre_quality_report.get("invalid_formats", {}).get("column_types")
-            or pre_quality_report.get("inferred_types")
-            or {}
-        )
-        inferred_types = {}
-        for pos, col in enumerate(dataframe.columns):
-            col_key = f"{col} (column {pos + 1})"
-            if col_key in modified_columns or col_key not in pre_inferred_types:
-                # استنتاج نوع حديث تماماً للأعمدة المعدلة لعدم استخدام أنواع قديمة
-                inferred_types[col_key] = infer_column_data_type(dataframe.iloc[:, pos], column_name=col)
-            else:
-                inferred_types[col_key] = pre_inferred_types[col_key]
-        timing_details["column_types_inference"] = time.perf_counter() - t0
-
-        # 3. فحص أخطاء التنسيق: فحص الأعمدة المعدلة، وإعادة استخدام النتائج للأعمدة غير المعدلة
-        t0 = time.perf_counter()
-        pre_invalid_by_col = pre_quality_report.get("invalid_formats", {}).get("columns", {})
-        invalid_by_column = {}
-        for pos, col in enumerate(dataframe.columns):
-            col_key = f"{col} (column {pos + 1})"
-            col_data = dataframe.iloc[:, pos]
-            exp_type = inferred_types[col_key]
-            if col_key in modified_columns:
-                err_cnt = detect_column_format_errors(col_data, exp_type, column_name=col)
-                if err_cnt > 0:
-                    invalid_by_column[col_key] = int(err_cnt)
-            else:
-                if col_key in pre_invalid_by_col:
-                    invalid_by_column[col_key] = pre_invalid_by_col[col_key]
-
-        invalid_formats = {
-            "total": sum(invalid_by_column.values()),
-            "columns": invalid_by_column,
-            "column_types": inferred_types
-        }
-        timing_details["invalid_formats_detection"] = time.perf_counter() - t0
-
-    else:
-        # فحص كامل من الصفر
-        t0 = time.perf_counter()
-        missing_values_result = detect_missing_values(dataframe)
-        missing_values = missing_values_result["total"]
-        missing_values_by_column = missing_values_result["columns"]
-        missing_percentage_result = calculate_missing_percentage(dataframe)
-        timing_details["missing_values_eval"] = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        inferred_types = infer_dataset_column_types(dataframe)
-        timing_details["column_types_inference"] = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        invalid_formats = detect_invalid_column_formats(dataframe, inferred_types=inferred_types)
-        timing_details["invalid_formats_detection"] = time.perf_counter() - t0
-
-    # إضافة Missing Data إلى مشاكل الـ Dataset
     if missing_values > 0:
         validation_issues["missing_values"] = {
             "total": missing_values,
@@ -229,10 +172,15 @@ def inspect_dataset_dataframe(dataframe, pre_quality_report=None, modified_colum
     missing_value_recommendations = recommend_missing_value_strategy(
         dataframe,
         column_categories=column_categories,
-        inferred_types=inferred_types
+        inferred_types=inferred_types,
+        missing_values=missing_values_result,
     )
     timing_details["recommend_missing_value_strategy"] = time.perf_counter() - t0
 
+    blocked_columns = analysis_blocked_columns(dataframe, [
+        column for position, column in enumerate(dataframe.columns)
+        if inferred_types[f"{column} (column {position + 1})"] == "numeric"
+    ])
     report = {
         "message": "Dataset read successfully",
         "rows": len(dataframe),
@@ -241,9 +189,18 @@ def inspect_dataset_dataframe(dataframe, pre_quality_report=None, modified_colum
         "missing_values": missing_values,
         "missing_values_by_column": missing_values_by_column,
         "missing_percentage": missing_percentage_result,
+        "issue_percentages": {
+            key: (missing_values_by_column.get(key, 0) + invalid_formats["columns"].get(key, 0)) * 100 / len(dataframe)
+            for key in inferred_types
+        },
         "invalid_formats": invalid_formats,
         "validation_issues": validation_issues,
-        "has_issues": bool(validation_issues),
+        "has_issues": bool(validation_issues or duplicate_rows_result["total"]),
+        "analysis_blocked_columns": blocked_columns,
+        "safe_currency_columns": [
+            column for position, column in enumerate(dataframe.columns)
+            if column in blocked_columns and can_remove_currency(dataframe.iloc[:, position])
+        ],
         "duplicate_analysis": duplicate_analysis,
         "duplicate_rows": duplicate_rows_result,
         "data_types": data_types,
@@ -352,6 +309,8 @@ def upload_dataset():
     db.session.add(new_dataset)
     db.session.commit()
 
+    report["dataset_revision"] = dataset_revision(file_path)
+    remember_inspection(file_path, report)
     return {
         **report,
         "message": "Dataset uploaded successfully",
@@ -576,7 +535,8 @@ def standardize_dates(dataset_id):
         # توحيد تنسيقات التواريخ
         standardized_data = standardize_date_formats(
             dataframe,
-            date_columns
+            date_columns,
+            {column: "iso" for column in date_columns},
         )
 
         # حفظ البيانات الموحدة في ملف جديد
@@ -648,7 +608,9 @@ def standardize_formats(dataset_id):
 
         # 2. توحيد تنسيقات الأرقام وتحويل الكلمات الرقمية (مثل twenty-eight إلى 28)
         if numeric_columns:
-            cleaned_data = standardize_numeric_formats(cleaned_data, numeric_columns, format_decisions)
+            cleaned_data = standardize_numeric_formats(
+                cleaned_data, numeric_columns, format_decisions
+            )
 
         # 3. توحيد تنسيقات الأعمدة المعرفة (Identifiers مثل أرقام الهواتف أو الهويات)
         if identifier_columns:
@@ -661,7 +623,7 @@ def standardize_formats(dataset_id):
             f"{uuid.uuid4()}{file_extension}"
         )
 
-        save_cleaned_dataset(cleaned_data, new_file_path)
+        save_cleaned_dataset(cleaned_data, new_file_path, numeric_columns, format_decisions)
 
         # تحديث مسار الملف في قاعدة البيانات
         old_file_path = dataset.file_path
@@ -676,6 +638,8 @@ def standardize_formats(dataset_id):
             "message": "Formats standardized successfully."
         }, 200
 
+    except CleaningValidationError as error:
+        return {"error": str(error)}, 400
     except Exception as error:
         db.session.rollback()
 
@@ -909,9 +873,8 @@ def preview_dataset(dataset_id):
 
     # قراءة البيانات من الملف المحفوظ
     t_read_start = time.perf_counter()
-    dataframe = read_saved_dataset(
-        dataset.file_path
-    )
+    file_path = dataset.file_path
+    dataframe = read_saved_dataset(file_path)
     t_read = time.perf_counter() - t_read_start
 
     # التحقق من إمكانية قراءة الملف
@@ -922,17 +885,24 @@ def preview_dataset(dataset_id):
 
     # اكتشاف الصفوف المكررة
     t_dup_start = time.perf_counter()
-    duplicate_rows = detect_duplicate_rows(dataframe)
+    report = saved_inspection(file_path)
+    duplicate_rows = report["duplicate_rows"] if report else detect_duplicate_rows(dataframe)
     t_dup = time.perf_counter() - t_dup_start
 
     # حساب القيم المفقودة بعد التنظيف
     t_miss_start = time.perf_counter()
-    missing_values = detect_missing_values(dataframe)
+    missing_values = (
+        {"total": report["missing_values"], "columns": report["missing_values_by_column"]}
+        if report else detect_missing_values(dataframe)
+    )
+    invalid_formats = report["invalid_formats"] if report else detect_invalid_column_formats(dataframe)
     t_miss = time.perf_counter() - t_miss_start
 
     # تحويل القيم المفقودة إلى None لتكون صالحة في JSON
     t_dict_start = time.perf_counter()
-    dataframe = dataframe.astype(object).where(
+    dataframe = dataframe.astype(object)
+    dataframe = dataframe.mask(dataframe == float("inf"), "inf").mask(dataframe == -float("inf"), "-inf")
+    dataframe = dataframe.where(
         dataframe.notna(),
         None
     )
@@ -957,6 +927,8 @@ def preview_dataset(dataset_id):
     return {
         "dataset_id": dataset.id,
         "file_name": dataset.file_name,
+        "dataset_revision": dataset_revision(file_path),
+        "invalid_formats": invalid_formats,
         "columns": dataframe.columns.tolist(),
         "rows": rows,
         "total_rows": len(dataframe),
@@ -1034,6 +1006,8 @@ def get_dataset_quick_examples(dataset_id):
         quick_examples, error = generate_ai_quick_examples(
             dataset.file_path
         )
+        if error:
+            return {"error": "Quick Examples could not be prepared."}, 503
 
         t_ex = time.perf_counter() - t_ex_start
         print(f"[CONCURRENT TIMING] Background AI Quick Examples: {t_ex:.4f}s ({t_ex*1000:.1f}ms)", flush=True)
@@ -1044,14 +1018,8 @@ def get_dataset_quick_examples(dataset_id):
         }, 200
 
     except Exception as error:
-        print(f"[Quick Examples Route] Error: {error}. Activating rule-based fallback.")
-        fallback = generate_fallback_quick_examples(file_path=dataset.file_path)
-        t_ex = time.perf_counter() - t_ex_start
-        print(f"[CONCURRENT TIMING] Background AI Quick Examples (Fallback): {t_ex:.4f}s ({t_ex*1000:.1f}ms)", flush=True)
-        return {
-            "dataset_id": dataset.id,
-            "quick_examples": fallback or []
-        }, 200
+        current_app.logger.exception("Quick Examples could not be prepared")
+        return {"error": "Quick Examples could not be prepared."}, 503
 
 # استقبال الأعمدة التي اختارها المستخدم والتحقق منها
 @dataset_bp.route(
@@ -1102,21 +1070,18 @@ def select_dataset_columns(dataset_id):
         }, 400
 
     # قراءة Dataset المحفوظ
-    dataframe = read_saved_dataset(
-        dataset.file_path
-    )
-
-    # التحقق من إمكانية قراءة Dataset
-    if dataframe is None:
-        return {
-            "error": "Could not read dataset."
-        }, 400
-
-    # التحقق من صحة الأعمدة المختارة
-    validation_result = validate_selected_columns(
-        dataframe,
-        selected_columns
-    )
+    report = saved_inspection(dataset.file_path)
+    if report is not None:
+        invalid = [
+            column for column in selected_columns
+            if column not in report["column_names"] or column in report["analysis_blocked_columns"]
+        ]
+        validation_result = {"is_valid": not invalid, "invalid_columns": invalid}
+    else:
+        dataframe = read_saved_dataset(dataset.file_path)
+        if dataframe is None:
+            return {"error": "Could not read dataset."}, 400
+        validation_result = validate_selected_columns(dataframe, selected_columns)
 
     # إذا كان هناك عمود غير موجود
     if not validation_result["is_valid"]:
@@ -1152,6 +1117,7 @@ def detect_dataset_duplicate_rows(dataset_id):
 
         return {
             "dataset_id": dataset_id,
+            "dataset_revision": dataset_revision(dataset.file_path),
             "duplicate_rows": result
         }, 200
 
@@ -1162,246 +1128,159 @@ def detect_dataset_duplicate_rows(dataset_id):
 @dataset_bp.route("/dataset/<int:dataset_id>/purge-duplicates", methods=["POST"])
 @jwt_required()
 def purge_dataset_duplicates(dataset_id):
-
-    user_id = int(get_jwt_identity())
-    dataset = get_dataset_for_user(dataset_id, user_id)
-
-    if not dataset:
-        return {"error": "Dataset not found."}, 404
-
-    new_file_path = None
-
-    try:
-        dataframe = read_saved_dataset(dataset.file_path)
-
-        if dataframe is None:
-            return {"error": "Unable to read dataset."}, 400
-
-        data = request.get_json() or {}
-        duplicate_rows = data.get("duplicate_rows", [])
-
-        # حذف الصفوف المكررة
-        cleaned_data = remove_duplicate_rows(dataframe, duplicate_rows)
-
-        file_extension = os.path.splitext(dataset.file_path)[1]
-        new_file_path = os.path.join(
-            os.path.dirname(dataset.file_path),
-            f"{uuid.uuid4()}{file_extension}"
-        )
-
-        save_cleaned_dataset(cleaned_data, new_file_path)
-
-        old_file_path = dataset.file_path
-        dataset.file_path = new_file_path
-        db.session.commit()
-
-        if os.path.exists(old_file_path):
-            os.remove(old_file_path)
-
-        return {
-            "dataset_id": dataset_id,
-            "message": "Duplicate rows purged successfully."
-        }, 200
-
-    except Exception as error:
-        db.session.rollback()
-
-        if new_file_path and os.path.exists(new_file_path):
-            os.remove(new_file_path)
-
-        return {"error": str(error)}, 500
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("duplicate_rows"), list) or not data["duplicate_rows"]:
+        return {"error": "Select the duplicate rows to remove."}, 400
+    return clean_dataset_request(dataset_id, {
+        "duplicate_rows": data["duplicate_rows"],
+        "dataset_revision": data.get("dataset_revision"),
+    })
 
 
-# تطبيق جميع عمليات التنظيف المحددة (التنسيقات، القيم المفقودة، الصفوف المكررة) في طلب واحد وبشكل ذري
 @dataset_bp.route("/dataset/<int:dataset_id>/apply-cleaning", methods=["POST"])
 @jwt_required()
 def apply_combined_cleaning(dataset_id):
-    t_start_total = time.perf_counter()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {"error": "Cleaning request must be an object."}, 400
+    return clean_dataset_request(dataset_id, data)
 
+
+def cleaning_counts(original, cleaned, removed_rows):
+    counts = {}
+    for position, column in enumerate(original.columns):
+        before = original.iloc[:, position]
+        after = cleaned.iloc[:, position]
+        if before.equals(after):
+            continue
+        before_missing = before.map(is_missing_value)
+        after_missing = after.map(is_missing_value)
+        changed = before.astype(str) != after.astype(str)
+        counts[f"{column} (column {position + 1})"] = {
+            "filled": int((before_missing & ~after_missing).sum()),
+            "format_changed": int((changed & ~before_missing).sum()),
+        }
+    return {"columns": counts, "duplicates_removed": removed_rows}
+
+
+def clean_dataset_request(dataset_id, data):
     user_id = int(get_jwt_identity())
-    dataset = get_dataset_for_user(dataset_id, user_id)
-
+    dataset = get_dataset_for_user(dataset_id, user_id, lock=True)
     if not dataset:
         return {"error": "Dataset not found."}, 404
-
-    # 1. Dataset loading
-    t_load_start = time.perf_counter()
-    dataframe = read_saved_dataset(dataset.file_path)
-    t_load = time.perf_counter() - t_load_start
-
+    old_file_path = dataset.file_path
+    dataframe = read_saved_dataset(old_file_path)
     if dataframe is None:
         return {"error": "Unable to read dataset."}, 400
 
-    data = request.get_json() or {}
-
-    # استخراج إعدادات التنسيق
     formats_cfg = data.get("formats") if isinstance(data.get("formats"), dict) else data
     date_columns = formats_cfg.get("date_columns") or []
     numeric_columns = formats_cfg.get("numeric_columns") or []
     identifier_columns = formats_cfg.get("identifier_columns") or []
     format_decisions = formats_cfg.get("format_decisions") or {}
+    if not isinstance(format_decisions, dict) or any(
+        not isinstance(columns, list) or any(not isinstance(column, str) for column in columns)
+        for columns in (date_columns, numeric_columns, identifier_columns)
+    ):
+        return {"error": "Format decisions must be an object and format columns must be lists of column names."}, 400
 
     # استخراج إعدادات القيم المفقودة
     missing_cfg = data.get("missing") if isinstance(data.get("missing"), dict) else data
-    strategies = missing_cfg.get("strategies") or {}
-    custom_values = missing_cfg.get("custom_values") or {}
+    strategies = missing_cfg.get("strategies", {})
+    custom_values = missing_cfg.get("custom_values", {})
+    if not isinstance(strategies, dict) or not isinstance(custom_values, dict):
+        return {"error": "Cleaning strategies and custom values must be objects."}, 400
 
     # استخراج إعدادات الصفوف المكررة
     duplicates_cfg = data.get("duplicates") if isinstance(data.get("duplicates"), dict) else data
-    duplicate_rows = duplicates_cfg.get("duplicate_rows") or []
-
-    # استخراج تقرير الجودة المسبق إن وجد لإعادة استخدامه للأعمدة غير المعدلة
-    pre_quality_report = data.get("quality_report") or data.get("pre_quality_report")
-
+    duplicate_rows = duplicates_cfg.get("duplicate_rows", [])
     new_file_path = None
+    file_committed = False
 
     try:
-        cleaned_data = dataframe.copy()
+        retained = selected_duplicate_rows(
+            dataframe, duplicate_rows, duplicates_cfg.get("dataset_revision", data.get("dataset_revision")), old_file_path
+        )
+        before_report = saved_inspection(old_file_path)
+        before_duplicates = before_report["duplicate_rows"] if before_report else detect_duplicate_rows(dataframe)
+        original_copies = {row["row"] - 1: row["original_row"] - 1
+                           for row in before_duplicates["duplicate_rows"]}
+        cleaned_data = retained
 
-        # بناء قائمة كاملة بالأعمدة المتأثرة بالتعديل لتحديثها واستنتاج أنواعها من الصفر
-        col_names = [f"{c} (column {i + 1})" for i, c in enumerate(cleaned_data.columns)]
-        raw_cols = list(cleaned_data.columns)
-
-        def normalize_col_key(k):
-            if k in col_names:
-                return k
-            if k in raw_cols:
-                return col_names[raw_cols.index(k)]
-            return k
-
-        modified_cols = set()
-        for c in (date_columns or []):
-            modified_cols.add(normalize_col_key(c))
-        for c in (numeric_columns or []):
-            modified_cols.add(normalize_col_key(c))
-        for c in (identifier_columns or []):
-            modified_cols.add(normalize_col_key(c))
-        if strategies and isinstance(strategies, dict):
-            for c in strategies.keys():
-                modified_cols.add(normalize_col_key(c))
-
-        # 2. توحيد التنسيقات (التواريخ، الأرقام، المعرفات)
-        t_fmt_start = time.perf_counter()
         if date_columns:
             cleaned_data = standardize_date_formats(cleaned_data, date_columns, format_decisions)
 
         if numeric_columns:
-            cleaned_data = standardize_numeric_formats(cleaned_data, numeric_columns, format_decisions)
+            cleaned_data = standardize_numeric_formats(
+                cleaned_data, numeric_columns, format_decisions
+            )
 
         if identifier_columns:
             cleaned_data = standardize_identifier_formats(cleaned_data, identifier_columns, format_decisions)
-        t_fmt = time.perf_counter() - t_fmt_start
-
-        # 3. معالجة القيم المفقودة
-        t_missing_start = time.perf_counter()
         if strategies and isinstance(strategies, dict):
             cleaned_data = apply_missing_value_strategies(
                 cleaned_data,
                 strategies,
-                custom_values=custom_values
+                custom_values=custom_values,
+                numeric_columns=numeric_columns,
+                format_decisions=format_decisions,
+                original_data=retained,
             )
-        t_missing = time.perf_counter() - t_missing_start
-
-        # 4. حذف الصفوف المكررة
-        t_dup_start = time.perf_counter()
-        if duplicate_rows and isinstance(duplicate_rows, list):
-            cleaned_data = remove_duplicate_rows(cleaned_data, duplicate_rows)
-        t_dup = time.perf_counter() - t_dup_start
-
-        # 5. فحص جودة البيانات المنظفة قبل الحفظ لإرجاع ملخص الجودة المحدث
-        t_reval_start = time.perf_counter()
-        reval_timing_details = {}
-        quality_report, validation_issues = inspect_dataset_dataframe(
-            cleaned_data,
-            pre_quality_report=pre_quality_report,
-            modified_columns=modified_cols if pre_quality_report else None,
-            timing_details=reval_timing_details
-        )
-        t_dup_detect_start = time.perf_counter()
-        duplicate_rows_report = detect_duplicate_rows(cleaned_data)
-        t_dup_detect = time.perf_counter() - t_dup_detect_start
-        reval_timing_details["duplicate_rows_detect"] = t_dup_detect
-        if quality_report is not None:
-            quality_report["duplicate_rows"] = duplicate_rows_report
-        t_reval = time.perf_counter() - t_reval_start
-
-        # 6. حفظ البيانات في ملف جديد (File saving)
-        t_save_start = time.perf_counter()
-        old_file_path = dataset.file_path
         file_extension = os.path.splitext(old_file_path)[1]
+        if file_extension.lower() == ".xls":
+            file_extension = ".xlsx"
         new_file_path = os.path.join(
             os.path.dirname(old_file_path),
             f"{uuid.uuid4()}{file_extension}"
         )
 
-        save_cleaned_dataset(cleaned_data, new_file_path)
-        t_save = time.perf_counter() - t_save_start
+        save_cleaned_dataset(cleaned_data, new_file_path, numeric_columns, format_decisions)
+        saved_data = read_saved_dataset(new_file_path)
+        if saved_data is None:
+            raise OSError("The cleaned dataset could not be read back.")
+        quality_report, _ = inspect_dataset_dataframe(saved_data)
+        if quality_report is None:
+            raise CleaningValidationError("Cleaning produced an invalid dataset.")
+        for copy in quality_report["duplicate_rows"]["duplicate_rows"]:
+            row = retained.index[copy["row"] - 1]
+            original = retained.index[copy["original_row"] - 1]
+            copy["newly_created"] = bool(original_copies.get(row) != original)
+        quality_report["dataset_revision"] = dataset_revision(new_file_path)
+        quality_report["cleaning_counts"] = cleaning_counts(retained, cleaned_data, len(dataframe) - len(retained))
 
-        # 7. تحديث قاعدة البيانات (Database updates)
-        t_db_start = time.perf_counter()
         dataset.file_path = new_file_path
         db.session.commit()
+        file_committed = True
+        remember_inspection(new_file_path, quality_report)
 
         # إزالة الملف القديم بعد نجاح الحفظ والـ commit فقط
-        if os.path.exists(old_file_path):
+        try:
             os.remove(old_file_path)
-        t_db = time.perf_counter() - t_db_start
-
-        # 8. تجهيز الاستجابة وتحويلها إلى JSON (Response preparation)
-        t_prep_start = time.perf_counter()
-        response_payload = {
+        except FileNotFoundError:
+            pass
+        except OSError:
+            current_app.logger.warning("Could not delete previous dataset file %s", old_file_path, exc_info=True)
+        return jsonify({
+            **quality_report,
             "dataset_id": dataset_id,
-            "message": "Dataset cleaned and saved successfully.",
-            "rows": len(cleaned_data),
-            "columns": len(cleaned_data.columns),
-            "quality_report": quality_report or {},
-        }
-        if quality_report:
-            response_payload.update(quality_report)
-        response_json = jsonify(response_payload)
-        t_prep = time.perf_counter() - t_prep_start
+            "message": "Cleaning applied.",
+            "quality_report": quality_report,
+        })
 
-        # 9. وقت التنفيذ الكلي (Total execution time)
-        t_total = time.perf_counter() - t_start_total
-
-        timing_output = (
-            "\n" + "=" * 65 + "\n"
-            f"[APPLY CHANGES TIMING - BACKEND] Dataset ID: {dataset_id}\n"
-            + "-" * 65 + "\n"
-            f"  • Dataset loading:            {t_load * 1000:8.2f} ms  ({t_load:.4f} s)\n"
-            f"  • Format correction:          {t_fmt * 1000:8.2f} ms  ({t_fmt:.4f} s)\n"
-            f"  • Missing value handling:      {t_missing * 1000:8.2f} ms  ({t_missing:.4f} s)\n"
-            f"  • Duplicate removal:           {t_dup * 1000:8.2f} ms  ({t_dup:.4f} s)\n"
-            f"  • Data quality revalidation:   {t_reval * 1000:8.2f} ms  ({t_reval:.4f} s)\n"
-            f"      [Revalidation Sub-stages Breakdown] (Cached Reuse: {reval_timing_details.get('used_reusable_cache', False)})\n"
-            f"      - Duplicate columns check:       {reval_timing_details.get('duplicate_columns_check', 0)*1000:8.2f} ms\n"
-            f"      - Invalid col names check:       {reval_timing_details.get('invalid_column_names_check', 0)*1000:8.2f} ms\n"
-            f"      - Validate data format:          {reval_timing_details.get('validate_data_format', 0)*1000:8.2f} ms\n"
-            f"      - Missing values eval:           {reval_timing_details.get('missing_values_eval', 0)*1000:8.2f} ms\n"
-            f"      - Column types inference:        {reval_timing_details.get('column_types_inference', 0)*1000:8.2f} ms\n"
-            f"      - Invalid formats detection:     {reval_timing_details.get('invalid_formats_detection', 0)*1000:8.2f} ms\n"
-            f"      - Get column data types:         {reval_timing_details.get('get_column_data_types', 0)*1000:8.2f} ms\n"
-            f"      - Classify columns:              {reval_timing_details.get('classify_columns', 0)*1000:8.2f} ms\n"
-            f"      - Recommend missing strategy:    {reval_timing_details.get('recommend_missing_value_strategy', 0)*1000:8.2f} ms\n"
-            f"      - Detect duplicate rows:         {reval_timing_details.get('duplicate_rows_detect', 0)*1000:8.2f} ms\n"
-            f"  • File saving:                {t_save * 1000:8.2f} ms  ({t_save:.4f} s)\n"
-            f"  • Database updates:           {t_db * 1000:8.2f} ms  ({t_db:.4f} s)\n"
-            f"  • Response preparation:       {t_prep * 1000:8.2f} ms  ({t_prep:.4f} s)\n"
-            + "-" * 65 + "\n"
-            f"  -> Total execution time:       {t_total * 1000:8.2f} ms  ({t_total:.4f} s)\n"
-            + "=" * 65 + "\n"
-        )
-        print(timing_output, flush=True)
-        sys.stderr.write(timing_output)
-        sys.stderr.flush()
-
-        return response_json, 200
-
-    except Exception as error:
-        db.session.rollback()
-
-        # التأكد من عدم ترك ملفات جزئية أو تالفة
-        if new_file_path and os.path.exists(new_file_path):
+    except CleaningValidationError as error:
+        if new_file_path and os.path.isfile(new_file_path):
             os.remove(new_file_path)
+        return {"error": str(error)}, 400
+    except Exception as error:
+        if not file_committed:
+            db.session.rollback()
+            if new_file_path:
+                dataset.file_path = old_file_path
+                try:
+                    os.remove(new_file_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    current_app.logger.warning("Could not delete failed dataset file %s", new_file_path, exc_info=True)
 
         return {"error": str(error)}, 500
