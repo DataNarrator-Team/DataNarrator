@@ -37,7 +37,7 @@ npm test                 # frontend unit tests
 
 Backend tests: `cd backend && python -m pytest tests -q`
 
-A demo dataset and a step-by-step demonstration guide are in `demo/` ([English](demo/DEMO_GUIDE_EN.md), [Arabic](demo/DEMO_GUIDE_AR.md)).
+A demo dataset and a step-by-step demonstration guide are in `demo/`: an illustrated guide with real screenshots (open `demo/guide/index.html` in a browser), plus text versions in [English](demo/DEMO_GUIDE_EN.md) and [Arabic](demo/DEMO_GUIDE_AR.md).
 
 If the backend runs somewhere else, start the frontend with
 `BACKEND_URL=http://host:port npm run dev`.
