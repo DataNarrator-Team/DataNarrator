@@ -191,7 +191,7 @@ Data cleaning is governed by `backend/services/dataset_service.py` with correspo
 ### 3.1 Missing Value Detection
 - **Case-Insensitive Tokens**:
   Values matching any of the following tokens (trimmed, case-insensitive) are recognized as missing:
-  `["na", "n/a", "none", "null", "missing", "?", "-", "", "nan"]` along with `pd.isna()`, `np.nan`, and empty whitespace.
+  `["", "null", "none", "na", "n/a", "nan", "-", "--", "unknown", "error"]` along with `pd.isna()`, `np.nan`, and empty whitespace (`MISSING_VALUES` in `dataset_service.py`; the same list as `FINAL_RELEASE.md`). `?` and `missing` are not treated as missing values.
 - **Normalization**:
   `normalize_missing_values(dataframe)` replaces all corrupt tokens with uniform `np.nan` using vectorized Pandas operations before inspection or calculations.
 

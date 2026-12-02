@@ -50,6 +50,13 @@ import {
 import { settingsApi } from "@/lib/api"
 import { AppFooter } from "@/components/app-footer"
 
+// Initials shown when no profile photo is uploaded (e.g. "Sara Ahmed" -> "SA")
+function getInitials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean)
+  const letters = words.slice(0, 2).map((word) => word.charAt(0).toUpperCase()).join("")
+  return letters || "U"
+}
+
 export function SettingsWorkspace() {
   const router = useRouter()
   const { isLoggedIn, isLoading } = useAuth()
@@ -67,13 +74,13 @@ function AccountSettings() {
   const { profile, updateProfile } = useAuth()
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const [displayName, setDisplayName] = useState(profile?.displayName || "Shahad Saif")
+  const [displayName, setDisplayName] = useState(profile?.displayName || "")
   const [nameError, setNameError] = useState("")
   const [nameNonEnglishWarn, setNameNonEnglishWarn] = useState(false)
-  const [username, setUsername] = useState(profile?.username || "shahad_saif")
+  const [username, setUsername] = useState(profile?.username || "")
   const [usernameError, setUsernameError] = useState("")
   const [usernameNonEnglishWarn, setUsernameNonEnglishWarn] = useState(false)
-  const [email, setEmail] = useState(profile?.email || "shahad.saif@example.com")
+  const [email, setEmail] = useState(profile?.email || "")
   const [emailError, setEmailError] = useState("")
   const [emailNonEnglishWarn, setEmailNonEnglishWarn] = useState(false)
   const [profileSaved, setProfileSaved] = useState(false)
@@ -272,8 +279,8 @@ function AccountSettings() {
       setPasswordFeedback("Please provide your current password")
       return
     }
-    if (newPassword.length < 8) {
-      setPasswordFeedback("New password must be at least 8 characters long")
+    if (newPassword.length < 6) {
+      setPasswordFeedback("New password must be at least 6 characters long")
       return
     }
     if (newPassword !== confirmPassword) {
@@ -405,7 +412,7 @@ function AccountSettings() {
                     />
                   ) : (
                     <div className="flex size-24 items-center justify-center rounded-full bg-gradient-to-tr from-[#4a7ff7] to-[#82a6fc] text-2xl font-extrabold text-white shadow-md border-4 border-white dark:border-zinc-800">
-                      SM
+                      {getInitials(displayName)}
                     </div>
                   )}
                 </div>
@@ -455,7 +462,7 @@ function AccountSettings() {
                           if (nameError) setNameError("")
                         }
                       }}
-                      placeholder="e.g. Shahad Saif"
+                      placeholder="e.g. Sara Ahmed"
                       className={`w-full rounded-xl border pl-10 pr-3.5 py-2.5 text-xs font-medium text-slate-800 dark:text-zinc-100 transition focus:outline-none focus:ring-2 ${
                         nameError || nameNonEnglishWarn
                           ? "border-rose-400 focus:border-rose-500 focus:ring-rose-200 bg-rose-50/20"
@@ -500,7 +507,7 @@ function AccountSettings() {
                           if (usernameError) setUsernameError("")
                         }
                       }}
-                      placeholder="e.g. shahad_saif"
+                      placeholder="e.g. sara_ahmed"
                       className={`w-full rounded-xl border pl-10 pr-3.5 py-2.5 text-xs font-medium text-slate-800 dark:text-zinc-100 transition focus:outline-none focus:ring-2 ${
                         usernameError || usernameNonEnglishWarn
                           ? "border-rose-400 focus:border-rose-500 focus:ring-rose-200 bg-rose-50/20"
@@ -669,7 +676,7 @@ function AccountSettings() {
                           setNewPassword(val)
                         }
                       }}
-                      placeholder="At least 8 characters"
+                      placeholder="At least 6 characters"
                       className={`w-full rounded-xl border px-3.5 py-2.5 pr-10 text-xs font-medium text-slate-800 dark:text-zinc-100 transition focus:outline-none focus:ring-2 ${
                         newPasswordWarn
                           ? "border-rose-400 focus:border-rose-500 focus:ring-rose-200 bg-rose-50/20"
@@ -908,6 +915,14 @@ function AccountSettings() {
                   {/* 1. Warm Signature (Royal Blue & Sunset Orange) */}
                   <div
                     onClick={() => handleSelectPalette("warm")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("warm")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "warm"
                         ? "border-blue-600 bg-blue-50/40 dark:bg-blue-950/40 ring-2 ring-blue-500/25 shadow-xs"
@@ -931,6 +946,14 @@ function AccountSettings() {
                   {/* 2. Emerald Forest & Golden Amber */}
                   <div
                     onClick={() => handleSelectPalette("emerald")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("emerald")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "emerald" || palettePreset === "accessible"
                         ? "border-emerald-600 bg-emerald-50/40 dark:bg-emerald-950/40 ring-2 ring-emerald-500/25 shadow-xs"
@@ -956,6 +979,14 @@ function AccountSettings() {
                   {/* 3. Amethyst Violet & Neon Fuchsia */}
                   <div
                     onClick={() => handleSelectPalette("purple")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("purple")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "purple"
                         ? "border-purple-600 bg-purple-50/40 dark:bg-purple-950/40 ring-2 ring-purple-500/25 shadow-xs"
@@ -979,6 +1010,14 @@ function AccountSettings() {
                   {/* 4. Cyber Teal & Coral Crimson */}
                   <div
                     onClick={() => handleSelectPalette("cool")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("cool")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "cool"
                         ? "border-teal-600 bg-teal-50/40 dark:bg-teal-950/40 ring-2 ring-teal-500/25 shadow-xs"

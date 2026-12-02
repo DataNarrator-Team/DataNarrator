@@ -14,7 +14,9 @@ Create a `.env` file in the project root (see `.env.example`):
 ```
 JWT_SECRET_KEY=change-me
 DATABASE_URL=postgresql://user:password@host:5432/database
-GEMINI_API_KEY=your-gemini-key
+GEMINI_API_KEY=your-gemini-key      # optional: without it, local fallback results are used
+JWT_ACCESS_TOKEN_HOURS=8           # optional: login lifetime (default 8 hours)
+FLASK_DEBUG=0                      # optional: 1 enables the debugger (development only)
 ```
 
 ```bash
@@ -30,7 +32,12 @@ python create_admin.py   # optional: create an admin account
 cd frontend
 npm install
 npm run dev              # http://localhost:3000
+npm test                 # frontend unit tests
 ```
+
+Backend tests: `cd backend && python -m pytest tests -q`
+
+A demo dataset and a step-by-step demonstration guide are in `demo/`: an illustrated guide with real screenshots (open `demo/guide/index.html` in a browser), plus text versions in [English](demo/DEMO_GUIDE_EN.md) and [Arabic](demo/DEMO_GUIDE_AR.md).
 
 If the backend runs somewhere else, start the frontend with
 `BACKEND_URL=http://host:port npm run dev`.
@@ -41,8 +48,8 @@ If the backend runs somewhere else, start the frontend with
 | --- | --- |
 | Log in / Sign up | `POST /login`, `POST /register`, `GET /settings/profile` |
 | Upload & quality report | `POST /dataset/test-upload`, `POST /dataset/upload`, `GET /dataset/<id>/preview`, `GET /dataset/<id>/ai-recommend-columns` |
-| Data cleaning | `POST /dataset/<id>/clean-missing` |
-| Column selection | `POST /dataset/<id>/select-columns`, `POST /analysis/recommend` |
+| Data cleaning | `POST /dataset/<id>/apply-cleaning` |
+| Column selection | `POST /dataset/<id>/select-columns`, `POST /analysis/ai-recommend` |
 | Dashboard | `POST /analysis/execute`, `POST /analysis/visualization` |
 | Export PDF / PNG | `POST /analysis/export/pdf`, `POST /analysis/export/png` |
 | Settings | `/settings/profile`, `/settings/profile/photo`, `/settings/password`, `/settings/preferences/*`, `/settings/logout`, `/settings/account` |

@@ -1,5 +1,6 @@
 
 import os
+from datetime import timedelta
 from dotenv import load_dotenv
 from sqlalchemy import text
 
@@ -24,10 +25,20 @@ load_dotenv(
     os.path.join(os.path.dirname(__file__), "..", ".env")
 )
 
+# التأكد من وجود الإعدادات المطلوبة قبل التشغيل (رسالة واضحة بدل خطأ غامض لاحقًا)
+if not os.getenv("JWT_SECRET_KEY") or not os.getenv("DATABASE_URL"):
+    raise RuntimeError(
+        "Set JWT_SECRET_KEY and DATABASE_URL in the .env file (see .env.example)."
+    )
+
 app = Flask(__name__)
 
 # إعداد JWT
 app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY")
+
+# مدة صلاحية تسجيل الدخول بالساعات (افتراضيًا 8 ساعات بدل 15 دقيقة الافتراضية في المكتبة)
+token_hours = float(os.getenv("JWT_ACCESS_TOKEN_HOURS", "8"))
+app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=token_hours)
 
 jwt = JWTManager(app)
 print("JWT is ready")
@@ -64,4 +75,5 @@ with app.app_context():
 print(app.url_map)
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    # وضع التصحيح (debug) يعمل فقط عند ضبط FLASK_DEBUG=1 أثناء التطوير
+    app.run(debug=os.getenv("FLASK_DEBUG") == "1")

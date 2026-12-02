@@ -194,6 +194,16 @@ function ColumnCard({
   return (
     <div
       onClick={onToggle}
+      // Keyboard support: the card works like a toggle button
+      role="button"
+      tabIndex={0}
+      aria-pressed={isSelected}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onToggle()
+        }
+      }}
       className={`flex items-start gap-2.5 rounded-xl p-2.5 border transition-all cursor-pointer select-none ${
         isSelected
           ? isAiPick

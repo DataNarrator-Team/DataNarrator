@@ -220,6 +220,17 @@ function AnalysisOptionCard({
   return (
     <div
       onClick={isCompat ? onSelect : undefined}
+      // Keyboard support: compatible cards work like a selectable button
+      role="button"
+      tabIndex={isCompat ? 0 : -1}
+      aria-pressed={isSelected}
+      aria-disabled={!isCompat}
+      onKeyDown={(event) => {
+        if (isCompat && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault()
+          onSelect()
+        }
+      }}
       className={`flex items-start justify-between rounded-2xl p-4 border transition-all select-none ${
         !isCompat
           ? "opacity-50 border-slate-200 dark:border-zinc-800/60 bg-slate-50/50 dark:bg-zinc-800/20 cursor-not-allowed"

@@ -606,6 +606,10 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
         ? "leave_missing"
         : recByColumn[columnName]?.recommended_strategy || (dataType === "numeric" ? "mean" : "mode"),
       percentage,
+      // Values still contain currency symbols or units (the backend blocks Mean for these)
+      hasCurrencyOrUnits: Boolean(inspect?.analysis_blocked_columns?.includes(columnName)),
+      // The backend confirmed one consistent currency that can be removed safely
+      canConvertCurrency: Boolean(inspect?.safe_currency_columns?.includes(columnName)),
       isExceededLimit: percentage !== undefined ? percentage > threshold : false,
       limitThreshold: threshold,
     }
@@ -628,6 +632,19 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       const count = sourceIssues.filter((value) => value === issue).length
       return count ? [`${count} ${issue}`] : []
     }).join(", ")
+    // The backend checks every row for numbers written as words (the preview may not include them)
+    const wordSample = inspect?.word_number_columns?.[columnName]
+    if (isNumeric && wordSample && !detectedFormats.some((format) => format.id === "convert_words")) {
+      detectedFormats = [
+        {
+          id: "convert_words",
+          label: "Convert Words to Numbers",
+          example: `${wordSample.original} → ${wordSample.number}`,
+          frequency: "Smart numeric conversion",
+        },
+        ...detectedFormats,
+      ]
+    }
     if (inspect?.analysis_blocked_columns?.includes(columnName)) {
       detectedFormats = inspect?.safe_currency_columns?.includes(columnName)
         ? [{ id: "clean_currency", label: "Clean Currency & Separators", example: "1250.50" }]

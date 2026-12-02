@@ -383,6 +383,16 @@ function ChartOptionCard({
   return (
     <div
       onClick={onSelect}
+      // Keyboard support: the card works like a selectable button
+      role="button"
+      tabIndex={0}
+      aria-pressed={isSelected}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onSelect()
+        }
+      }}
       className={`flex items-start justify-between rounded-2xl p-4.5 border transition-all cursor-pointer select-none ${
         isSelected
           ? chart.isAiPick

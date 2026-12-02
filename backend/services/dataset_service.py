@@ -599,6 +599,28 @@ def can_remove_currency(values):
     ))
 
 
+def find_word_number_samples(dataframe, inferred_types):
+    """Return one example for each numeric column that has numbers written as words.
+
+    Example result: {"quantity": {"original": "twelve", "number": 12}}
+    The Cleaning Studio uses it to offer "Convert Words to Numbers".
+    """
+    samples = {}
+    for position, column in enumerate(dataframe.columns):
+        column_data = dataframe.iloc[:, position]
+        if inferred_types.get(f"{column} (column {position + 1})") != "numeric":
+            continue
+        if pd.api.types.is_numeric_dtype(column_data):
+            continue
+        for value in column_data:
+            if isinstance(value, str) and not is_clean_numeric_format(value):
+                number = word_to_number(value)
+                if number is not None:
+                    samples[str(column)] = {"original": value.strip(), "number": number}
+                    break
+    return samples
+
+
 def is_numeric_candidate_value(val):
     """التحقق مما إذا كانت القيمة تمثل رقماً أو صيغة رقمية (مع عملات أو فواصل أو سالبة أو كلمات رقمية)"""
     if val is None or pd.isna(val) or is_missing_value(val):
@@ -1659,7 +1681,11 @@ def apply_missing_value_strategies(
 
         if strategy in ("mean", "median"):
             if has_labelled_measurements(observations):
-                raise CleaningValidationError(f"{column} still contains currency or units. Choose Leave Missing or clean the format first.")
+                raise CleaningValidationError(
+                    f"{column} still contains currency or units, so {strategy} cannot be calculated. "
+                    "Select Clean Currency & Separators in Wrong Format Errors if it is offered, "
+                    "or choose NaN to keep these cells missing."
+                )
             observations = observations[~observations.map(lambda value: isinstance(value, (bool, np.bool_)))]
             numbers = pd.to_numeric(observations, errors="coerce")
             valid_numbers = numbers[np.isfinite(numbers)]

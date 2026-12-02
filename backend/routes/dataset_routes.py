@@ -42,6 +42,7 @@ from services.dataset_service import (
     apply_missing_value_strategies,
     has_labelled_measurements,
     can_remove_currency,
+    find_word_number_samples,
     save_uploaded_file,
     get_dataset_for_user,
     read_saved_dataset,
@@ -233,6 +234,7 @@ def inspect_dataset_dataframe(dataframe, timing_details=None):
             column for position, column in enumerate(dataframe.columns)
             if column in blocked_columns and can_remove_currency(dataframe.iloc[:, position])
         ],
+        "word_number_columns": find_word_number_samples(dataframe, inferred_types),
         "duplicate_analysis": duplicate_analysis,
         "duplicate_rows": duplicate_rows_result,
         "data_types": data_types,
@@ -1003,11 +1005,17 @@ def recommend_dataset_columns(dataset_id):
         context
     )
 
-    # Get and validate AI recommendation
-    recommendation = get_validated_ai_column_recommendation(
-        prompt,
-        context["columns"]
-    )
+    # Get and validate AI recommendation (return a clear error instead of a crash)
+    try:
+        recommendation = get_validated_ai_column_recommendation(
+            prompt,
+            context["columns"]
+        )
+    except Exception as error:
+        print(f"[AI Column Recommendation] Gemini request failed: {error}")
+        return {
+            "error": "AI column recommendation is unavailable right now. Please select columns manually."
+        }, 503
 
     t_ai = time.perf_counter() - t_ai_start
     print(f"[CONCURRENT TIMING] Background AI Column Recommendation: {t_ai:.4f}s ({t_ai*1000:.1f}ms)", flush=True)

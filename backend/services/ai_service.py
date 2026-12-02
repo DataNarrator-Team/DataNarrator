@@ -4,7 +4,6 @@ import math
 import re
 import concurrent.futures
 
-from click import prompt
 import pandas as pd
 from dotenv import load_dotenv
 from google import genai
@@ -31,10 +30,21 @@ GEMINI_API_KEY = os.getenv(
 
 GEMINI_MODEL = "gemini-3.6-flash"
 
-# Initialize Gemini client
-client = genai.Client(
-    api_key=GEMINI_API_KEY
-)
+# Initialize Gemini client only when an API key is available.
+# Without a key the backend still starts, and the local fallback results are used.
+if GEMINI_API_KEY:
+    client = genai.Client(api_key=GEMINI_API_KEY)
+else:
+    client = None
+    print("[AI] GEMINI_API_KEY is not set. Local fallback results will be used.")
+
+
+# Return the Gemini client, or raise a clear error when it is not configured.
+# Every caller already catches errors and switches to its local fallback.
+def get_gemini_client():
+    if client is None:
+        raise RuntimeError("Gemini is not configured (GEMINI_API_KEY is missing).")
+    return client
 
 
 # Supported analysis types
@@ -144,7 +154,7 @@ def get_ai_column_recommendation(
     prompt
 ):
 
-    response = client.models.generate_content(
+    response = get_gemini_client().models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt
     )
@@ -384,7 +394,7 @@ def generate_content_with_deadline(prompt, timeout, config=None):
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         future = executor.submit(
-            client.models.generate_content, model=GEMINI_MODEL, contents=prompt, config=options
+            get_gemini_client().models.generate_content, model=GEMINI_MODEL, contents=prompt, config=options
         )
         return future.result(timeout=timeout)
     finally:
@@ -506,6 +516,26 @@ def validate_ai_quick_examples(result, dataframe, roles_by_column=None):
 
 
 # Rule-Based Fallback: Generate up to 3 Quick Examples dynamically from dataset columns
+# Words that mark a money or amount column (preferred as the main measure)
+MAIN_MEASURE_WORDS = ["spend", "revenue", "sales", "price", "amount", "total"]
+# Words that mark values that can be added up, so a "share of total" makes sense
+SUMMABLE_MEASURE_WORDS = ["spend", "revenue", "sales", "amount", "total", "cost",
+                          "profit", "quantity", "qty", "count", "units"]
+
+
+def choose_main_measure(numeric_cols):
+    """Prefer a money or amount column (for example total_spend) as the main measure."""
+    for column in reversed(numeric_cols):
+        if any(word in column.lower() for word in MAIN_MEASURE_WORDS):
+            return column
+    return numeric_cols[-1]
+
+
+def is_summable_measure(column):
+    """A share of the total only makes sense for values like sales or quantity, not ratings or days."""
+    return any(word in column.lower() for word in SUMMABLE_MEASURE_WORDS)
+
+
 def generate_fallback_quick_examples(file_path=None, dataframe=None, inferred_types=None, roles_by_column=None):
     """
     Generate up to 3 valid rule-based Quick Examples based on column types and available data.
@@ -572,10 +602,7 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None, inferred_ty
 
     # Rule 1: Numeric + Date -> Trend over time
     if numeric_cols and datetime_cols:
-        metric_col = next(
-            (c for c in reversed(numeric_cols) if any(k in c.lower() for k in ["spend", "revenue", "sales", "price", "amount", "total"])),
-            numeric_cols[-1]
-        )
+        metric_col = choose_main_measure(numeric_cols)
         date_col = datetime_cols[0]
         m_clean = metric_col.replace("_", " ").title()
         add_example(
@@ -586,7 +613,7 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None, inferred_ty
 
     # Rule 2: Numeric + Categorical -> Compare values across categories
     if numeric_cols and categorical_cols:
-        num = numeric_cols[-1]
+        num = choose_main_measure(numeric_cols)
         cat = categorical_cols[0]
         num_clean = num.replace("_", " ").title()
         cat_clean = cat.replace("_", " ").title()
@@ -595,12 +622,13 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None, inferred_ty
             hint=f"Compare {num_clean} across different {cat_clean} groups.",
             cols=[num, cat]
         )
-        add_example(
-            label=f"{cat_clean}'s Share of {num_clean}",
-            hint=f"See how much each {cat_clean} contributes to total {num_clean}.",
-            cols=[num, cat],
-            visualization_type="stacked_proportional_bar",
-        )
+        if is_summable_measure(num):
+            add_example(
+                label=f"{cat_clean}'s Share of {num_clean}",
+                hint=f"See how much each {cat_clean} contributes to total {num_clean}.",
+                cols=[num, cat],
+                visualization_type="stacked_proportional_bar",
+            )
 
     # Rule 3: Single Numeric -> Distribution
     if numeric_cols and len(examples) < 3:
@@ -1435,7 +1463,7 @@ def get_ai_visualization_recommendation(
 
     try:
 
-        response = client.models.generate_content(
+        response = get_gemini_client().models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt
         )
@@ -2305,7 +2333,7 @@ def get_ai_visualization_recommendation(
 
     try:
 
-        response = client.models.generate_content(
+        response = get_gemini_client().models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt
         )
