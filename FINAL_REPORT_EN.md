@@ -4,6 +4,7 @@
 - **Original branch:** `release-2026-12-02` is unchanged.
 - **Date:** 2026-12-02
 - **Arabic version:** `FINAL_REPORT_AR.md` (same content and detail)
+- **Demo:** `demo/` contains a demonstration dataset and a step-by-step guide (`DEMO_GUIDE_EN.md`, `DEMO_GUIDE_AR.md`).
 
 > Note about the branch name: the task asked for `team/release-2026-12-02`. That branch does not exist on GitHub. The branch `release-2026-12-02` points exactly to the requested commit `cc5ca8b`, so it was used as the source.
 
@@ -11,115 +12,177 @@
 
 ## 1. Executive summary and final system status
 
-DataNarrator was reviewed, fixed and tested end-to-end. Six confirmed problems were fixed with small, targeted changes. No feature was redesigned, no business rule was changed, and no database data was deleted.
+DataNarrator was reviewed, fixed and tested end-to-end. **All 21 confirmed issues were fixed**, using small, targeted changes. No feature was redesigned, no approved business rule was changed, and no database data was deleted.
 
-The most important fixes:
-
-1. **Data Cleaning Studio (`total_spend` problem).** Columns whose values still contain a currency (for example `SAR 120.50`) were defaulting to **Mean**, which the server always rejected. The studio now never defaults to Mean for these columns, hides Mean when the values cannot be converted safely, explains why, and blocks the Apply button with a clear message until the user's choice is valid.
-2. **Unapproved Median button removed** from the Missing Values options.
-3. **The backend could not be installed or started from a fresh setup.** `requirements.txt` had been emptied, and a newer SQLAlchemy version broke PostgreSQL connections. Both are fixed.
-4. **The backend crashed on start-up when `GEMINI_API_KEY` was missing.** It now starts normally and uses the existing local fallback results.
+**Most important fixes:**
+1. **Data Cleaning Studio, `total_spend` problem.** Columns with currency labels (`SAR 120.50`) defaulted to Mean, which the server always rejected. The studio now:
+   - picks a safe default;
+   - hides Mean when the values cannot be converted safely, and explains why;
+   - blocks Apply with a clear message until the user's choice is valid.
+2. **"Convert Words to Numbers" never appeared** in the studio, so values like `twelve` could not be fixed. It now appears whenever such values exist anywhere in the file.
+3. **Unapproved Median button removed.**
+4. **The backend could not be installed or started from a fresh setup** (empty `requirements.txt`, SQLAlchemy driver change, crash without a Gemini key). All three are fixed.
+5. **Production safety:**
+   - the debugger is off by default;
+   - the login lifetime is explicit (8 hours, configurable);
+   - missing settings give a clear startup error;
+   - the production build now type-checks the code.
+6. **Usability and accessibility:**
+   - the studio keeps your choices after a server error;
+   - cards work with the keyboard;
+   - the settings avatar shows the user's real initials, and a hard-coded personal name was removed;
+   - password rules are consistent;
+   - local Quick Examples are always meaningful.
 
 **Final status:**
-- All 179 backend tests pass, plus the 18 frontend tests.
-- TypeScript has 0 errors, and the production build succeeds.
-- The full browser journey was tested on real PostgreSQL in light and dark mode: Sign up → Upload → Inspect → Clean → Analysis → Storyboard → PDF/PNG → Save → Reopen → Rename → Delete → Logout.
+- **Automated checks:** 183 backend tests and 18 frontend tests pass, TypeScript has 0 errors, and the type-checked production build succeeds.
+- **Main browser journey**, tested on real PostgreSQL in light and dark mode: Sign up → Upload → Inspect → Clean → Analysis → Storyboard → PDF/PNG → Save → Reopen → Rename → Delete → Logout.
+- **Other screens tested in the browser:**
+  - all analysis types;
+  - Excel upload;
+  - Settings (profile, photo, password, palette, currency, account deletion);
+  - the Admin portal;
+  - phone-size screens.
 
-**Main limitation:** live Gemini output was **not** tested because no API key was available in the test environment. Every AI path was tested with the local fallback only. See sections 8 and 9.
+**Not verifiable in this environment:**
+- **Live Gemini output:** no API key was available.
+- **The student's real database:** not accessible.
+
+Both are stated clearly in sections 8 and 9, with a 10-minute manual check list.
 
 ---
 
-## 2. Identified issues (severity, evidence, root cause, affected features)
+## 2. Identified issues
 
-Severity scale (from `FINAL_RELEASE.md`): Critical, Major, Minor, Necessary Improvement, Optional Improvement, Future Enhancement.
+Severity scale (from `FINAL_RELEASE.md`): Critical, Major, Minor, Necessary Improvement, Optional Improvement, Future Enhancement. **Every issue below is fixed** (section 3).
 
 | # | Issue | Severity | Evidence | Root cause | Affected feature |
 |---|---|---|---|---|---|
-| 1 | `total_spend` was flagged as containing currency, but Apply Cleaning rejected the default **Mean**. For mixed currencies no correction was offered at all. | **Major** (essential cleaning flow fails) | Reproduced through the real API: uploading `SAR 120.50, SAR 80.25, , SAR 45.10` and sending Mean returned HTTP 400 *"still contains currency or units. Choose Leave Missing…"*. The same happened for mixed currencies (`$120.50, SAR 80.25, €45.10`) and for labelled + plain numbers. | The frontend always used Mean as the default for numeric columns (`getDefaultFillForType`). It did not know which columns the backend blocks (`analysis_blocked_columns`) or can convert safely (`safe_currency_columns`). For safe columns the conversion was offered but not selected, so Mean was sent alone. | Data Cleaning Studio, Missing Values tab |
-| 2 | The server error said *"Choose Leave Missing"*, but there is no "Leave Missing" button for numeric columns (the visible options are `NaN`, `null`, `None`). | Minor | Same reproduction as #1. | The old message text. | Cleaning error messages |
-| 3 | An unexpected **median** button appeared in the numeric Missing Values options. | Minor (unapproved UI regression) | `git log`: the median preset first appears in commit `f4c6e20`. Earlier commits (`f120415`, `325f146`) did not have it. | Added without approval. | Missing Values tab |
-| 4 | `backend/requirements.txt` contained only `xlrd`, so `pip install -r requirements.txt` installed almost nothing. | **Major** | `git log -- backend/requirements.txt`: emptied in commit `6b0fed2`; only `xlrd` was added later in `325f146`. | The file was accidentally cleared. | Backend installation |
-| 5 | A fresh install pulled **SQLAlchemy 2.1**, which crashed start-up with `ModuleNotFoundError: No module named 'psycopg'`. | **Major** | Seen when starting `app.py` against PostgreSQL with a normal `postgresql://` URL. | SQLAlchemy 2.1 changed the default PostgreSQL driver to psycopg 3. The project uses `psycopg2-binary`. | Backend start-up / database |
-| 6 | The backend (and 9 test files) crashed at import time when `GEMINI_API_KEY` was not set. | **Major** | `pytest` stopped with `ValueError: No API key was provided`; `app.py` could not start. | `ai_service.py` created `genai.Client(...)` at import time, and the current google-genai library raises an error without a key. | Whole backend; every AI feature with a fallback |
-| 7 | `GET /dataset/<id>/ai-recommend-columns` returned an unhandled 500 when Gemini failed. | Minor | Code review; `AGENTS.md` §8.5 forbids unhandled 500s. The frontend calls it in the background and ignores failures. | No `try/except` around the Gemini call. | Background AI column suggestion |
+| 1 | `total_spend` flagged as containing currency, but Apply rejected the default **Mean**. For mixed currencies no correction was offered. | **Major** | API reproduction: `SAR 120.50, SAR 80.25, , SAR 45.10` + Mean → HTTP 400. The same happened for mixed currencies and for labelled + plain values. | The frontend always defaulted numeric columns to Mean and did not read the backend's `analysis_blocked_columns` / `safe_currency_columns`. | Cleaning Studio |
+| 2 | The server error said *"Choose Leave Missing"*, but no such button exists for numeric columns. | Minor | Same reproduction. | Old message text. | Cleaning messages |
+| 3 | Unexpected **median** button. | Minor | First appears in commit `f4c6e20`; absent from the earlier approved UI. | Added without approval. | Missing Values tab |
+| 4 | `requirements.txt` contained only `xlrd`. | **Major** | Emptied in commit `6b0fed2`. | Accidentally cleared. | Installation |
+| 5 | A fresh install pulled SQLAlchemy 2.1 → `No module named 'psycopg'` at startup. | **Major** | Seen when starting against PostgreSQL. | SQLAlchemy 2.1 made psycopg 3 the default driver; the project uses psycopg2. | Startup / database |
+| 6 | The backend and 9 test files crashed when `GEMINI_API_KEY` was missing. | **Major** | `ValueError: No API key was provided`. | The Gemini client was created at import time. | Whole backend |
+| 7 | `/ai-recommend-columns` returned an unhandled 500 when Gemini failed. | Minor | Code review; `AGENTS.md` §8.5. | No error handling. | Background AI suggestion |
+| 8 | **"Convert Words to Numbers" never appeared.** Number words such as `four` stayed as format errors after cleaning. | **Major** | Found with the demo dataset: the `quantity` column only offered Integer/Decimal. | Format options were built from preview rows, which are not loaded when the report is first built and were never rebuilt afterwards. | Cleaning Studio |
+| 9 | When the server rejected Apply, the studio closed and the user's choices were lost. | Necessary Improvement | Code review (`handleApplyCleaningAndRecheck`), then a browser test. | The error handler closed the studio; the error message was also layered *below* the studio (both `z-50`). | Cleaning Studio |
+| 10 | The login lifetime was the hidden library default of **15 minutes**, so users were signed out in the middle of an analysis. | Necessary Improvement | No `JWT_ACCESS_TOKEN_EXPIRES` was set. | Not configured. | Authentication, Remember Me |
+| 11 | Flask always ran with `debug=True`. | **Major** (security, if deployed) | `app.run(debug=True)`. | Development setting left on. | Backend security |
+| 12 | A missing `JWT_SECRET_KEY` / `DATABASE_URL` caused confusing crashes later. | Minor | Code review. | No startup check. | Setup |
+| 13 | Local Quick Examples could suggest meaningless goals, e.g. *"Branch's Share of Delivery Days"*. | **Major** (`FINAL_RELEASE.md`: only valid Quick Examples) | Found with the demo dataset. | The fallback used the *last* numeric column and offered "share" charts for any number. | Step 2 |
+| 14 | Column, analysis, chart and palette cards could not be used with the keyboard. | Minor (accessibility) | Clickable `<div>` elements without a role or keyboard handling. | Markup. | Steps 2–3, Settings |
+| 15 | The Settings avatar always showed **"SM"**, and a hard-coded personal name (and email) was used as the default profile while loading. Saving too early could store it. | Minor (correctness and privacy) | Browser screenshot showed "SM" for user "E2E Tester". | Placeholder values left in the code. | Settings, sidebar |
+| 16 | Settings required 8-character passwords, while sign-up and the backend allow 6. | Minor | Code comparison. | Inconsistent rule. | Settings → Security |
+| 17 | The production build skipped type checking (`ignoreBuildErrors: true`). | Necessary Improvement | `next.config.mjs`. | Configuration. | Build |
+| 18 | Dead code (`handleApplyAllFills`) and an unused import (`from click import prompt`). | Optional Improvement | Code review. | Leftovers. | Code quality |
+| 19 | Documentation conflict: `AGENTS.md` listed `?` and `missing` as missing values, but the code and `FINAL_RELEASE.md` do not. | Minor (documentation) | Comparison. | Outdated documentation. | Documentation |
+| 20 | `README.md` named an old cleaning endpoint (`/clean-missing`) and the wrong Step 2 endpoint. | Minor (documentation) | Compared with browser network logs. | Outdated documentation. | Documentation |
+| 21 | Frontend tests needed a non-obvious command (`node --test tests/` fails). | Minor | Tried in Node 22. | No `test` script. | Testing |
 
-**Observations that were reviewed but are not defects (no code change):**
-
-- **20% missing-value threshold.** The backend (`calculate_missing_percentage`) flags a column only when its missing share is **greater than** 20%. The frontend (`getMissingStats`) uses the same rule. Exactly 20% is **not** flagged; this was checked in tests and in the browser. No document defines a different meaning, so the rule was kept.
-- **NaN → `leave_missing`.** Verified: choosing `NaN`, `null` or `None` sends `leave_missing`, and the cells stay missing (API test and browser test).
-- **Fallback labelling.** Fallback text is clearly labelled, never presented as Gemini output: *"Statistical Fallback"* on the Storyboard and *"Rule-based recommendation"* in Step 3.
-- **Documentation conflict.** `AGENTS.md` §3.1 lists `?` and `missing` as missing-value tokens. The code and the newer `FINAL_RELEASE.md` list do **not** include them. The code was kept as is, and the conflict is reported here for the team to decide.
+**Reviewed and confirmed as correct behaviour (no change needed):**
+- **20% missing-value threshold:** the backend and frontend both flag only values **above** 20%. Exactly 20% is not flagged (tested).
+- **NaN → `leave_missing`:** the cells stay missing (tested).
+- **Fallback labelling:** fallback text is always labelled ("Statistical Fallback", "Rule-based recommendation"). The "Use AI Recommendation" button name is accurate when a key is configured, and the result card states when the rule-based fallback was used.
+- **Trend grouping:** the trend compares the first and last period of the chosen grouping, and the card says so. With weekly grouping a partial first or last week can exaggerate the change. This is the approved rule; the demo guide uses **Monthly**. Changing the rule would need the team's approval.
+- **Phone-size screens:** Step 2 scrolls inside its card, which `AGENTS.md` allows. No page overflows horizontally (tested).
 
 ---
 
 ## 3. Implemented fixes
 
-### Fix 1 — Currency/units columns in the Cleaning Studio (issues 1 and 2)
+### Fix 1 — Currency/units columns in the Cleaning Studio (issues 1, 2)
 
 **Files and functions**
-- `frontend/lib/backend-mappers.ts` → `buildValidationReportFromBackend`: each missing-value item now carries two flags taken directly from the backend report:
-  - `hasCurrencyOrUnits`: the column is in `analysis_blocked_columns`.
-  - `canConvertCurrency`: the column is in `safe_currency_columns`.
-- `frontend/components/data-validation-modal.tsx`: three new small functions, each with one job:
-  - `getDefaultFillForColumn(item)` returns `NaN` as the default for a numeric column that still has currency/units. Otherwise it returns the old default.
-  - `getPresetsForColumn(item)` hides the `mean` button when the backend says the values cannot be converted safely.
-  - `findCleaningSelectionProblems(...)` lists choices the server would reject:
-    - Mean chosen without the "Clean Currency & Separators" conversion.
-    - A custom value for a numeric column that is not a plain number.
-  - The component shows a short explanation under the column, and the list of problems above the buttons. **Apply Cleaning & Continue** stays disabled until the problems are fixed.
-- `backend/services/dataset_service.py` → `apply_missing_value_strategies`: the error message now names visible options: *"…so mean cannot be calculated. Select Clean Currency & Separators in Wrong Format Errors if it is offered, or choose NaN to keep these cells missing."*
+- `frontend/lib/backend-mappers.ts` → `buildValidationReportFromBackend` adds two flags to each missing-value item, `hasCurrencyOrUnits` and `canConvertCurrency`, read directly from the backend report.
+- `frontend/components/data-validation-modal.tsx` gets three small functions, each with one job:
+  - `getDefaultFillForColumn`: the default is `NaN` while currency or units remain.
+  - `getPresetsForColumn`: hides `mean` when the backend cannot convert the values safely.
+  - `findCleaningSelectionProblems`: lists choices the server would reject. The studio shows them above the buttons and keeps **Apply** disabled until they are fixed.
+- `backend/services/dataset_service.py` → the message in `apply_missing_value_strategies` now names visible options (`NaN`, `Clean Currency & Separators`).
 
-**How it works (simple terms)**
-The backend already decided which columns are unsafe to average: it is the existing safety guard, and it was kept unchanged. The frontend now simply reads that decision. Then:
-- If the currency can be removed safely (one currency, every value labelled), Mean stays available. The user must also tick the offered conversion.
-- If it cannot be removed safely (mixed currencies, units, or labelled and plain numbers mixed), Mean is hidden and the user sees why.
+**How it works:** the backend's existing safety guard decides which columns are safe; it is unchanged. The frontend now reads that decision instead of guessing. No new cleaning strategy or currency rule was added.
 
-The user's choice is never changed silently: the app only explains and blocks invalid combinations. No new cleaning strategy or currency-conversion rule was added.
+**Before:** default Mean → server error 400.
 
-**Before / after**
-
-| Case | Before | After |
-|---|---|---|
-| `SAR 120.50, SAR 80.25, (empty)…` | Default Mean → server error 400 | Default NaN. If the user chooses mean, Apply is blocked with a clear message until "Clean Currency & Separators" is selected. Then the result is correct: the mean of 120.5, 80.25, 45.1 and 60 is **76.46**. |
-| `$120.50, SAR 80.25, €45.10…` | Default Mean → 400, no option offered | Mean hidden, an explanation is shown, NaN is the default, and Apply works |
-| Error text | "Choose Leave Missing" (invisible option) | Names `NaN` and `Clean Currency & Separators` |
+**After:** the user sees a safe default and a clear explanation. Uniform currency + conversion + Mean gives the correct values: the mean of 120.5, 80.25, 45.1 and 60 is **76.46**.
 
 ### Fix 2 — Remove the Median button (issue 3)
-- `frontend/components/data-validation-modal.tsx` → `PRESETS_BY_TYPE.numeric`: the `median` entry was removed. This matches the last approved committed UI (`325f146`).
-- The backend still accepts `median` (`apply_missing_value_strategies`), so the API stays compatible and the existing median tests still pass.
+- The `median` preset was removed from `PRESETS_BY_TYPE.numeric`.
+- The backend still accepts median, so the API stays compatible.
 
-### Fix 3 — Restore `requirements.txt` (issue 4)
-- `backend/requirements.txt` was restored from the last complete version (commit `fc40401`), keeping the `xlrd` line added later.
-- `pillow` was added because `services/export_service.py` imports it directly. Before, it only arrived as a hidden dependency of matplotlib.
-- Verified: a brand-new virtual environment installs successfully from this file.
+### Fix 3 — `requirements.txt` (issues 4, 5)
+- Restored from the last complete version.
+- Added `pillow` (imported directly by `export_service.py`).
+- Added `sqlalchemy>=2.0,<2.1`, so the existing `postgresql://` URL and the psycopg2 driver keep working.
+- A fresh virtual environment installs successfully.
 
-### Fix 4 — Pin SQLAlchemy to 2.0 (issue 5)
-- `backend/requirements.txt`: added `sqlalchemy>=2.0,<2.1`, with a comment explaining why.
-- **Why this option:** it is the smallest change. It keeps the existing `psycopg2-binary` driver and the existing `DATABASE_URL` format (no change to the student's Supabase URL).
-- **Alternatives not chosen:** switching to psycopg 3 adds a new dependency; requiring a `postgresql+psycopg2://` URL changes the deployment settings.
+### Fix 4 — Start without a Gemini key (issue 6)
+- `ai_service.py` creates the client only when a key exists (`client = None` otherwise).
+- `get_gemini_client()` raises a clear error when there is no key. All callers already fall back to local results.
 
-### Fix 5 — Start without a Gemini key (issue 6)
-- `backend/services/ai_service.py`:
-  - The Gemini client is created only when `GEMINI_API_KEY` exists; otherwise `client = None`.
-  - A new small function, `get_gemini_client()`, returns the client or raises a clear `RuntimeError("Gemini is not configured (GEMINI_API_KEY is missing).")`.
-  - The 4 places that called `client.models.generate_content` now call `get_gemini_client().models.generate_content`.
-- Every one of those callers already catches errors and uses its local fallback, so no other code changed.
-- **Before:** the server and the tests could not start without a key. **After:** the server starts, prints one clear message, and uses the fallback results (labelled as fallback in the UI).
+### Fix 5 — Graceful AI column recommendation error (issue 7)
+- `recommend_dataset_columns` returns HTTP 503 with a clear message instead of a 500.
 
-### Fix 6 — Graceful error for AI column recommendation (issue 7)
-- `backend/routes/dataset_routes.py` → `recommend_dataset_columns`: a `try/except` now returns HTTP 503 with *"AI column recommendation is unavailable right now. Please select columns manually."* instead of an unhandled 500.
+### Fix 6 — "Convert Words to Numbers" (issue 8)
+- **Backend:** the new function `find_word_number_samples` in `dataset_service.py` checks each numeric column for values written as words. It returns one example, e.g. `{"quantity": {"original": "four", "number": 4}}`, as the new report field `word_number_columns`. It uses the existing `word_to_number` function.
+- **Frontend:** `buildValidationReportFromBackend` adds the option when the backend reports such values.
+- **Why not use the preview rows?** They are loaded later and contain at most 100 rows, so words in row 500 would never be seen. Checking on the server covers every row.
+- **Before:** words stayed as errors. **After:** `four` → `4`, `six` → `6`, with 0 format issues remaining (tested in the browser and by a regression test).
 
-### New regression tests
-`backend/tests/test_final_release_regressions.py` — 9 tests, isolated: in-memory SQLite and a temporary folder.
-- **Currency handling:**
-  - Uniform currency: conversion + Mean, checking the exact saved values `[120.5, 80.25, 76.46, 45.1, 60.0]`.
-  - Mean without conversion: rejected, the message names visible options, and the file is unchanged.
-  - Mixed currencies: no conversion offered, NaN keeps the cells missing, and the original text is preserved.
-  - Forced conversion of mixed values: rejected.
-- **Inspection reports:** a clean dataset, a dataset with one error type, and a dataset with all three error types.
-- **Missing values:** all 10 tokens from `FINAL_RELEASE.md`, case-insensitive; the 20% boundary (exactly 20% is not flagged).
-- **Start-up:** `ai_service` imports and falls back without a key (checked in a separate process).
-- **Packages:** `requirements.txt` lists every third-party package that the code imports.
+### Fix 7 — Keep the studio open after a server error (issue 9)
+- `upload-workspace.tsx`: the error handler no longer closes the studio, and the studio ignores close requests while the error message is open (so Escape only closes the message).
+- `error-modal.tsx`: the layer is `z-[60]`, so the message appears above the studio.
+- **Tested:** a wrong custom date → the message appears on top → Escape → the studio is still open with the typed value → correct the value → Apply succeeds.
+
+### Fix 8 — Safe configuration (issues 10, 11, 12)
+- `backend/app.py`:
+  - `JWT_ACCESS_TOKEN_EXPIRES` = `JWT_ACCESS_TOKEN_HOURS` hours (default **8**);
+  - `app.run(debug=os.getenv("FLASK_DEBUG") == "1")`;
+  - a clear `RuntimeError` at startup when `JWT_SECRET_KEY` or `DATABASE_URL` is missing.
+- `.env.example` and `README.md` document the two optional settings.
+- **Why 8 hours:** it covers a working session. Remember Me still means "stay signed in within the token lifetime", as specified, and the value can be changed without code changes.
+
+### Fix 9 — Meaningful local Quick Examples (issue 13)
+- In `ai_service.py`, two small functions:
+  - `choose_main_measure`: prefers money or amount columns; this is the rule the trend example already used, now shared.
+  - `is_summable_measure`: a "share of total" is only offered for values that can be added up (sales, quantity, cost…), never for ratings or days.
+- **Before:** "Branch's Share of Delivery Days". **After:** "Branch's Share of Total Spend".
+
+### Fix 10 — Keyboard accessibility (issue 14)
+- The column, analysis-type, chart and palette cards got `role="button"`, `tabIndex`, `aria-pressed` and Enter/Space handling (in `column-recommendation-step.tsx`, `analysis-type.tsx`, `chart-selection-step.tsx` and `settings-workspace.tsx`).
+- The browser tests selected columns and analysis types **by keyboard**.
+
+### Fix 11 — Real initials and no hard-coded personal data (issue 15)
+- `settings-workspace.tsx`:
+  - `getInitials(displayName)` computes the avatar letters ("Sara Ahmed" → "SA");
+  - default form values are now empty;
+  - placeholders use a neutral example name.
+- `app-sidebar.tsx` and `upload-workspace.tsx` fall back to the username, or "User", instead of a real person's name.
+
+### Fix 12 — Consistent password rule (issue 16)
+- Settings now asks for at least 6 characters, like sign-up and the backend.
+
+### Fix 13 — Build, cleanup and documentation (issues 17–21)
+- `ignoreBuildErrors: false`: the build now fails on type errors. It passes.
+- Removed the dead function and the unused import.
+- `AGENTS.md` §3.1 now lists the real tokens: `"", null, none, na, n/a, nan, -, --, unknown, error`.
+- `README.md` shows the correct endpoints, the optional settings, and the test commands.
+- `frontend/package.json` gained the `"test": "node --test tests/*.cjs"` script, so `npm test` works.
+
+### Regression tests added
+`backend/tests/test_final_release_regressions.py` — **13 tests**, isolated: in-memory SQLite, a temporary folder, and separate processes where needed.
+- **Currency:**
+  - uniform currency with exact saved values;
+  - Mean without conversion is rejected and the file is unchanged;
+  - mixed currencies keep NaN;
+  - forced conversion of mixed values is rejected.
+- **Number words:** detected beyond the preview range, and converted to integers.
+- **Reports:** a clean dataset, a dataset with one error type, and one with all three.
+- **Missing values:** all 10 missing-value tokens, case-insensitive; the 20% boundary.
+- **Local Quick Examples:** no "days" measure and no meaningless share.
+- **Start-up:** works without a Gemini key; a clear error when settings are missing; an 8-hour default lifetime that can be configured.
+- **Packages:** `requirements.txt` lists every third-party package.
 
 ---
 
@@ -127,26 +190,26 @@ The user's choice is never changed silently: the app only explains and blocks in
 
 | Improvement | Verified benefit |
 |---|---|
-| Apply button blocked, with a message, for invalid Mean + currency choices | The user can no longer reach a server error for this case. Before, a failed Apply closed the studio and lost the user's missing-value choices. Verified in the browser. |
-| Backend starts without a Gemini key | The project can be demonstrated and tested offline. All 179 tests run with no key. |
-| Restored and pinned requirements | A fresh `pip install -r requirements.txt` followed by `python app.py` now works on PostgreSQL (verified). |
+| Apply blocked with a message for invalid Mean + currency | The user never reaches a server error for this case (browser test) |
+| Studio keeps the user's choices after a server error | Only the wrong value needs fixing (browser test) |
+| 8-hour configurable login | No sign-outs in the middle of an analysis; Remember Me is useful (unit test) |
+| Debugger off by default | Prevents remote code execution through the debugger if the app is deployed |
+| Type-checked production build | Type errors can no longer reach a release |
+| Backend starts without a Gemini key | Offline demonstration and testing possible (183 tests run with no key) |
 
-No performance changes were needed (see section 7).
+Performance needed no changes (section 7).
 
 ---
 
-## 5. Optional improvements and future enhancements (NOT implemented)
+## 5. Optional improvements and future enhancements (not implemented)
 
-| Item | Type | Priority | Expected benefit | Worth doing? | Reason for deferral |
-|---|---|---|---|---|---|
-| Keep the Cleaning Studio open, with the user's choices kept, when the server returns any error | Optional | Medium | Fewer lost selections on rare server errors | Yes, after submission | The main case (currency + Mean) is now prevented before submission. Changing the modal's state flow is a larger UI change. |
-| Set an explicit JWT lifetime (`JWT_ACCESS_TOKEN_EXPIRES`) | Optional (business decision) | Medium | The current default is **15 minutes**, so "Remember Me" keeps the user signed in only within those 15 minutes | Needs the team's decision | It changes a security/business rule and needs approval. The current behaviour matches "persistent storage within token lifetime". |
-| Turn off `ignoreBuildErrors` in `next.config.mjs` | Optional | Low | The build itself would fail on type errors | Yes | `npx tsc --noEmit` already reports 0 errors and is the documented check. Changing the build could break deployment on the deadline. |
-| Run Flask without `debug=True` for any public deployment | Optional (security) | Medium for deployment, low for local demo | Hides the debugger | Yes, if deployed publicly | The project is run locally for the defence; changing it is not needed for submission. |
-| Remove dead code (`handleApplyAllFills` in `data-validation-modal.tsx`) and the unused `from click import prompt` in `ai_service.py` | Optional | Low | Cleaner code | Small benefit | Cosmetic; the rules say not to refactor working code. |
-| Treat `?` and `missing` as missing values (as `AGENTS.md` §3.1 says) | Business-rule question | Low | Matches the documentation | Team decision | `FINAL_RELEASE.md` and the code do not include them. Changing detection rules needs approval. |
-| Rename "Use AI Recommendation" / "Reset to AI" when the fallback is active | Minor wording | Low | Clearer wording without a key | Small | The recommendation card already says "Rule-based recommendation". |
-| Frontend unit tests for the new studio helper functions | Future | Low | Faster regression checks | Yes | The helpers live in a React `.tsx` file that Node's test runner cannot load directly. They were verified in a real browser instead. |
+All confirmed issues and the optional improvement found (issue 18) were fixed. The items below are **new capabilities or rule changes**, outside a final release. Following your first note, they are documented only.
+
+| Item | Type | Priority | Expected benefit | Reason not done |
+|---|---|---|---|---|
+| Ignore partial first/last periods in weekly trends | Business-rule change | Low | Avoids exaggerated changes for partial weeks | Changes an approved statistical rule; needs the team's approval. The demo uses Monthly grouping. |
+| Frontend unit tests for the studio helper functions | Future enhancement | Low | Faster regression checks | The helpers live in a React `.tsx` file that Node cannot load directly; they were verified in the browser. |
+| Show real data samples (not format illustrations) on the format-option cards | Future enhancement | Low | Even clearer previews | The current samples correctly illustrate each target format; real samples would need a new API field. |
 
 ---
 
@@ -156,124 +219,116 @@ No performance changes were needed (see section 7).
 
 | Check | Command | Expected | Actual | Status | Type |
 |---|---|---|---|---|---|
-| Backend tests (original suite) | `cd backend && python -m pytest tests -q` | All pass | 170 passed at baseline, with a dummy key only, because without a key collection crashed | Pass (baseline) | Isolated unit + API |
-| Backend tests (final, **no** Gemini key) | same | All pass | **179 passed**, 112 subtests passed, 0 failed | **Pass** | Isolated unit + API (SQLite in memory) |
-| New regression tests | `python -m pytest tests/test_final_release_regressions.py` | 9 pass | 9 passed | **Pass** | Isolated API |
-| Frontend unit tests | `cd frontend && node --test tests/*.cjs` | All pass | **18 passed**, 0 failed | **Pass** | Isolated |
+| Backend tests (baseline) | `cd backend && python -m pytest tests -q` | All pass | 170 passed, **only with a dummy key** (without a key the collection crashed) | Baseline | Isolated unit + API |
+| Backend tests (final, **no** Gemini key) | same | All pass | **183 passed**, 112 subtests, 0 failed | **Pass** | Isolated unit + API |
+| New regression tests | `python -m pytest tests/test_final_release_regressions.py` | 13 pass | 13 passed | **Pass** | Isolated API / process |
+| Frontend unit tests | `cd frontend && npm test` | All pass | **18 passed**, 0 failed | **Pass** | Isolated |
 | TypeScript | `npx tsc --noEmit --incremental false` | 0 errors | 0 errors | **Pass** | Static |
-| Python syntax | `python -m compileall -q app.py database models routes services tests …` | No errors | No errors | **Pass** | Static |
-| Production build | `npx next build` | Success | Success (all 10 routes built) | **Pass** | Build |
+| Python syntax | `python -m compileall …` | No errors | No errors | **Pass** | Static |
+| Production build (now type-checked) | `npm run build` | Success | Success, "Finished TypeScript", 10 routes | **Pass** | Build |
 | Fresh install | new virtualenv + `pip install -r requirements.txt` | Installs | Installs | **Pass** | Install |
 
-Note: `node --test tests/` (with a folder name) fails in Node 22; use `node --test tests/*.cjs`.
-
-The historical claim of "161 backend tests and 18 frontend tests" was not reused. The numbers above were counted in this session.
+The historical claim of "161 backend tests and 18 frontend tests" was not reused. All numbers above were counted in this session.
 
 ### 6.2 Browser end-to-end tests
 
-**Setup:** Playwright + Chromium, the Next.js production build (`next start`), and Flask on a local isolated **PostgreSQL 16** database. There was no Gemini key, new test accounts (`e2e…@example.test`) and synthetic data only.
+**Setup:** Playwright + Chromium, the Next.js production build, and Flask on a local isolated **PostgreSQL 16** database. There was no Gemini key, new test accounts only, and synthetic data. Every result was checked against an independent pandas calculation.
 
-| Step | Expected | Actual | Status |
+| Area | Steps | Result | Status |
 |---|---|---|---|
-| Sign up | Account created, signed in | 201, redirected to home | Pass |
-| Duplicate email | Clear message | "already registered" shown | Pass |
-| Wrong password | Clear message | "Invalid login or password" shown | Pass |
-| Log in **with** Remember Me | Token in `localStorage` | Yes; still signed in after closing and reopening the browser | Pass |
-| Log in **without** Remember Me | Token only in `sessionStorage` | Yes; a new browser is sent to sign-in | Pass |
-| Upload 62-row CSV | Report: 2 missing columns (5 cells), 2 format columns (60 rows), 2 duplicates | Exactly these counts | Pass |
-| Cleaning Studio — Missing Values | No median; `total_spend` default NaN plus explanation | As expected | Pass |
-| Mean without conversion | Apply disabled with a clear message | Disabled; message names the visible options | Pass |
-| Select "Clean Currency & Separators" then Apply | Success; values correct | 62→60 rows (duplicates removed first). Missing `total_spend` = **381.99** = the mean of the 57 observed values (checked independently with pandas). Missing `region` = "East" (the mode). | Pass |
-| Mixed-currency file | Mean hidden, explanation shown, Apply works with NaN | As expected | Pass |
-| Post-clean summary agrees with the saved file | 0 missing, 1 format issue (`abc`), 0 duplicates | Same | Pass |
-| Step 2 Quick Examples | 1–3 valid, distinct goals | 3 distinct goals (local fallback) | Pass |
-| Step 3 | Compatible first, fallback labelled | "Comparison" recommended, labelled "Rule-based recommendation"; incompatible types below | Pass |
-| Storyboard (1 result) | Values equal pandas results | East 430.28, West 418.15, North 340.52, South 301.27; gap 129.01 (42.8%) — all match | Pass |
-| Storyboard (3 results) | Trend, comparison and share figures correct | Weekly change −477.31 (−43.4%), peak 1,697.11 (2026-02-02), lowest 231.82 (2026-07-13), shares East 37.55 / West 29.19 / South 18.4 / North 14.86 % — all match pandas | Pass |
-| Chart switching | Same values after switching | Lollipop and back to Vertical show the same values | Pass |
-| PDF / PNG export (new Storyboard) | Files download with correct content | PDF (1 page; 3 pages for 3 results) and PNG; values, categories and colours match; no clipping seen | Pass |
-| Save Project twice | Same project ID updated | Two `PUT` requests to the same ID, one project listed | Pass |
-| Reopen saved project | No analysis/Gemini requests | Only `GET /api/projects/<id>`; all values restored | Pass |
-| PDF / PNG export (saved Storyboard) | Works | Works (same file sizes as the new Storyboard) | Pass |
-| Rename | Name updated | `PATCH` 200, new name shown | Pass |
-| Delete (cancel, then confirm) | Cancel keeps it, confirm removes it | As expected (`DELETE` 204) | Pass |
-| Logout | Both storages cleared; protected page redirects | Token removed; `/projects` → `/signin?redirect=/projects` | Pass |
-| Dark mode | Readable | Cleaning Studio and Storyboard checked with screenshots | Pass |
+| Sign up / log in | sign up, duplicate email, wrong password, Remember Me (survives browser restart), no Remember Me (session only) | All as specified | Pass |
+| Upload | CSV (62 and 604 rows) and **Excel (.xlsx)** | Counts exact; Excel report identical to CSV | Pass |
+| Cleaning Studio | no median; currency guard; mixed currencies (Mean hidden); **all options together on the demo file** (date format, words → numbers, currency, mode, NaN, duplicates) | 600 rows, 0 format issues, 0 duplicates. Values: mean 272.96 (exact), mode "Riyadh", `four`→4, `26/12/2025`→`2025-12-26` | Pass |
+| Studio server error | invalid custom date | Message on top; studio and value kept; corrected value applied | Pass |
+| Step 2 / Step 3 | Quick Examples (fallback), manual column selection **by keyboard**, analysis type **by keyboard** | Meaningful goals; compatible types first; fallback labelled | Pass |
+| Comparison | branch + total_spend | Riyadh 315.27 … Makkah 189.67, gap 125.6 (66.2%), share 32.92% — match pandas | Pass |
+| Trend | order_date + total_spend, Weekly → Monthly | Monthly +40.5%, peak Dec 23,392.44, low Jul 6,409.36 — match; regrouping re-runs correctly | Pass |
+| Relationship | discount_pct + quantity | r = 0.546 — matches | Pass |
+| Distribution / outliers | delivery_days; quantity; total_spend | Mean, median, std, IQR and outlier counts match (22 / 4 / 40) | Pass |
+| Share | product_category | Brewing Equipment 28.67% — matches | Pass |
+| Three results at once | 3 Quick Examples | All figures match; 3-page PDF without clipping | Pass |
+| Chart switching | Vertical → Horizontal → Lollipop → Vertical | Values preserved | Pass |
+| Export | PDF and PNG from a new and from a saved Storyboard | Correct content; uses the chosen palette | Pass |
+| Projects | save twice (same ID), reopen (**only** `GET /projects/<id>`, no analysis/Gemini), rename, delete (cancel/confirm) | As specified | Pass |
+| Settings | profile name, photo upload, correct initials, password change (old password rejected, new accepted), palette and currency persist after reload, account deletion (cannot log in afterwards) | As specified | Pass |
+| Admin | `create_admin.py`, admin login, user management list | Works | Pass |
+| Logout / protection | logout clears storage; protected pages redirect | As specified | Pass |
+| Themes and screens | dark mode screenshots; iPhone 13 size on Upload, Steps 2–4, Projects, Settings | Readable; 0 px horizontal overflow | Pass |
 
 ### 6.3 Regression coverage (from `FINAL_RELEASE.md`)
 
 | Area | Covered by | Status |
 |---|---|---|
-| Missing tokens (10 listed, case-insensitive) | New test | Pass |
-| Numeric / categorical / Boolean / date / identifier classification, leading zeros, phone numbers | Existing `test_numeric_cleaning.py`, `test_identifier_format.py` | Pass |
-| Boolean true/false, yes/no, 0/1 | Existing tests | Pass |
-| Inconsistent dates, invalid numbers, date ambiguity | Existing tests | Pass |
-| Custom values and integer/decimal choices | Existing tests + new frontend check (browser) | Pass |
+| Missing tokens (10, case-insensitive) | New test | Pass |
+| Classification, leading zeros, phone numbers, booleans | Existing tests | Pass |
+| Inconsistent dates, invalid numbers, date ambiguity | Existing tests + demo (browser) | Pass |
+| Custom values, integer/decimal choices, number words | Existing + new tests + browser | Pass |
 | One error type / all three / clean dataset | New test + browser | Pass |
-| Cleaning order (duplicates removed before imputation) | Existing test + browser (381.99 check) | Pass |
-| Statistics for the 5 analysis types against known answers | Existing `test_statistical_accuracy.py`, `test_distribution_charts.py`, `test_relationship_charts.py` | Pass (unit level); only comparative, trend and share were also checked in the browser |
-| Auth expiry and ownership checks | Existing `test_auth_and_projects.py` (expired token → 401; another user → 404) | Pass |
+| Cleaning order (duplicates removed before imputation) | Existing test + browser | Pass |
+| All analysis types against known answers | Existing statistical tests + browser on the demo data | Pass |
+| Auth expiry and ownership checks | Existing test (expired → 401, other user → 404) + new lifetime test | Pass |
 
 ---
 
 ## 7. Performance measurements
 
-Measured in the browser, from the user's click until the next screen is ready. Local machine, no Gemini key (fallback text).
+Measured in the browser on the final code, from the user's click until the next screen is ready (no Gemini key).
 
 | Step | Small (62 rows) | Large (12,040 rows) |
 |---|---|---|
-| Upload → quality report shown | 0.12 s | 0.82 s |
-| Apply Changes (cleaning + revalidation) | 0.10 s | 1.37 s |
-| Step 1 → Step 2 | 0.08 s | 0.04 s |
+| Upload → quality report | 0.13 s | 0.84 s |
+| Apply Changes | 0.22 s | 1.39 s |
+| Step 1 → Step 2 | 0.12 s | 0.06 s |
 | Step 2 → Step 3 | 0.06 s | 0.22 s |
-| Generate Storyboard (with insights) | 0.09 s | 1.34 s |
-| Chart switch | 0.11 s | 0.05 s |
-| Reopen saved project | 0.13 s | 0.13 s |
+| Generate Storyboard | 0.09 s | 1.34 s |
+| Chart switch | 0.14 s | 0.07 s |
+| Reopen saved project | 0.13 s | 0.12 s |
 
-- **Before/after comparison:** not available. No code affecting performance was changed, and the earlier numbers in `AGENTS.md` were measured on different datasets and machines, so they are not comparable.
-- **With live Gemini:** not measured (no key). The Storyboard and Quick Examples will take longer with real Gemini requests. `AGENTS.md` mentions about 5–6 seconds for Quick Examples.
+- **Before / after:** the same measurement before the second round of fixes gave 0.82 s for upload → report on the large file. The new number-word check adds about 0.02 s. The earlier figures in `AGENTS.md` were measured on other datasets and machines, so they are not comparable.
+- **With live Gemini:** not measured (no key). It will be slower; `AGENTS.md` reports about 5–6 s for Quick Examples.
 
 ---
 
-## 8. Remaining issues, limitations and risks
+## 8. Remaining limitations
 
-1. **Live Gemini not verified.** No API key was available. Not tested:
-   - AI-generated narratives and recommendations;
+These cannot be verified in this environment and need your manual check:
+
+1. **Live Gemini.** No key was available, so these were not tested:
+   - AI-written explanations;
    - quota (429) handling with real responses;
-   - the configured model name `gemini-3.6-flash`.
+   - the model name `gemini-3.6-flash`.
 
-   Only the fallback paths were tested.
-2. **Production database and existing accounts not verified.** Tests used a new local PostgreSQL database and new test accounts. The student's Supabase database was not accessed.
-3. **Session expiry in the browser:** the 15-minute token expiry was verified by an automated test (expired token → 401), not by waiting 15 minutes in a browser.
-4. **Not tested in the browser:**
-   - Excel uploads (`.xlsx` / `.xls`; covered by backend tests);
-   - the admin pages;
-   - the settings page (photo upload, password change, currency);
-   - mobile or narrow screens;
-   - descriptive, relationship, distribution and outlier analyses (covered by backend tests only).
-5. **The student's real `total_spend` file was not available.** Common forms were tested: uniform prefix, uniform suffix, thousands separators, mixed currencies, and labelled + plain values. A value such as `$1,250` (a comma with no decimals) is ambiguous; it is deliberately treated as unsafe by the existing guard, so Mean is hidden.
-6. **Documentation conflict** about the `?` / `missing` tokens (section 2) is still open.
-7. After cleaning, a value that cannot be converted (for example `abc` in `quantity`) correctly remains as a reported format issue. The user can proceed with warnings.
+   All fallback paths were tested.
+2. **Your real database and existing accounts.** The tests used a fresh local PostgreSQL. No migration is needed (section 9).
+3. **Your original `total_spend` file was not available.** All common forms were tested. Note that a value like `$1,250` (comma, no decimals) is ambiguous: it could mean 1250 or 1.250, so it is treated as unsafe by design and Mean is hidden.
+
+No known defects remain.
 
 ---
 
 ## 9. Release readiness
 
-- **Submission blockers:** none found in the tested flows.
-- **Ready for submission:** yes for every flow listed in section 6, with the limitations in section 8.
+- **Submission blockers:** none.
+- **Ready for submission:** yes. Every flow in section 6 passes.
 
-**Manual checks still recommended before the defence (about 10 minutes):**
-1. Put the real `GEMINI_API_KEY` in `.env`, run one Storyboard, and confirm the "AI Generated" badge and a sensible narrative.
+**10-minute manual check before the defence:**
+1. Put the real `GEMINI_API_KEY` in `.env`, generate one Storyboard, and confirm the **"AI Generated"** badge and a sensible explanation.
 2. Log in once with an existing account on the real database.
-3. Upload the original file that contained `total_spend` and check the Cleaning Studio message.
+3. Upload your original file containing `total_spend` and check the Cleaning Studio.
+4. Rehearse the demo with `demo/DEMO_GUIDE_EN.md` or `demo/DEMO_GUIDE_AR.md`.
 
 ### Startup instructions
 
-**Required environment variables** (in a `.env` file in the project root; see `.env.example`; never commit it):
-- `DATABASE_URL`: PostgreSQL URL, e.g. `postgresql://user:password@host:5432/dbname`
-- `JWT_SECRET_KEY`: any long random text
-- `GEMINI_API_KEY`: optional; without it the app uses the local fallback results
-- `BACKEND_URL`: optional, for the frontend only; default `http://127.0.0.1:5000`
+**Environment variables** (in a `.env` file in the project root; see `.env.example`; never commit it):
+
+| Name | Required | Meaning |
+|---|---|---|
+| `DATABASE_URL` | Yes | PostgreSQL URL, e.g. `postgresql://user:password@host:5432/dbname` |
+| `JWT_SECRET_KEY` | Yes | Long random text |
+| `GEMINI_API_KEY` | No | Without it, local fallback results are used (and labelled) |
+| `JWT_ACCESS_TOKEN_HOURS` | No | Login lifetime in hours (default 8) |
+| `FLASK_DEBUG` | No | `1` only during development |
+| `BACKEND_URL` | No (frontend only) | Default `http://127.0.0.1:5000` |
 
 **Backend (Python 3.11+; tested with 3.13):**
 ```bash
@@ -282,6 +337,8 @@ python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python app.py                    # http://127.0.0.1:5000
+python create_admin.py           # optional: create an admin account
+python -m pytest tests -q        # backend tests
 ```
 
 **Frontend (Node 20+; tested with Node 22):**
@@ -289,28 +346,28 @@ python app.py                    # http://127.0.0.1:5000
 cd frontend
 npm install
 npm run dev                      # http://localhost:3000
+npm test                         # frontend tests
 # production: npm run build && npm start
 ```
 
-**Database migration:** none needed. The new `projects` table (added in commit `f4c6e20`) is created automatically by `db.create_all()` when the backend starts. This only **creates missing tables**; it never changes or deletes existing tables or rows. The `analysis_sessions` model change in that commit only adds SQLite test variants and does not change the PostgreSQL schema.
+**Database migration:** none needed. The `projects` table is created automatically by `db.create_all()` at startup. It only creates missing tables and never changes or deletes existing tables or rows. The `analysis_sessions` model change only adds SQLite test variants.
 
 ---
 
 ## 10. Substantial or advanced changes
 
-No substantial or advanced change was needed. All fixes are small and use plain functions:
+No substantial or advanced change was needed. Every fix uses small, plain functions with one job each:
 
-- **Studio fix:** three short helper functions (`getDefaultFillForColumn`, `getPresetsForColumn`, `findCleaningSelectionProblems`), each with one job, plus two new fields filled by the mapper.
-  - **How to explain it:** "The backend already knows which columns still contain currencies. The frontend now reads that information, chooses a safe default, hides Mean when it would fail, and tells the user what to do."
-- **Gemini start-up fix:** `client = None` when there is no key, plus `get_gemini_client()`, which raises a clear error. A small class-based placeholder was considered and rejected because it was harder to explain.
-- **Dependency fixes:** text changes in `requirements.txt` only.
+| Change | How to explain it in the defence |
+|---|---|
+| `getDefaultFillForColumn`, `getPresetsForColumn`, `findCleaningSelectionProblems` | "The backend already knows which columns still contain currencies. The frontend reads that, picks a safe default, hides Mean when it would fail, and tells the user what to do." |
+| `find_word_number_samples` | "The server checks every row for numbers written as words and sends one example, so the studio can offer the conversion." |
+| `choose_main_measure`, `is_summable_measure` | "Suggestions prefer money columns, and 'share of total' is only suggested for things that can be added up." |
+| `get_gemini_client` | "Without a key there is no client, and the function raises a clear error that the existing fallback catches." |
+| `getInitials` | "Takes the first letters of the first two words of the name." |
+| Keyboard support | "Each card behaves like a button: it can be focused with Tab and activated with Enter or Space." |
 
-**Files changed in total:**
-- `backend/requirements.txt`
-- `backend/services/ai_service.py`
-- `backend/services/dataset_service.py` (one message)
-- `backend/routes/dataset_routes.py`
-- `frontend/components/data-validation-modal.tsx`
-- `frontend/lib/backend-mappers.ts`
-- new `backend/tests/test_final_release_regressions.py`
-- these two reports
+**Files changed:**
+- **Backend:** `requirements.txt`, `app.py`, `services/ai_service.py`, `services/dataset_service.py`, `routes/dataset_routes.py`, the new `tests/test_final_release_regressions.py`.
+- **Frontend:** `components/data-validation-modal.tsx`, `upload-workspace.tsx`, `error-modal.tsx`, `column-recommendation-step.tsx`, `analysis-type.tsx`, `chart-selection-step.tsx`, `settings-workspace.tsx`, `app-sidebar.tsx`, `lib/backend-mappers.ts`, `next.config.mjs`, `package.json`.
+- **Documentation and demo:** `.env.example`, `README.md`, `AGENTS.md` (§3.1), the new `demo/` folder, and these two reports.
