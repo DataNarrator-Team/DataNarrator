@@ -196,6 +196,38 @@ class StartupWithoutGeminiKeyTests(unittest.TestCase):
         self.assertIn("ok", result.stdout)
 
 
+
+def run_app_import(extra_environment):
+    """Import app.py in a separate process (it connects to the database at import)."""
+    script = (
+        f"import sys; sys.path.insert(0, {str(BACKEND_DIR)!r})\n"
+        "import app\n"
+        "print('HOURS', app.app.config['JWT_ACCESS_TOKEN_EXPIRES'].total_seconds() / 3600)\n"
+    )
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in ("JWT_SECRET_KEY", "DATABASE_URL", "JWT_ACCESS_TOKEN_HOURS")}
+    environment.update({"GEMINI_API_KEY": "", **extra_environment})
+    with TemporaryDirectory() as folder:
+        return subprocess.run([sys.executable, "-c", script], cwd=folder, env=environment,
+                              capture_output=True, text=True, timeout=120)
+
+
+class AppConfigurationTests(unittest.TestCase):
+    def test_missing_settings_stop_start_up_with_a_clear_message(self):
+        result = run_app_import({})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Set JWT_SECRET_KEY and DATABASE_URL", result.stderr)
+
+    def test_login_lifetime_defaults_to_eight_hours_and_can_be_changed(self):
+        with TemporaryDirectory() as folder:
+            settings = {"JWT_SECRET_KEY": "configuration-test-secret-key-32-bytes",
+                        "DATABASE_URL": f"sqlite:///{folder}/config.db"}
+            default_run = run_app_import(settings)
+            self.assertEqual(default_run.returncode, 0, default_run.stderr)
+            self.assertIn("HOURS 8.0", default_run.stdout)
+            custom_run = run_app_import({**settings, "JWT_ACCESS_TOKEN_HOURS": "2"})
+            self.assertIn("HOURS 2.0", custom_run.stdout)
+
 class RequirementsTests(unittest.TestCase):
     def test_requirements_list_every_third_party_package(self):
         lines = (BACKEND_DIR / "requirements.txt").read_text().splitlines()

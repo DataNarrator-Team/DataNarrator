@@ -1159,8 +1159,8 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
         return
       } catch (err: any) {
+        // Keep the Cleaning Studio open so the user's selections are not lost
         setIsApplyingCleaning(false)
-        setIsCleaningOpen(false)
         setModalState({
           isOpen: true,
           title: "Cleaning Failed",
@@ -1265,7 +1265,8 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         datasetMeta={activeDataset}
         isApplying={isApplyingCleaning}
         onClose={() => {
-          if (!isApplyingCleaning) setIsCleaningOpen(false)
+          // Ignore Escape while an error message is shown on top of the studio
+          if (!isApplyingCleaning && !modalState.isOpen) setIsCleaningOpen(false)
         }}
         onBack={() => {
           if (!isApplyingCleaning) {

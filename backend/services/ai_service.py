@@ -4,7 +4,6 @@ import math
 import re
 import concurrent.futures
 
-from click import prompt
 import pandas as pd
 from dotenv import load_dotenv
 from google import genai

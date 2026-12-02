@@ -1028,28 +1028,6 @@ export function DataCleaningModal({
     report?.missingValues || [], missingFillValues, customModeCols, selectedFormats,
   )
 
-  const handleApplyAllFills = (fillVal: string) => {
-    const updated = { ...missingFillValues }
-    report?.missingValues?.forEach((item) => {
-      const type = getColumnType(item)
-      if (fillVal === "__SMART_AUTO__") {
-        updated[item.columnName] = getDefaultFillForType(type)
-      } else {
-        if (type === "text" && (fillVal === "NaN" || fillVal === "NaT")) {
-          updated[item.columnName] = "null"
-        } else if (type === "numeric" && fillVal === "NaT") {
-          updated[item.columnName] = "NaN"
-        } else if (type === "date" && fillVal === "NaN") {
-          updated[item.columnName] = "NaT"
-        } else {
-          updated[item.columnName] = fillVal
-        }
-      }
-    })
-    setMissingFillValues(updated)
-    setCustomModeCols({})
-  }
-
   const handleToggleFormat = (columnName: string, formatId: string) => {
     setSelectedFormats((prev) => {
       const current = prev[columnName] || []
