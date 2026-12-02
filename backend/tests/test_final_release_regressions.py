@@ -1,0 +1,210 @@
+"""Regression tests for the defects fixed in the final release.
+
+Each test uses an in-memory SQLite database and a temporary upload folder,
+so no real data or accounts are touched.
+"""
+import io
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+
+from flask import Flask
+from flask_jwt_extended import JWTManager
+
+from database.database import db
+from models.analysis_session import AnalysisSession  # noqa: F401 (registers the table)
+from models.dataset import Dataset
+from models.project import Project  # noqa: F401 (registers the table)
+from routes.auth_routes import auth_bp
+from routes.dataset_routes import dataset_bp
+from services.dataset_service import (
+    calculate_missing_percentage,
+    detect_missing_values,
+    is_missing_value,
+    read_saved_dataset,
+)
+
+
+def make_csv(values):
+    """Build a two-column CSV with a total_spend column."""
+    lines = ["customer,total_spend"]
+    for number, value in enumerate(values):
+        cell = f'"{value}"' if "," in value else value
+        lines.append(f"c{number},{cell}")
+    return "\n".join(lines) + "\n"
+
+
+class CleaningApiTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.previous_folder = os.getcwd()
+        os.chdir(folder.name)  # uploads/ is created inside the temporary folder
+        self.addCleanup(os.chdir, self.previous_folder)
+
+        self.app = Flask(__name__)
+        self.app.config.update(
+            TESTING=True,
+            JWT_SECRET_KEY="final-release-regression-test-key-32b",
+            SQLALCHEMY_DATABASE_URI="sqlite://",
+        )
+        JWTManager(self.app)
+        db.init_app(self.app)
+        self.app.register_blueprint(auth_bp)
+        self.app.register_blueprint(dataset_bp)
+        with self.app.app_context():
+            db.create_all()
+        self.client = self.app.test_client()
+
+        account = {"username": "tester", "email": "tester@example.test",
+                   "password": "Passw0rd!", "confirm_password": "Passw0rd!"}
+        self.client.post("/register", json=account)
+        login = self.client.post("/login", json={"login": account["email"], "password": account["password"]})
+        self.headers = {"Authorization": f"Bearer {login.get_json()['access_token']}"}
+
+    def upload(self, csv_text):
+        response = self.client.post(
+            "/dataset/upload", headers=self.headers, content_type="multipart/form-data",
+            data={"file": (io.BytesIO(csv_text.encode()), "spend.csv")},
+        )
+        self.assertEqual(response.status_code, 201)
+        return response.get_json()
+
+    def apply(self, report, payload):
+        payload = {**payload, "dataset_revision": report["dataset_revision"]}
+        return self.client.post(f"/dataset/{report['dataset_id']}/apply-cleaning", headers=self.headers, json=payload)
+
+    def saved_column(self, dataset_id):
+        with self.app.app_context():
+            dataset = db.session.get(Dataset, dataset_id)
+            return read_saved_dataset(dataset.file_path)["total_spend"].tolist()
+
+    def test_uniform_currency_offers_conversion_and_mean_is_correct(self):
+        report = self.upload(make_csv(["SAR 120.50", "SAR 80.25", "", "SAR 45.10", "SAR 60.00"]))
+        self.assertEqual(report["analysis_blocked_columns"], ["total_spend"])
+        self.assertEqual(report["safe_currency_columns"], ["total_spend"])
+
+        key = "total_spend (column 2)"
+        response = self.apply(report, {
+            "numeric_columns": [key],
+            "format_decisions": {key: ["clean_currency"]},
+            "strategies": {key: "mean"},
+        })
+        self.assertEqual(response.status_code, 200)
+        # (120.50 + 80.25 + 45.10 + 60.00) / 4 = 76.4625, shown with two decimals
+        self.assertEqual(self.saved_column(report["dataset_id"]), [120.5, 80.25, 76.46, 45.1, 60.0])
+        self.assertEqual(response.get_json()["missing_values_by_column"], {})
+        self.assertEqual(response.get_json()["analysis_blocked_columns"], [])
+
+    def test_mean_without_conversion_is_rejected_with_visible_option_names(self):
+        report = self.upload(make_csv(["SAR 120.50", "SAR 80.25", "", "SAR 45.10"]))
+        response = self.apply(report, {"strategies": {"total_spend (column 2)": "mean"}})
+        self.assertEqual(response.status_code, 400)
+        message = response.get_json()["error"]
+        self.assertIn("NaN", message)
+        self.assertIn("Clean Currency & Separators", message)
+        self.assertNotIn("Leave Missing", message)
+        # The rejected request must not change the stored file
+        self.assertEqual(self.saved_column(report["dataset_id"])[0], "SAR 120.50")
+
+    def test_mixed_currencies_are_not_converted_and_nan_keeps_values_missing(self):
+        report = self.upload(make_csv(["$120.50", "SAR 80.25", "", "€45.10", "60.00"]))
+        self.assertEqual(report["analysis_blocked_columns"], ["total_spend"])
+        self.assertEqual(report["safe_currency_columns"], [])
+
+        key = "total_spend (column 2)"
+        # NaN in the interface is sent as leave_missing
+        response = self.apply(report, {"strategies": {key: "leave_missing"}})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["missing_values_by_column"], {key: 1})
+        values = self.saved_column(report["dataset_id"])
+        self.assertEqual([values[0], values[1], values[3]], ["$120.50", "SAR 80.25", "€45.10"])
+
+    def test_forced_currency_removal_on_mixed_values_is_rejected(self):
+        report = self.upload(make_csv(["SAR 120.50", "80.25", "", "45.10"]))
+        key = "total_spend (column 2)"
+        response = self.apply(report, {
+            "numeric_columns": [key], "format_decisions": {key: ["clean_currency"]},
+            "strategies": {key: "mean"},
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("one consistent currency", response.get_json()["error"])
+
+    def test_report_for_clean_single_issue_and_all_issue_datasets(self):
+        clean = self.upload("name,score\nA,1\nB,2\nC,3\n")
+        self.assertFalse(clean["has_issues"])
+
+        only_missing = self.upload("name,score\nA,1\nB,\nC,3\n")
+        self.assertEqual(only_missing["missing_values_by_column"], {"score (column 2)": 1})
+        self.assertEqual(only_missing["invalid_formats"]["columns"], {})
+        self.assertEqual(only_missing["duplicate_rows"]["total"], 0)
+
+        all_three = self.upload("name,score\nA,1\nB,\nC,abc\nA,1\nD,4\nE,5\n")
+        self.assertEqual(all_three["missing_values_by_column"], {"score (column 2)": 1})
+        self.assertEqual(all_three["invalid_formats"]["columns"], {"score (column 2)": 1})
+        self.assertEqual(all_three["duplicate_rows"]["total"], 1)
+
+
+class MissingValueRuleTests(unittest.TestCase):
+    def test_final_release_missing_tokens_are_case_insensitive(self):
+        tokens = ["", "null", "none", "na", "n/a", "nan", "-", "--", "unknown", "error"]
+        for token in tokens:
+            for variant in (token, token.upper(), f"  {token.title()}  "):
+                self.assertTrue(is_missing_value(variant), variant)
+        for value in ("0", "N/A value", "known", "zero"):
+            self.assertFalse(is_missing_value(value), value)
+
+    def test_threshold_flags_only_columns_above_twenty_percent(self):
+        import pandas as pd
+        dataframe = pd.DataFrame({
+            "exactly_20": ["a", "b", "c", "d", None],
+            "above_20": ["a", "b", "c", None, None],
+        })
+        result = calculate_missing_percentage(dataframe, detect_missing_values(dataframe))
+        self.assertEqual(result["threshold"], 20)
+        flagged = [item["column"] for item in result["exceeded_columns"]]
+        self.assertEqual(flagged, ["above_20 (column 2)"])
+
+
+class StartupWithoutGeminiKeyTests(unittest.TestCase):
+    def test_ai_service_imports_and_falls_back_without_api_key(self):
+        script = (
+            "import services.ai_service as ai\n"
+            "assert ai.client is None\n"
+            "try:\n"
+            "    ai.get_gemini_client()\n"
+            "    raise SystemExit('expected an error')\n"
+            "except RuntimeError as error:\n"
+            "    assert 'GEMINI_API_KEY' in str(error)\n"
+            "text, error = ai.get_ai_quick_examples('test prompt', timeout=2)\n"
+            "assert text is None and error\n"
+            "print('ok')\n"
+        )
+        environment = {**os.environ, "GEMINI_API_KEY": ""}
+        with TemporaryDirectory() as folder:  # no .env file in this folder
+            result = subprocess.run(
+                [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(BACKEND_DIR)!r})\n{script}"],
+                cwd=folder, env=environment, capture_output=True, text=True, timeout=120,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ok", result.stdout)
+
+
+class RequirementsTests(unittest.TestCase):
+    def test_requirements_list_every_third_party_package(self):
+        lines = (BACKEND_DIR / "requirements.txt").read_text().splitlines()
+        packages = {line.split(">=")[0].split("<")[0].strip().lower()
+                    for line in lines if line.strip() and not line.startswith("#")}
+        expected = {"flask", "flask-jwt-extended", "flask-sqlalchemy", "python-dotenv", "psycopg2-binary",
+                    "pandas", "numpy", "openpyxl", "xlrd", "matplotlib", "pillow", "reportlab", "google-genai"}
+        self.assertEqual(expected - packages, set())
+
+
+if __name__ == "__main__":
+    unittest.main()

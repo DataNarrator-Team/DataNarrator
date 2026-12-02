@@ -31,10 +31,21 @@ GEMINI_API_KEY = os.getenv(
 
 GEMINI_MODEL = "gemini-3.6-flash"
 
-# Initialize Gemini client
-client = genai.Client(
-    api_key=GEMINI_API_KEY
-)
+# Initialize Gemini client only when an API key is available.
+# Without a key the backend still starts, and the local fallback results are used.
+if GEMINI_API_KEY:
+    client = genai.Client(api_key=GEMINI_API_KEY)
+else:
+    client = None
+    print("[AI] GEMINI_API_KEY is not set. Local fallback results will be used.")
+
+
+# Return the Gemini client, or raise a clear error when it is not configured.
+# Every caller already catches errors and switches to its local fallback.
+def get_gemini_client():
+    if client is None:
+        raise RuntimeError("Gemini is not configured (GEMINI_API_KEY is missing).")
+    return client
 
 
 # Supported analysis types
@@ -144,7 +155,7 @@ def get_ai_column_recommendation(
     prompt
 ):
 
-    response = client.models.generate_content(
+    response = get_gemini_client().models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt
     )
@@ -384,7 +395,7 @@ def generate_content_with_deadline(prompt, timeout, config=None):
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         future = executor.submit(
-            client.models.generate_content, model=GEMINI_MODEL, contents=prompt, config=options
+            get_gemini_client().models.generate_content, model=GEMINI_MODEL, contents=prompt, config=options
         )
         return future.result(timeout=timeout)
     finally:
@@ -1435,7 +1446,7 @@ def get_ai_visualization_recommendation(
 
     try:
 
-        response = client.models.generate_content(
+        response = get_gemini_client().models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt
         )
@@ -2305,7 +2316,7 @@ def get_ai_visualization_recommendation(
 
     try:
 
-        response = client.models.generate_content(
+        response = get_gemini_client().models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt
         )

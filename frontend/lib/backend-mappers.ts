@@ -606,6 +606,10 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
         ? "leave_missing"
         : recByColumn[columnName]?.recommended_strategy || (dataType === "numeric" ? "mean" : "mode"),
       percentage,
+      // Values still contain currency symbols or units (the backend blocks Mean for these)
+      hasCurrencyOrUnits: Boolean(inspect?.analysis_blocked_columns?.includes(columnName)),
+      // The backend confirmed one consistent currency that can be removed safely
+      canConvertCurrency: Boolean(inspect?.safe_currency_columns?.includes(columnName)),
       isExceededLimit: percentage !== undefined ? percentage > threshold : false,
       limitThreshold: threshold,
     }

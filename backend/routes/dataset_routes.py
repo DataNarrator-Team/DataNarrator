@@ -1003,11 +1003,17 @@ def recommend_dataset_columns(dataset_id):
         context
     )
 
-    # Get and validate AI recommendation
-    recommendation = get_validated_ai_column_recommendation(
-        prompt,
-        context["columns"]
-    )
+    # Get and validate AI recommendation (return a clear error instead of a crash)
+    try:
+        recommendation = get_validated_ai_column_recommendation(
+            prompt,
+            context["columns"]
+        )
+    except Exception as error:
+        print(f"[AI Column Recommendation] Gemini request failed: {error}")
+        return {
+            "error": "AI column recommendation is unavailable right now. Please select columns manually."
+        }, 503
 
     t_ai = time.perf_counter() - t_ai_start
     print(f"[CONCURRENT TIMING] Background AI Column Recommendation: {t_ai:.4f}s ({t_ai*1000:.1f}ms)", flush=True)

@@ -1659,7 +1659,11 @@ def apply_missing_value_strategies(
 
         if strategy in ("mean", "median"):
             if has_labelled_measurements(observations):
-                raise CleaningValidationError(f"{column} still contains currency or units. Choose Leave Missing or clean the format first.")
+                raise CleaningValidationError(
+                    f"{column} still contains currency or units, so {strategy} cannot be calculated. "
+                    "Select Clean Currency & Separators in Wrong Format Errors if it is offered, "
+                    "or choose NaN to keep these cells missing."
+                )
             observations = observations[~observations.map(lambda value: isinstance(value, (bool, np.bool_)))]
             numbers = pd.to_numeric(observations, errors="coerce")
             valid_numbers = numbers[np.isfinite(numbers)]
