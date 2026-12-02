@@ -151,6 +151,22 @@ class CleaningApiTests(unittest.TestCase):
         self.assertEqual(all_three["duplicate_rows"]["total"], 1)
 
 
+    def test_number_words_are_reported_and_converted(self):
+        csv_text = "item,quantity\n" + "".join(f"i{n},{n}\n" for n in range(1, 120)) + "x,twelve\ny,Three\n"
+        report = self.upload(csv_text)
+        # Detected from all rows, even when the words are far beyond the preview
+        self.assertEqual(report["word_number_columns"], {"quantity": {"original": "twelve", "number": 12}})
+
+        key = "quantity (column 2)"
+        response = self.apply(report, {"numeric_columns": [key],
+                                       "format_decisions": {key: ["convert_words", "integer"]}})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["invalid_formats"]["columns"], {})
+        with self.app.app_context():
+            dataset = db.session.get(Dataset, report["dataset_id"])
+            values = read_saved_dataset(dataset.file_path)["quantity"].tolist()
+        self.assertEqual(values[-2:], [12, 3])
+
 class MissingValueRuleTests(unittest.TestCase):
     def test_final_release_missing_tokens_are_case_insensitive(self):
         tokens = ["", "null", "none", "na", "n/a", "nan", "-", "--", "unknown", "error"]
@@ -171,6 +187,26 @@ class MissingValueRuleTests(unittest.TestCase):
         flagged = [item["column"] for item in result["exceeded_columns"]]
         self.assertEqual(flagged, ["above_20 (column 2)"])
 
+
+
+class FallbackQuickExampleTests(unittest.TestCase):
+    def test_fallback_prefers_money_measure_and_never_shares_days(self):
+        import pandas as pd
+        from services.ai_service import generate_fallback_quick_examples
+        dataframe = pd.DataFrame({
+            "order_date": pd.date_range("2025-01-01", periods=12, freq="MS").strftime("%Y-%m-%d"),
+            "branch": ["Riyadh", "Jeddah", "Dammam"] * 4,
+            "total_spend": [120.5, 80.0, 95.25, 130.0, 70.5, 99.0, 140.0, 60.0, 101.0, 150.0, 75.0, 98.0],
+            "delivery_days": [1, 2, 3, 1, 2, 4, 1, 2, 3, 2, 1, 5],
+        })
+        examples = generate_fallback_quick_examples(dataframe=dataframe)
+        self.assertTrue(1 <= len(examples) <= 3)
+        for example in examples:
+            self.assertNotIn("delivery_days", example["columns"], example)
+        # Days cannot be added up into shares, even when they are the only measure
+        days_only = dataframe.drop(columns=["total_spend", "order_date"])
+        for example in generate_fallback_quick_examples(dataframe=days_only):
+            self.assertNotEqual(example.get("visualization_type"), "stacked_proportional_bar")
 
 class StartupWithoutGeminiKeyTests(unittest.TestCase):
     def test_ai_service_imports_and_falls_back_without_api_key(self):

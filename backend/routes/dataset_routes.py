@@ -42,6 +42,7 @@ from services.dataset_service import (
     apply_missing_value_strategies,
     has_labelled_measurements,
     can_remove_currency,
+    find_word_number_samples,
     save_uploaded_file,
     get_dataset_for_user,
     read_saved_dataset,
@@ -233,6 +234,7 @@ def inspect_dataset_dataframe(dataframe, timing_details=None):
             column for position, column in enumerate(dataframe.columns)
             if column in blocked_columns and can_remove_currency(dataframe.iloc[:, position])
         ],
+        "word_number_columns": find_word_number_samples(dataframe, inferred_types),
         "duplicate_analysis": duplicate_analysis,
         "duplicate_rows": duplicate_rows_result,
         "data_types": data_types,

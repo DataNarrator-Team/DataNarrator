@@ -599,6 +599,28 @@ def can_remove_currency(values):
     ))
 
 
+def find_word_number_samples(dataframe, inferred_types):
+    """Return one example for each numeric column that has numbers written as words.
+
+    Example result: {"quantity": {"original": "twelve", "number": 12}}
+    The Cleaning Studio uses it to offer "Convert Words to Numbers".
+    """
+    samples = {}
+    for position, column in enumerate(dataframe.columns):
+        column_data = dataframe.iloc[:, position]
+        if inferred_types.get(f"{column} (column {position + 1})") != "numeric":
+            continue
+        if pd.api.types.is_numeric_dtype(column_data):
+            continue
+        for value in column_data:
+            if isinstance(value, str) and not is_clean_numeric_format(value):
+                number = word_to_number(value)
+                if number is not None:
+                    samples[str(column)] = {"original": value.strip(), "number": number}
+                    break
+    return samples
+
+
 def is_numeric_candidate_value(val):
     """التحقق مما إذا كانت القيمة تمثل رقماً أو صيغة رقمية (مع عملات أو فواصل أو سالبة أو كلمات رقمية)"""
     if val is None or pd.isna(val) or is_missing_value(val):

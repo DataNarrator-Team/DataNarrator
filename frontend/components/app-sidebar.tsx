@@ -248,15 +248,15 @@ export function AppSidebar() {
             }`}
           >
             <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-[#4a7ff7]/10 text-[#4a7ff7] dark:bg-[#4a7ff7]/20 dark:text-[#6ba1ff] font-bold text-xs uppercase group-hover:scale-105 transition shadow-2xs">
-              {((profile?.displayName || "Shahad Saif").trim().charAt(0) || "S").toUpperCase()}
+              {((profile?.displayName || profile?.username || "").trim().charAt(0) || "U").toUpperCase()}
             </div>
             {open && (
               <div className="overflow-hidden min-w-0 text-left flex-1">
                 <p className="text-xs font-bold text-slate-800 dark:text-zinc-100 truncate group-hover:text-[#4a7ff7] transition">
-                  {profile?.displayName || "Shahad Saif"}
+                  {profile?.displayName || profile?.username || "User"}
                 </p>
                 <p className="text-[10px] font-mono text-slate-400 dark:text-zinc-400 truncate">
-                  @{profile?.username || "shahad_saif"}
+                  @{profile?.username || ""}
                 </p>
               </div>
             )}

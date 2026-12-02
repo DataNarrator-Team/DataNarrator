@@ -809,7 +809,7 @@ function SuccessCard({
 // 3. Main Container Component (UploadWorkspace)
 // ==========================================
 
-export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: string }) {
+export function UploadWorkspace({ userName = "" }: { userName?: string }) {
   const router = useRouter()
   const { isLoggedIn, isLoading: isAuthLoading } = useAuth()
 
