@@ -202,7 +202,7 @@ class RequirementsTests(unittest.TestCase):
         packages = {line.split(">=")[0].split("<")[0].strip().lower()
                     for line in lines if line.strip() and not line.startswith("#")}
         expected = {"flask", "flask-jwt-extended", "flask-sqlalchemy", "python-dotenv", "psycopg2-binary",
-                    "pandas", "numpy", "openpyxl", "xlrd", "matplotlib", "pillow", "reportlab", "google-genai"}
+                    "sqlalchemy", "pandas", "numpy", "openpyxl", "xlrd", "matplotlib", "pillow", "reportlab", "google-genai"}
         self.assertEqual(expected - packages, set())
 
 

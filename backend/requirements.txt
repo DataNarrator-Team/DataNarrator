@@ -1,6 +1,9 @@
 flask>=3.0
 flask-jwt-extended>=4.6
 flask-sqlalchemy>=3.1
+# SQLAlchemy 2.1 switched postgresql:// URLs to the psycopg 3 driver;
+# this project uses psycopg2-binary, so stay on the 2.0 series.
+sqlalchemy>=2.0,<2.1
 python-dotenv>=1.0
 psycopg2-binary>=2.9
 # The services compare string columns with dtype == "object"; pandas 3 changed
