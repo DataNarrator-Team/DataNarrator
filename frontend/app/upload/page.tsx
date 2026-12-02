@@ -9,7 +9,7 @@ export const metadata: Metadata = {
 
 export default function UploadPage() {
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#f8fafc] dark:bg-[#181a20]">
+    <div className="flex h-dvh w-full overflow-hidden bg-[#f8fafc] dark:bg-[#181a20]">
       <AppSidebar />
       <UploadWorkspace />
     </div>

@@ -176,6 +176,7 @@ export const PRESETS_BY_TYPE: Record<"text" | "numeric" | "date" | "identifier",
   ],
   numeric: [
     { value: "mean", label: "mean", tooltip: "Impute missing values with Mean (Average of numeric values in this column)" },
+    { value: "median", label: "median", tooltip: "Fill missing values with the median of this column" },
     { value: "NaN", label: "NaN", tooltip: "Not a Number (standard numeric missing value)" },
     { value: "null", label: "null", tooltip: "Standard null internal marker" },
     { value: "None", label: "None", tooltip: "General None marker" },
@@ -187,24 +188,21 @@ export const PRESETS_BY_TYPE: Record<"text" | "numeric" | "date" | "identifier",
     { value: "None", label: "None", tooltip: "General None placeholder" },
   ],
   identifier: [
-    { value: "leave_missing", label: "Leave Missing", tooltip: "Keep missing values as they are" },
+    { value: "null", label: "null", tooltip: "Keep missing identifiers as null" },
   ],
 }
 
-export function getDefaultFillForType(type: "text" | "numeric" | "date" | "identifier", defaultFill?: string): string {
-  if (type === "identifier") {
-    return "leave_missing"
-  }
-  if (defaultFill) {
-    const lower = defaultFill.toLowerCase()
-    if (lower === "mean") return "mean"
-    if (lower === "mode") return "mode"
-    if (lower === "null" || lower === "none" || lower === "nan" || lower === "nat" || lower === "n/a") {
-      return type === "numeric" ? "mean" : "mode"
-    }
-    return defaultFill
-  }
-  return type === "numeric" ? "mean" : "mode"
+export function getDefaultFillForType(
+  type: "text" | "numeric" | "date" | "identifier",
+  defaultFill?: string,
+): string {
+  if (type === "numeric") return "mean"
+  if (type === "text") return "mode"
+  if (type === "identifier") return "null"
+
+  const recommended = defaultFill?.toLowerCase()
+  if (recommended === "leave_missing") return "NaT"
+  return PRESETS_BY_TYPE.date.find((preset) => preset.value.toLowerCase() === recommended)?.value ?? "mode"
 }
 
 export function getMissingStats(item: MissingValueItem, totalRows: number = 350, threshold: number = 20) {
@@ -214,7 +212,9 @@ export function getMissingStats(item: MissingValueItem, totalRows: number = 350,
       : totalRows > 0
       ? Math.round((item.count / totalRows) * 100)
       : 0
-  const isExceeded = percentage > threshold
+  const isExceeded = totalRows > 0
+    ? item.count * 100 > totalRows * threshold
+    : percentage > threshold
 
   return {
     threshold,
@@ -396,7 +396,7 @@ export function DataValidationModal({
       <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={onClose} />
 
       {/* Main Data Quality Report Window */}
-      <div className="relative z-10 w-full max-w-5xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1e2026] shadow-2xl overflow-hidden">
+      <div className="relative z-10 w-full max-w-5xl max-h-[94dvh] flex flex-col rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1e2026] shadow-2xl overflow-hidden">
           {/* Header */}
           <div className="p-4 sm:p-5 pb-3.5 border-b border-slate-100 dark:border-zinc-800 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-3">
@@ -476,7 +476,7 @@ export function DataValidationModal({
 
           {/* Tabs Navigation - Sticky under header */}
           <div className="px-4 sm:px-6 bg-white dark:bg-[#1e2026] border-b border-slate-200 dark:border-zinc-800 shrink-0">
-            <div className="flex items-center gap-2 sm:gap-4 overflow-x-auto no-scrollbar -mb-px">
+            <div className="flex items-center gap-2 sm:gap-4 overflow-x-auto -mb-px">
               <button
                 type="button"
                 onClick={() => setActiveTab("missing")}
@@ -552,7 +552,7 @@ export function DataValidationModal({
           </div>
 
           {/* Scrollable Error Sections */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5 space-y-4">
             {!hasIssues ? (
               <CleanAlert onViewDataset={() => {
                 setInspectorTargetCol(undefined)
@@ -586,7 +586,7 @@ export function DataValidationModal({
                           >
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className={`size-2 rounded-full ${stats.isExceeded ? "bg-rose-500" : "bg-[#e99842]"}`} />
-                              <span className="font-mono font-bold">{m.columnName}</span>
+                              <span className="min-w-0 wrap-anywhere font-mono font-bold text-slate-900 dark:text-zinc-100">{m.columnName}</span>
                               {stats.isExceeded && (
                                 <span className="inline-flex items-center gap-1 rounded bg-rose-100 dark:bg-rose-950/80 px-1.5 py-0.5 text-[9px] font-bold text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-800">
                                   <AlertTriangle className="size-2.5 text-rose-600" />
@@ -639,7 +639,7 @@ export function DataValidationModal({
                         >
                           <div className="flex items-center gap-2">
                             <span className="size-2 rounded-full bg-[#4a7ff7]" />
-                            <span className="font-mono font-bold">{f.columnName}</span>
+                            <span className="min-w-0 wrap-anywhere font-mono font-bold text-slate-900 dark:text-zinc-100">{f.columnName}</span>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="text-[11px] font-bold text-blue-700 dark:text-sky-400">
@@ -899,6 +899,7 @@ export function DataCleaningModal({
   const [inspectorTargetCol, setInspectorTargetCol] = useState<string | undefined>()
   const [inspectorActiveIssue, setInspectorActiveIssue] = useState<ActiveIssue | null>(null)
   const [inspectorViewMode, setInspectorViewMode] = useState<InspectorViewMode>("all")
+  const rowCount = datasetMeta?.rowCount ?? 0
 
   useEffect(() => {
     if (!isOpen) {
@@ -948,7 +949,6 @@ export function DataCleaningModal({
 
   if (!isOpen) return null
 
-  const rowCount = datasetMeta?.rowCount ?? 0
   const colCount = datasetMeta?.colCount ?? datasetMeta?.columns?.length ?? 0
 
   const hasIssues = Boolean(
@@ -1035,7 +1035,7 @@ export function DataCleaningModal({
       <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={!isApplying ? onClose : undefined} />
 
       {/* Main Data Cleaning Modal */}
-      <div className="relative z-10 w-full max-w-5xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1e2026] shadow-2xl overflow-hidden">
+      <div className="relative z-10 w-full max-w-5xl max-h-[94dvh] flex flex-col rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1e2026] shadow-2xl overflow-hidden">
           {/* Applying Changes Loading Overlay */}
           {isApplying && (
             <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-white/90 dark:bg-[#1e2026]/90 backdrop-blur-xs p-8 text-center animate-in fade-in duration-150">
@@ -1113,7 +1113,7 @@ export function DataCleaningModal({
 
           {/* Tabs Navigation - Sticky under header */}
           <div className="px-4 sm:px-6 bg-white dark:bg-[#1e2026] border-b border-slate-200 dark:border-zinc-800 shrink-0">
-            <div className="flex items-center gap-2 sm:gap-4 overflow-x-auto no-scrollbar -mb-px">
+            <div className="flex items-center gap-2 sm:gap-4 overflow-x-auto -mb-px">
               <button
                 type="button"
                 onClick={() => reviewTab("missing")}
@@ -1192,7 +1192,7 @@ export function DataCleaningModal({
           </div>
 
           {/* Scrollable Content: Render ONLY selected tab */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5 space-y-4">
             {!hasIssues ? (
               <CleanAlert />
             ) : (
@@ -1215,12 +1215,10 @@ export function DataCleaningModal({
                     <div className="space-y-2.5">
                       {report?.missingValues?.map((item) => {
                         const colType = getColumnType(item)
-                        const presets = colType === "identifier"
-                          ? PRESETS_BY_TYPE.identifier
-                          : [...PRESETS_BY_TYPE[colType], PRESETS_BY_TYPE.identifier[0]]
+                        const presets = PRESETS_BY_TYPE[colType]
                         const stats = getMissingStats(item, rowCount, missingThreshold)
-                        const currentVal =
-                          missingFillValues[item.columnName] ?? getDefaultFillForType(colType, item.defaultFill)
+                        const defaultFill = getDefaultFillForType(colType, item.defaultFill)
+                        const currentVal = missingFillValues[item.columnName] ?? defaultFill
                         const isExcluded = currentVal === "__EXCLUDE__"
 
                         return (
@@ -1237,7 +1235,7 @@ export function DataCleaningModal({
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-2">
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span className={`size-2 rounded-full ${isExcluded ? "bg-rose-500" : stats.isExceeded ? "bg-rose-500" : "bg-[#e99842]"}`} />
-                                <span className={`font-mono font-bold ${isExcluded ? "line-through text-slate-400" : "text-slate-900 dark:text-zinc-100"}`}>
+                                <span className={`min-w-0 wrap-anywhere font-mono font-bold ${isExcluded ? "line-through text-slate-400" : "text-slate-900 dark:text-zinc-100"}`}>
                                   {item.columnName}
                                 </span>
                                 <span className="rounded px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase bg-slate-100 text-slate-700 dark:bg-zinc-800 dark:text-zinc-300">
@@ -1308,11 +1306,16 @@ export function DataCleaningModal({
                                     setCustomModeCols((prev) => ({ ...prev, [item.columnName]: false }))
                                     setMissingFillValues((prev) => ({
                                       ...prev,
-                                      [item.columnName]: isExcluded ? "leave_missing" : "__EXCLUDE__",
+                                      [item.columnName]: isExcluded ? defaultFill : "__EXCLUDE__",
                                     }))
                                   }}
-                                  className="rounded-lg border border-rose-300 px-2.5 py-1 font-semibold text-rose-700 dark:border-rose-800 dark:text-rose-300"
+                                  className={`rounded-lg border px-2.5 py-1 font-semibold ${
+                                    isExcluded
+                                      ? "border-rose-700 bg-rose-700 text-white"
+                                      : "border-rose-300 text-rose-700 dark:border-rose-800 dark:text-rose-300"
+                                  }`}
                                 >
+                                  {isExcluded && <Check aria-hidden="true" className="mr-1 inline-block size-3 align-middle" />}
                                   {isExcluded ? "Include in analysis" : "Exclude from analysis"}
                                 </button>
                               )}
@@ -1336,7 +1339,7 @@ export function DataCleaningModal({
                                     onClick={() => {
                                       setCustomModeCols((prev) => ({ ...prev, [item.columnName]: false }))
                                       if (colType === "identifier") {
-                                        setMissingFillValues((prev) => ({ ...prev, [item.columnName]: "leave_missing" }))
+                                        setMissingFillValues((prev) => ({ ...prev, [item.columnName]: defaultFill }))
                                       }
                                     }}
                                     className="text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-pointer p-0.5"
@@ -1356,7 +1359,7 @@ export function DataCleaningModal({
                                       type="button"
                                       onClick={() => {
                                         setCustomModeCols((prev) => ({ ...prev, [item.columnName]: true }))
-                                        if (presets.some((p) => p.value.toLowerCase() === (currentVal || "").toLowerCase())) {
+                                        if (isExcluded || presets.some((p) => p.value.toLowerCase() === currentVal.toLowerCase())) {
                                           setMissingFillValues((prev) => ({ ...prev, [item.columnName]: "" }))
                                         }
                                       }}
@@ -1436,7 +1439,7 @@ export function DataCleaningModal({
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2">
                                 <span className="size-2 rounded-full bg-[#4a7ff7]" />
-                                <span className="font-mono font-bold text-slate-900 dark:text-zinc-100">{item.columnName}</span>
+                                <span className="min-w-0 wrap-anywhere font-mono font-bold text-slate-900 dark:text-zinc-100">{item.columnName}</span>
                               </div>
 
                               <button

@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 export default function SettingsPage() {
   return (
-    <div className="relative flex h-screen w-screen overflow-hidden bg-white dark:bg-[#181a20]">
+    <div className="relative flex h-dvh w-full overflow-hidden bg-white dark:bg-[#181a20]">
       <DecorativeBackground />
       <AppSidebar />
       <SettingsWorkspace />

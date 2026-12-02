@@ -191,9 +191,9 @@ def change_password():
         get_jwt_identity()
     )
 
-    request_data = request.get_json()
+    request_data = request.get_json(silent=True)
 
-    if not request_data:
+    if not isinstance(request_data, dict):
 
         return {
             "error": (
@@ -236,6 +236,9 @@ def change_password():
                 "Password confirmation is required."
             )
         }, 400
+
+    if not isinstance(current_password, str) or not isinstance(new_password, str) or not 6 <= len(new_password) <= 128:
+        return {"error": "Use a current password and a new password of 6–128 characters."}, 400
 
     if new_password != confirm_password:
 

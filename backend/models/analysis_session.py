@@ -7,7 +7,7 @@ class AnalysisSession(db.Model):
     __tablename__ = "analysis_sessions"
 
     id = db.Column(
-        db.BigInteger,
+        db.BigInteger().with_variant(db.Integer(), "sqlite"),
         primary_key=True
     )
 
@@ -29,12 +29,12 @@ class AnalysisSession(db.Model):
     )
 
     selected_columns = db.Column(
-        JSONB,
+        JSONB().with_variant(db.JSON(), "sqlite"),
         nullable=False
     )
 
     visualization_recommendation = db.Column(
-        JSONB,
+        JSONB().with_variant(db.JSON(), "sqlite"),
         nullable=False
     )
 

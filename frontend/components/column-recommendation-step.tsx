@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useEffect, useMemo } from "react"
+import React, { useState, useMemo } from "react"
 import {
   Sparkles,
   ArrowRight,
@@ -8,6 +8,7 @@ import {
   Check,
   Bot,
   Database,
+  LoaderCircle,
 } from "lucide-react"
 import type { AnalyticalGoalBundle, ColumnDefinition } from "@/lib/dataset-models"
 
@@ -106,14 +107,14 @@ function QuickGoalCard({
     <button
       type="button"
       onClick={onSelect}
-      className={`group relative flex flex-col justify-start text-left p-4 rounded-2xl border-2 transition-all cursor-pointer ${
+      className={`group relative flex min-w-0 flex-col justify-start text-left p-3 sm:p-4 rounded-2xl border-2 transition-all cursor-pointer ${
         isSelected
           ? "border-[#4a7ff7] bg-blue-50/70 dark:bg-blue-950/30 shadow-sm ring-1 ring-[#4a7ff7]/30"
           : "border-slate-200/90 dark:border-zinc-700/90 bg-white dark:bg-[#282b34] hover:border-[#4a7ff7]/50 hover:bg-slate-50/80 dark:hover:bg-[#2e323d] shadow-2xs"
       }`}
     >
       <div className="flex items-center justify-between w-full mb-1.5 gap-2">
-        <span className="text-sm font-bold text-slate-800 dark:text-zinc-100 group-hover:text-[#4a7ff7] dark:group-hover:text-[#60a5fa]">
+        <span className="min-w-0 wrap-anywhere text-sm font-bold text-slate-800 dark:text-zinc-100 group-hover:text-[#4a7ff7] dark:group-hover:text-[#60a5fa]">
           {stripEmoji(goal.label)}
         </span>
         <span
@@ -127,7 +128,7 @@ function QuickGoalCard({
         </span>
       </div>
 
-      <p className="text-xs leading-relaxed text-slate-500 dark:text-zinc-400">
+      <p className="wrap-anywhere text-xs leading-relaxed text-slate-500 dark:text-zinc-400">
         {stripEmoji(goal.hint)}
       </p>
     </button>
@@ -156,7 +157,7 @@ function QuickGoalsSection({
         </span>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid max-h-[min(30dvh,14rem)] grid-cols-1 gap-3 overflow-y-auto sm:grid-cols-3">
         {goals.map((goal) => {
           const isSelected = selectedGoals.includes(goal)
 
@@ -294,6 +295,13 @@ function NavigationActionButtons({
   onConfirmSelection: () => void
   isValidating: boolean
 }) {
+  const loadingLabel = isValidating ? (
+    <span role="status" className="inline-flex items-center gap-2">
+      <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+      Finding suitable analysis types...
+    </span>
+  ) : null
+
   return (
     <footer className="sticky bottom-0 z-10 mt-3 flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-white pt-3 dark:border-zinc-800 dark:bg-[#22252c]">
       <button
@@ -305,7 +313,7 @@ function NavigationActionButtons({
         <span>Back</span>
       </button>
 
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         {!isMatchingAi ? (
           <>
             <button
@@ -323,8 +331,12 @@ function NavigationActionButtons({
               disabled={isValidating}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#4a7ff7] text-white text-xs font-semibold hover:bg-[#3870ec] shadow-sm cursor-pointer transition-colors"
             >
-              <span>{isValidating ? "Checking columns..." : `Continue (${selectedCount})`}</span>
-              <ArrowRight className="size-3.5" />
+              {loadingLabel ?? (
+                <>
+                  <span>Continue ({selectedCount})</span>
+                  <ArrowRight className="size-3.5" />
+                </>
+              )}
             </button>
           </>
         ) : (
@@ -334,9 +346,13 @@ function NavigationActionButtons({
             disabled={isValidating}
             className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#4a7ff7] text-white text-xs font-semibold hover:bg-[#3870ec] shadow-sm cursor-pointer transition-colors"
           >
-            <Sparkles className="size-3.5 text-[#e99842]" />
-            <span>{isValidating ? "Checking columns..." : "Use AI Recommendation"}</span>
-            <ArrowRight className="size-3.5" />
+            {loadingLabel ?? (
+              <>
+                <Sparkles className="size-3.5 text-[#e99842]" />
+                <span>Use AI Recommendation</span>
+                <ArrowRight className="size-3.5" />
+              </>
+            )}
           </button>
         )}
       </div>
@@ -358,7 +374,6 @@ export function ColumnRecommendationStep({
   initialGoals,
   onBack,
   onNext,
-  onSelectionChange,
 }: {
   columns?: ColumnDefinition[]
   goalBundles?: QuickGoalExample[]
@@ -369,7 +384,6 @@ export function ColumnRecommendationStep({
   initialGoals?: QuickGoalExample[]
   onBack: () => void
   onNext: (chosenCols: string[], selectedGoals?: QuickGoalExample[]) => void
-  onSelectionChange?: (chosenCols: string[], selectedGoals: QuickGoalExample[]) => void
 }) {
   const activeColumns = columns || []
   const availableGoals = goalBundles?.filter((goal) =>
@@ -385,10 +399,6 @@ export function ColumnRecommendationStep({
   })
   const recommendedColumns = useMemo(() => extractRecommendedColumnNames(columns), [columns])
   const selectedColumns = columnSelection ?? recommendedColumns
-
-  useEffect(() => {
-    onSelectionChange?.(selectedColumns, selectedGoals)
-  }, [selectedColumns, selectedGoals, onSelectionChange])
 
   function handleToggleColumn(colName: string): void {
     const nextColumns = toggleColumnInList(selectedColumns, colName)

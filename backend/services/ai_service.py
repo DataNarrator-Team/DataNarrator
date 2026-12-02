@@ -281,23 +281,22 @@ def get_validated_ai_column_recommendation(
 # ============================================================
 
 # Get dataset context for Quick Examples
-def get_quick_examples_context(dataframe):
-    dataframe = normalize_missing_values(dataframe)
-
+def get_quick_examples_context(dataframe, inferred_types=None):
     columns_info = []
 
     for position, column in enumerate(dataframe.columns):
-
+        values = dataframe.iloc[:, position]
+        inferred_type = inferred_types[position] if inferred_types is not None else infer_column_data_type(values)
         columns_info.append({
             "name": str(column),
-            "data_type": str(dataframe.iloc[:, position].dtype),
-            "analysis_role": get_quick_goal_column_role(dataframe.iloc[:, position]),
+            "data_type": str(values.dtype),
+            "analysis_role": inferred_type if inferred_type in ("datetime", "numeric") else "category",
         })
 
     # استخراج عينة صغيرة من البيانات
     sample_data = []
 
-    for _, row in dataframe.head(10).iterrows():
+    for _, row in normalize_missing_values(dataframe.head(10)).iterrows():
 
         sample_row = {}
 
@@ -463,7 +462,7 @@ def parse_ai_quick_examples(response_text):
 
 
 # Validate Quick Examples returned by Gemini
-def validate_ai_quick_examples(result, dataframe):
+def validate_ai_quick_examples(result, dataframe, roles_by_column=None):
     examples = result.get("quick_examples") if isinstance(result, dict) else None
     if not isinstance(examples, list):
         return []
@@ -471,6 +470,8 @@ def validate_ai_quick_examples(result, dataframe):
     validated = []
     used_combinations = set()
     used_labels = set()
+    if roles_by_column is None:
+        roles_by_column = {}
     for example in examples:
         if not isinstance(example, dict):
             continue
@@ -484,7 +485,9 @@ def validate_ai_quick_examples(result, dataframe):
             continue
         try:
             candidate = {**example, "label": label.strip(), "hint": hint.strip()}
-            goal, = validate_selected_goals(dataframe, dataframe.columns, [candidate])
+            goal, = validate_selected_goals(
+                dataframe, dataframe.columns, [candidate], roles_by_column=roles_by_column
+            )
         except ValueError:
             continue
 
@@ -503,7 +506,7 @@ def validate_ai_quick_examples(result, dataframe):
 
 
 # Rule-Based Fallback: Generate up to 3 Quick Examples dynamically from dataset columns
-def generate_fallback_quick_examples(file_path=None, dataframe=None):
+def generate_fallback_quick_examples(file_path=None, dataframe=None, inferred_types=None, roles_by_column=None):
     """
     Generate up to 3 valid rule-based Quick Examples based on column types and available data.
     Acts as a reliable fallback when the AI service fails, times out, or returns empty.
@@ -531,7 +534,7 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None):
     for position, col in enumerate(dataframe.columns):
         col_str = str(col)
         col_data = dataframe.iloc[:, position]
-        inferred = infer_column_data_type(col_data, column_name=col_str)
+        inferred = inferred_types[position] if inferred_types is not None else infer_column_data_type(col_data, column_name=col_str)
 
         if inferred == "numeric":
             numeric_cols.append(col_str)
@@ -544,6 +547,8 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None):
 
     examples = []
     used_combinations = set()
+    if roles_by_column is None:
+        roles_by_column = {}
 
     def add_example(label, hint, cols, visualization_type=None):
         if len(examples) >= 3:
@@ -557,7 +562,9 @@ def generate_fallback_quick_examples(file_path=None, dataframe=None):
         if visualization_type:
             candidate["visualization_type"] = visualization_type
         try:
-            goal, = validate_selected_goals(dataframe, dataframe.columns, [candidate])
+            goal, = validate_selected_goals(
+                dataframe, dataframe.columns, [candidate], roles_by_column=roles_by_column
+            )
         except ValueError:
             return
         used_combinations.add(key)
@@ -674,20 +681,36 @@ def generate_ai_quick_examples(file_path):
     if dataframe is None:
         return [], "Dataset could not be read."
 
+    inferred_types = [
+        infer_column_data_type(dataframe.iloc[:, position])
+        for position in range(len(dataframe.columns))
+    ]
+    roles_by_column = {}
+    for column, inferred_type in zip(dataframe.columns, inferred_types):
+        role = inferred_type if inferred_type in ("datetime", "numeric") else "category"
+        roles_by_column.setdefault(column, role)
+
     try:
-        context = get_quick_examples_context(dataframe)
+        context = get_quick_examples_context(dataframe, inferred_types)
         response_text, error = get_ai_quick_examples(build_quick_examples_prompt(context))
         if not error and response_text:
             result, parse_error = parse_ai_quick_examples(response_text)
-            if not parse_error:
-                examples = validate_ai_quick_examples(result, dataframe)
+            valid_response = isinstance(result, dict) and isinstance(result.get("quick_examples"), list)
+            if valid_response:
+                examples = validate_ai_quick_examples(result, dataframe, roles_by_column)
                 if examples:
                     return examples, None
+            else:
+                error = parse_error or "Gemini returned an invalid Quick Examples response."
         print("[Quick Examples] No usable AI examples. Activating fallback.")
-    except Exception as error:
-        print(f"[Quick Examples] Unexpected error in AI generation: {error}. Activating fallback.")
+    except Exception as exc:
+        print(f"[Quick Examples] Unexpected error in AI generation: {exc}. Activating fallback.")
+        error = "Quick Examples provider failed."
 
-    return generate_fallback_quick_examples(dataframe=dataframe), None
+    examples = generate_fallback_quick_examples(
+        dataframe=dataframe, inferred_types=inferred_types, roles_by_column=roles_by_column
+    )
+    return examples, None if examples else error
 
 
 # دمج الأعمدة من الأمثلة المختارة بدون تكرار
@@ -718,16 +741,18 @@ def merge_selected_quick_example_columns(quick_examples, selected_indices):
 # Get context for AI analysis recommendation
 def get_analysis_context(
     file_path,
-    selected_columns
+    selected_columns,
+    dataframe=None,
+    roles_by_column=None,
 ):
 
-    if file_path.endswith(".csv"):
+    if dataframe is None and file_path.endswith(".csv"):
 
         dataframe = pd.read_csv(
             file_path
         )
 
-    elif file_path.endswith(
+    elif dataframe is None and file_path.endswith(
         (".xlsx", ".xls")
     ):
 
@@ -735,23 +760,19 @@ def get_analysis_context(
             file_path
         )
 
-    else:
+    elif dataframe is None:
 
         raise ValueError(
             "Unsupported file format"
         )
 
       # توحيد Missing Values في نسخة من البيانات
-    dataframe = normalize_missing_values(dataframe)
-
     selected_data = dataframe[
         selected_columns
     ].copy()
 
     # Detect columns that represent dates
-    datetime_columns = detect_datetime_columns(
-        selected_data
-    )
+    datetime_columns = detect_datetime_columns(selected_data) if roles_by_column is None else ()
 
     column_types = {}
 
@@ -765,7 +786,10 @@ def get_analysis_context(
             column_types[column] = "numeric"
 
         # التحقق من أعمدة التاريخ باستخدام الاسم والموقع
-        elif f"{column} (column {position + 1})" in datetime_columns:
+        elif (
+            roles_by_column is not None and roles_by_column.get(column) == "datetime"
+            or f"{column} (column {position + 1})" in datetime_columns
+        ):
 
             column_types[column] = "date"
 
@@ -783,8 +807,7 @@ def get_analysis_context(
             .to_dict()
         ),
         "sample_data": (
-            selected_data
-            .head(20)
+            normalize_missing_values(selected_data.head(20))
             .to_dict(orient="records")
         )
     }
@@ -828,11 +851,13 @@ def get_quick_goal_type(column_roles, requested_type=None):
     return None
 
 
-def validate_selected_goals(dataframe, selected_columns, selected_goals, goal_errors=None):
+def validate_selected_goals(dataframe, selected_columns, selected_goals, goal_errors=None, roles_by_column=None):
     if not isinstance(selected_goals, list):
         raise ValueError("Selected goals must be a list.")
 
     validated_goals = []
+    if roles_by_column is None:
+        roles_by_column = {}
     for goal in selected_goals:
         if not isinstance(goal, dict):
             raise ValueError("Each selected goal must include its required columns.")
@@ -850,10 +875,12 @@ def validate_selected_goals(dataframe, selected_columns, selected_goals, goal_er
 
         roles = []
         for column in columns:
-            values = dataframe[column]
-            if isinstance(values, pd.DataFrame):
-                values = values.iloc[:, 0]
-            roles.append(get_quick_goal_column_role(values))
+            if column not in roles_by_column:
+                values = dataframe[column]
+                if isinstance(values, pd.DataFrame):
+                    values = values.iloc[:, 0]
+                roles_by_column[column] = get_quick_goal_column_role(values)
+            roles.append(roles_by_column[column])
         analysis_type = get_quick_goal_type(roles, goal.get("analysis_type"))
         if analysis_type is None:
             message = f"{label}: The selected columns do not match this Quick Example's analysis type."
@@ -917,7 +944,7 @@ ANALYSIS_OPTION_DEFINITIONS = {
 }
 
 
-def determine_compatible_analysis_options(dataframe, selected_columns):
+def determine_compatible_analysis_options(dataframe, selected_columns, roles_by_column=None):
     """
     Authoritative compatibility determination for the 5 frontend analytical approach cards:
     - trend: requires date/datetime column AND numeric column
@@ -931,12 +958,15 @@ def determine_compatible_analysis_options(dataframe, selected_columns):
     categorical_columns = []
 
     for col in selected_columns:
-        if col not in dataframe.columns:
-            continue
-        col_data = dataframe[col]
-        if isinstance(col_data, pd.DataFrame):
-            col_data = col_data.iloc[:, 0]
-        inferred = get_quick_goal_column_role(col_data)
+        if roles_by_column is not None and col in roles_by_column:
+            inferred = roles_by_column[col]
+        else:
+            if dataframe is None or col not in dataframe.columns:
+                continue
+            col_data = dataframe[col]
+            if isinstance(col_data, pd.DataFrame):
+                col_data = col_data.iloc[:, 0]
+            inferred = get_quick_goal_column_role(col_data)
 
         if inferred == "datetime":
             datetime_columns.append(col)
@@ -1211,12 +1241,23 @@ def generate_fallback_analysis_recommendation(
     }
 
 
+def get_analysis_eligibility(dataframe, selected_columns, selected_goals, goal_errors, roles_by_column=None):
+    goals = validate_selected_goals(
+        dataframe, selected_columns, selected_goals or [], goal_errors, roles_by_column
+    )
+    if goals:
+        return list(dict.fromkeys(goal["analysis_type"] for goal in goals)), goals
+    options = determine_compatible_analysis_options(dataframe, selected_columns, roles_by_column)
+    return options["compatible_ids"], goals
+
+
 def generate_ai_analysis_recommendation(
     context,
     dataframe,
     selected_columns,
     selected_goals=None,
     goal_errors=None,
+    roles_by_column=None,
 ):
     """
     Main entry point for Step 3 AI analysis recommendation:
@@ -1226,11 +1267,9 @@ def generate_ai_analysis_recommendation(
     4. Validates recommendation against compatible list.
     5. Falls back cleanly to deterministic rule-based recommendation on error/timeout.
     """
-    selected_goals = validate_selected_goals(dataframe, selected_columns, selected_goals or [], goal_errors)
-    if selected_goals:
-        compatible_ids = list(dict.fromkeys(goal["analysis_type"] for goal in selected_goals))
-    else:
-        compatible_ids = determine_compatible_analysis_options(dataframe, selected_columns)["compatible_ids"]
+    compatible_ids, selected_goals = get_analysis_eligibility(
+        dataframe, selected_columns, selected_goals, goal_errors, roles_by_column
+    )
 
     prompt = build_analysis_recommendation_prompt(
         context=context,

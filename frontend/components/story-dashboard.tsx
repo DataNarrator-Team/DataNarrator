@@ -1,6 +1,8 @@
 "use client"
 
 import React, { useState, useEffect, useMemo, useRef } from "react"
+import { useRouter } from "next/navigation"
+import { projectsApi, type ProjectSnapshot } from "@/lib/projects"
 import {
   Sparkles,
   ArrowLeft,
@@ -318,43 +320,63 @@ function StatsCardsRow({
 
   if (metrics.length === 0) return null
 
+  const columnCounts = [2, 3, 4].map((limit) =>
+    Math.ceil(metrics.length / Math.ceil(metrics.length / limit))
+  )
+  const [smallColumns, mediumColumns, wideColumns] = columnCounts
+
   return (
-    <div className={`grid gap-3 mb-5 ${
-      metrics.length >= 4
-        ? "grid-cols-2 md:grid-cols-4"
-        : metrics.length === 3
-        ? "grid-cols-1 sm:grid-cols-3"
-        : metrics.length === 2 ? "grid-cols-2" : "grid-cols-1"
-    }`}>
-      {metrics.map((m, index) => (
-        <div
-          key={index}
-          style={m.isWarm ? { borderColor: `${sColor}55` } : undefined}
-          className={`rounded-2xl border p-3.5 shadow-2xs transition-all ${
-            m.isWarm
-              ? "border-[#e99842]/40 bg-gradient-to-br from-white via-orange-50/20 to-amber-50/40 dark:from-zinc-900 dark:via-orange-950/20 dark:to-amber-950/20"
-              : "border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900"
-          }`}
-        >
-          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
-            <span className="min-w-0 break-words text-[11px] font-semibold text-slate-400 dark:text-zinc-500">
-              {simplifyMetricLabel(m.label)}
-            </span>
-            <span
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-bold shrink-0"
+    <div className="@container mb-5">
+      <div
+        className="storyboard-kpi-grid mx-auto grid auto-rows-fr gap-3"
+        style={{
+          "--small-tracks": smallColumns * 2,
+          "--medium-tracks": mediumColumns * 2,
+          "--wide-tracks": wideColumns * 2,
+        } as React.CSSProperties}
+      >
+        {metrics.map((m, index) => {
+          // Each card spans two tracks so the last row can start on a half-column.
+          const [smallStart, mediumStart, wideStart] = columnCounts.map((columns) => {
+            const remainder = metrics.length % columns
+            return remainder && index === metrics.length - remainder ? columns - remainder + 1 : "auto"
+          })
+          return (
+            <div
+              key={index}
               style={{
-                backgroundColor: m.isWarm ? (palette?.lightShade || "rgba(233, 152, 66, 0.2)") : `${pColor}18`,
-                color: m.isWarm ? tColor : pColor,
-              }}
+                "--small-start": smallStart,
+                "--medium-start": mediumStart,
+                "--wide-start": wideStart,
+                borderColor: m.isWarm ? `${sColor}55` : undefined,
+              } as React.CSSProperties}
+              className={`min-w-0 rounded-2xl border p-3.5 shadow-2xs transition-all ${
+                m.isWarm
+                  ? "border-[#e99842]/40 bg-gradient-to-br from-white via-orange-50/20 to-amber-50/40 dark:from-zinc-900 dark:via-orange-950/20 dark:to-amber-950/20"
+                  : "border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900"
+              }`}
             >
-              {simplifyMetricBadge(m.badge)}
-            </span>
-          </div>
-          <p className="text-lg font-bold text-slate-800 dark:text-zinc-100 tracking-tight">
-            {m.value}
-          </p>
-        </div>
-      ))}
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
+                <span className="min-w-0 break-words text-[11px] font-semibold text-slate-400 dark:text-zinc-500">
+                  {simplifyMetricLabel(m.label)}
+                </span>
+                <span
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-bold shrink-0"
+                  style={{
+                    backgroundColor: m.isWarm ? (palette?.lightShade || "rgba(233, 152, 66, 0.2)") : `${pColor}18`,
+                    color: m.isWarm ? tColor : pColor,
+                  }}
+                >
+                  {simplifyMetricBadge(m.badge)}
+                </span>
+              </div>
+              <p className="wrap-anywhere text-lg font-bold text-slate-800 dark:text-zinc-100 tracking-tight">
+                {m.value}
+              </p>
+            </div>
+          )
+        })}
+      </div>
     </div>
   )
 }
@@ -1648,7 +1670,7 @@ function InsightsBox({
               <h3 className="text-sm font-bold uppercase tracking-wider text-slate-800 dark:text-zinc-100">
                 What Your Data Reveals
               </h3>
-              <span className="rounded-full bg-purple-500/10 border border-purple-500/20 px-2.5 py-0.5 text-[10px] font-bold text-[#7c3aed] dark:text-purple-300 flex items-center gap-1.5">
+              <span role="status" className="rounded-full bg-purple-500/10 border border-purple-500/20 px-2.5 py-0.5 text-[10px] font-bold text-[#7c3aed] dark:text-purple-300 flex items-center gap-1.5">
                 <Sparkles className="size-3 animate-spin text-[#7c3aed]" />
                 Generating insights from your data...
               </span>
@@ -1883,12 +1905,23 @@ function InsightsBox({
 }
 
 // 6. Main Dashboard Container (StoryDashboard)
+export type StoryboardRequest = {
+  key: string
+  execution: ReturnType<typeof analysisApi.execute>
+  insights?: ReturnType<typeof analysisApi.generateInsights>
+}
+
 export function StoryDashboard({
   datasetMeta,
   analysisTypeId = "trend",
   selectedChartId,
   confirmedColumns = [],
   selectedGoals = [],
+  savedRequest,
+  projectId,
+  cleaningSummary,
+  restored,
+  savedNotice = false,
   onBack,
   onNewProject,
 }: {
@@ -1897,9 +1930,15 @@ export function StoryDashboard({
   selectedChartId?: string
   confirmedColumns?: string[]
   selectedGoals?: any[]
+  savedRequest?: React.RefObject<StoryboardRequest | null>
+  projectId?: string
+  cleaningSummary?: unknown
+  restored?: ProjectSnapshot
+  savedNotice?: boolean
   onBack: () => void
   onNewProject?: () => void
 }) {
+  const router = useRouter()
   const compatibleList = useMemo(() => (
     COMPATIBLE_CHARTS_BY_ANALYSIS[analysisTypeId] || COMPATIBLE_CHARTS_BY_ANALYSIS.trend
   ).filter((option) => option.id !== "stacked"), [analysisTypeId])
@@ -1910,10 +1949,10 @@ export function StoryDashboard({
       : compatibleList[0]?.id || "line"
 
   const [activeChartId, setActiveChartId] = useState<string>(initialChartId)
-  const [paletteKey, setPaletteKey] = useState<ChartPaletteKey>("warm")
+  const [paletteKey, setPaletteKey] = useState<ChartPaletteKey>(restored?.palette ?? "warm")
 
   useEffect(() => {
-    setPaletteKey(getStoredPalette())
+    if (!restored) setPaletteKey(getStoredPalette())
     const handlePaletteChange = () => {
       setPaletteKey(getStoredPalette())
     }
@@ -1923,7 +1962,7 @@ export function StoryDashboard({
       window.removeEventListener("datanarrator_palette_changed", handlePaletteChange)
       window.removeEventListener("storage", handlePaletteChange)
     }
-  }, [])
+  }, [restored])
 
   useEffect(() => {
     if (selectedChartId && compatibleList.some((c) => c.id === selectedChartId)) {
@@ -1937,13 +1976,13 @@ export function StoryDashboard({
   // Backend analysis: POST /analysis/execute (+ /analysis/visualization on chart switch)
   // ==============================================================================
   const backendId = datasetMeta?.backendId
-  const [backendResult, setBackendResult] = useState<any>(null)
-  const [backendStatus, setBackendStatus] = useState<"idle" | "loading" | "error" | "done">(backendId ? "loading" : "idle")
+  const [backendResult, setBackendResult] = useState<any>(restored?.result ?? null)
+  const [backendStatus, setBackendStatus] = useState<"idle" | "loading" | "error" | "done">(restored ? "done" : backendId ? "loading" : "idle")
   const [backendError, setBackendError] = useState<string | null>(null)
-  const [isInsightsLoading, setIsInsightsLoading] = useState(Boolean(backendId))
-  const [insightsResult, setInsightsResult] = useState<Awaited<ReturnType<typeof analysisApi.generateInsights>> | null>(null)
+  const [isInsightsLoading, setIsInsightsLoading] = useState(Boolean(backendId && !restored))
+  const [insightsResult, setInsightsResult] = useState<Awaited<ReturnType<typeof analysisApi.generateInsights>> | null>(restored?.insights ?? null)
   const [insightsError, setInsightsError] = useState(false)
-  const [extraVisualizations, setExtraVisualizations] = useState<Record<string, any>>({})
+  const [extraVisualizations, setExtraVisualizations] = useState<Record<string, any>>(restored?.visualizations ?? {})
   const [densityErrors, setDensityErrors] = useState<Record<string, string | null>>({})
   const [pendingCharts, setPendingCharts] = useState<Record<string, boolean>>({})
   const [runCounter, setRunCounter] = useState(0)
@@ -1952,35 +1991,33 @@ export function StoryDashboard({
   const [expandedChartKey, setExpandedChartKey] = useState<string | null>(null)
   const [pngExporting, setPngExporting] = useState<string | null>(null)
   const [pngError, setPngError] = useState("")
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">(savedNotice ? "saved" : "idle")
+  const [saveError, setSaveError] = useState("")
+  const saveRequest = useRef(false)
   const pngRequest = React.useRef(false)
   const expandedDialog = useRef<HTMLDialogElement>(null)
   const analysisScope = JSON.stringify([backendId, analysisTypeId, confirmedColumns, selectedGoals])
-  const trendIntervals = trendOverride.scope === analysisScope ? trendOverride.intervals : undefined
-  const previousScope = useRef<string | null>(null)
+  const trendIntervals = trendOverride.scope === analysisScope ? trendOverride.intervals : restored?.trendIntervals
+  const previousScope = useRef<string | null>(restored ? analysisScope : null)
 
   useEffect(() => {
     if (expandedChartKey && !expandedDialog.current?.open) expandedDialog.current?.showModal()
   }, [expandedChartKey])
 
-  // Track active session and abort controller to prevent duplicate AI requests and stale results
-  const activeSessionIdRef = useRef<number | null>(null)
-  const abortControllerRef = useRef<AbortController | null>(null)
+  // Responses are only displayed while their analysis is still active.
+  const activeSessionIdRef = useRef<number | null>(restored?.result.analysis_session_id ?? null)
   const chartRequests = useRef<Record<string, symbol>>({})
   const chartPromises = useRef(new Map<string, ReturnType<typeof analysisApi.visualization>>())
-  const executionRequest = useRef<{ key: string; promise: ReturnType<typeof analysisApi.execute> } | null>(null)
+  const localRequest = useRef<StoryboardRequest | null>(null)
+  const executionRequest = savedRequest ?? localRequest
 
   useEffect(() => {
     if (!backendId || confirmedColumns.length === 0) return
+    if (restored && !trendOverride.scope && runCounter === 0) return
     let cancelled = false
     const keepCharts = previousScope.current === analysisScope && activeSessionIdRef.current !== null
     previousScope.current = analysisScope
 
-    // Abort previous in-flight AI insight requests to prevent duplicate requests
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort()
-    }
-    const abortCtrl = new AbortController()
-    abortControllerRef.current = abortCtrl
     setIsRegrouping(keepCharts)
     setIsInsightsLoading(true)
     setInsightsResult(null)
@@ -1999,18 +2036,19 @@ export function StoryDashboard({
     const requested = ANALYSIS_TYPE_MAP[analysisTypeId] || "descriptive"
     const requestKey = JSON.stringify([analysisScope, trendIntervals, runCounter])
     if (executionRequest.current?.key !== requestKey) {
-      const promise = analysisApi
-        .execute(backendId, confirmedColumns, requested, selectedGoals, true, analysisTypeId, trendIntervals)
+      const execution = analysisApi
+        .execute(backendId, confirmedColumns, requested, selectedGoals, true, analysisTypeId, trendIntervals, restored ? projectId : undefined)
         .catch((err: any) => {
           const supported: string[] = err instanceof ApiError ? err.data?.supported_analysis_types || [] : []
           if (selectedGoals.length === 0 && supported.length && !supported.includes(requested)) {
-            return analysisApi.execute(backendId, confirmedColumns, supported[0], selectedGoals, true, undefined, trendIntervals)
+            return analysisApi.execute(backendId, confirmedColumns, supported[0], selectedGoals, true, undefined, trendIntervals, restored ? projectId : undefined)
           }
           throw err
         })
-      executionRequest.current = { key: requestKey, promise }
+      executionRequest.current = { key: requestKey, execution }
     }
-    executionRequest.current.promise
+    const request = executionRequest.current
+    request.execution
       .then((result) => {
         if (cancelled) return
         // Display charts, KPIs, and statistical results as soon as they are ready
@@ -2023,18 +2061,24 @@ export function StoryDashboard({
           activeSessionIdRef.current = sessionId
           setIsInsightsLoading(true)
 
-          // Generate AI insights asynchronously in background
-          analysisApi
-            .generateInsights(sessionId, abortCtrl.signal)
+          // Reuse the in-flight or completed insights when returning to this report.
+          if (!request.insights) {
+            const started = performance.now()
+            request.insights = analysisApi.generateInsights(sessionId).finally(() => {
+              performance.measure("DataNarrator explanation API round trip", { start: started })
+            })
+          }
+          request.insights
             .then((insightsData) => {
-              if (cancelled || abortCtrl.signal.aborted) return
+              if (cancelled) return
               if (activeSessionIdRef.current !== sessionId) return // Prevent stale results
 
               setInsightsResult(insightsData)
               setIsInsightsLoading(false)
             })
             .catch(() => {
-              if (cancelled || abortCtrl.signal.aborted) return
+              request.insights = undefined
+              if (cancelled) return
               if (activeSessionIdRef.current !== sessionId) return
               setInsightsError(true)
               setIsInsightsLoading(false)
@@ -2044,6 +2088,7 @@ export function StoryDashboard({
         }
       })
       .catch((err: any) => {
+        if (executionRequest.current === request) executionRequest.current = null
         if (cancelled) return
         setBackendError(err?.message || "The analysis could not be completed.")
         setBackendStatus("error")
@@ -2052,7 +2097,6 @@ export function StoryDashboard({
       })
     return () => {
       cancelled = true
-      abortCtrl.abort()
       chartRequests.current = {}
       chartPromises.current.clear()
     }
@@ -2071,7 +2115,7 @@ export function StoryDashboard({
   const activePalette = CHART_PALETTES[paletteKey]
 
   // Per-card chart selection state
-  const [cardSelections, setCardSelections] = useState<Record<string, string>>({})
+  const [cardSelections, setCardSelections] = useState<Record<string, string>>(restored?.chartSelections ?? {})
 
   const goalStories = useMemo(() => {
     const quickGoals = (datasetMeta?.goalBundles ?? []).filter(
@@ -2096,6 +2140,7 @@ export function StoryDashboard({
     actionRecommendation: insightsResult.recommended_action,
     explanationSource: insightsResult.explanation_source,
   } : storyConfig
+  const displayedMetrics = restored && backendResult === restored.result ? restored.metrics : storyConfig.metrics
 
   // Handle switching visualization on any chart card
   const handleSelectCardChart = async (card: StoryboardCard, optionId: string) => {
@@ -2308,8 +2353,11 @@ export function StoryDashboard({
     const visualization = CHART_ID_TO_VISUALIZATION[card.activeChartId]
     return card.backendChartId && visualization ? [{ chart_id: card.backendChartId, visualization_type: visualization }] : []
   })
-  const displayedNarrative = getPipelineStoryData(datasetMeta?.name, narrative.takeawayMessage, narrative.insights,
-    confirmedColumns, narrative.chartExplanation, narrative.actionRecommendation)
+  const savedNarrative = restored && backendResult === restored.result ? restored : undefined
+  const bottomLine = savedNarrative?.bottomLine ?? narrative.takeawayMessage
+  const nextStep = savedNarrative?.nextStep ?? narrative.actionRecommendation
+  const displayedNarrative = getPipelineStoryData(datasetMeta?.name, bottomLine, narrative.insights,
+    confirmedColumns, narrative.chartExplanation, nextStep)
   const backendExport: StoryboardExport | null = backendResult?.analysis_session_id && exportCharts.length && !isRegrouping
     ? {
         analysis_session_id: backendResult.analysis_session_id,
@@ -2317,7 +2365,7 @@ export function StoryDashboard({
         charts: exportCharts,
         metrics: (backendResult.result?.goal_results?.length
           ? buildUnifiedGoalKpis(backendResult.result.goal_results, true)
-          : storyConfig.metrics).map((metric) => ({
+          : displayedMetrics).map((metric) => ({
           label: simplifyMetricLabel(metric.label), value: metric.value, badge: simplifyMetricBadge(metric.badge),
           group: "group" in metric && typeof metric.group === "number" ? metric.group : undefined,
         })),
@@ -2373,6 +2421,43 @@ export function StoryDashboard({
     )
   }
 
+  const canSave = Boolean(projectId && datasetMeta && backendExport && insightsResult
+    && backendStatus === "done" && !isInsightsLoading && !Object.values(pendingCharts).some(Boolean))
+
+  async function saveProject() {
+    if (!canSave || !projectId || !datasetMeta || !insightsResult || saveRequest.current) return
+    saveRequest.current = true
+    setSaveState("saving")
+    setSaveError("")
+    try {
+      await projectsApi.save(projectId, {
+        version: 1,
+        dataset: datasetMeta,
+        cleaning: cleaningSummary ?? restored?.cleaning ?? null,
+        columns: confirmedColumns,
+        goals: selectedGoals,
+        analysisType: analysisTypeId,
+        chartId: activeChartId,
+        palette: paletteKey,
+        trendIntervals: trendIntervals ?? {},
+        chartSelections: Object.fromEntries(storyboardCards.map((card) => [card.key, card.activeChartId])),
+        visualizations: extraVisualizations,
+        metrics: displayedMetrics,
+        bottomLine: displayedNarrative.bottomLine,
+        nextStep: displayedNarrative.actionRecommendation,
+        result: backendResult,
+        insights: insightsResult,
+      })
+      setSaveState("saved")
+      if (!restored) router.replace(`/projects/${projectId}?saved=1`)
+    } catch (error) {
+      setSaveState("error")
+      setSaveError(error instanceof Error ? error.message : "Could not save the project. Please try again.")
+    } finally {
+      saveRequest.current = false
+    }
+  }
+
   return (
     <div className="w-full rounded-2xl border border-slate-200/80 dark:border-zinc-700 bg-white/85 dark:bg-[#22252c]/90 backdrop-blur-md p-6 sm:p-8 lg:p-9 shadow-sm relative">
       <TopNavigation
@@ -2413,7 +2498,7 @@ export function StoryDashboard({
       </div>
 
       <StatsCardsRow
-        metrics={storyConfig.metrics}
+        metrics={displayedMetrics}
         palette={activePalette}
         isLoading={backendStatus === "loading"}
       />
@@ -2422,16 +2507,16 @@ export function StoryDashboard({
       <div
         className={`grid gap-4 my-5 items-stretch ${
           storyboardCards.length >= 3
-            ? "grid-cols-1 md:grid-cols-2 lg:grid-cols-3"
+            ? "grid-cols-1 md:grid-cols-2 xl:grid-cols-3"
             : storyboardCards.length === 2
             ? "grid-cols-1 md:grid-cols-2"
-            : "grid-cols-1 max-w-4xl mx-auto"
+            : "mx-auto w-full max-w-4xl grid-cols-1"
         }`}
       >
         {storyboardCards.map((card) => (
           <div
             key={card.key}
-            className="rounded-2xl border border-slate-200/90 dark:border-zinc-700 bg-white dark:bg-[#22252c] p-4 shadow-2xs flex flex-col justify-between"
+            className="flex min-w-0 flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-3 shadow-2xs dark:border-zinc-700 dark:bg-[#22252c] sm:p-4"
           >
             <div>
               {/* Card Header: Number Badge, Title, and Subtitle */}
@@ -2547,12 +2632,12 @@ export function StoryDashboard({
       </div>
 
       <dialog ref={expandedDialog} onClose={() => setExpandedChartKey(null)} aria-labelledby="expanded-chart-title"
-        className="m-auto max-h-[90vh] w-[94vw] max-w-6xl overflow-auto rounded-2xl border border-slate-200 bg-white p-5 text-slate-800 shadow-xl backdrop:bg-slate-950/60 dark:border-zinc-700 dark:bg-[#22252c] dark:text-zinc-100 sm:p-8">
+        className="m-auto max-h-[94dvh] w-[94vw] max-w-6xl overflow-auto rounded-2xl border border-slate-200 bg-white p-5 text-slate-800 shadow-xl backdrop:bg-slate-950/60 dark:border-zinc-700 dark:bg-[#22252c] dark:text-zinc-100 sm:p-8">
         {expandedCard && (
           <>
             <div className="mb-4 flex items-start justify-between gap-3">
               <div>
-                <h3 id="expanded-chart-title" className="text-lg font-bold">{expandedCard.title}</h3>
+                <h3 id="expanded-chart-title" className="wrap-anywhere text-lg font-bold">{expandedCard.title}</h3>
                 <p className="text-sm text-slate-500 dark:text-zinc-400">
                   {expandedCard.options.find((option) => option.id === expandedCard.activeChartId)?.title}
                   {expandedCard.story.trendInterval && ` · ${expandedCard.story.trendInterval} grouping`}
@@ -2588,13 +2673,23 @@ export function StoryDashboard({
         <InsightsBox
           datasetName={datasetMeta?.name}
           chartExplanation={narrative.chartExplanation}
-          takeawayMessage={narrative.takeawayMessage}
+          takeawayMessage={bottomLine}
           insights={narrative.insights}
           confirmedColumns={confirmedColumns}
-          actionRecommendation={narrative.actionRecommendation}
+          actionRecommendation={nextStep}
           isLoading={backendStatus === "loading" || isInsightsLoading}
           explanationSource={narrative.explanationSource}
         />
+      )}
+      {projectId && (
+        <div className="mt-6 flex flex-wrap items-center justify-end gap-3 border-t border-slate-200 pt-4 dark:border-zinc-700">
+          {saveState === "error" && <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{saveError}</p>}
+          {saveState === "saved" && <p role="status" className="text-sm text-emerald-700 dark:text-emerald-300">Project saved.</p>}
+          <button type="button" disabled={!canSave || saveState === "saving"} onClick={saveProject}
+            className="rounded-xl bg-[#4a7ff7] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#3870ec] disabled:opacity-50">
+            {saveState === "saving" ? "Saving project..." : "Save Project"}
+          </button>
+        </div>
       )}
     </div>
   )

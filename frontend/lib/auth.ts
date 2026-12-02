@@ -1,11 +1,12 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { authApi, settingsApi, setToken, getToken } from "@/lib/api";
+import { ApiError, authApi, settingsApi, setToken, getToken } from "@/lib/api";
 
 export const STORAGE_KEY_AUTH = "datanarrator_user_logged_in";
 export const STORAGE_KEY_USER_PROFILE = "datanarrator_user_profile";
 export const EVENT_AUTH_CHANGED = "datanarrator_auth_changed";
+let checkedToken: string | null = null;
 
 export interface UserProfile {
   displayName: string;
@@ -25,16 +26,16 @@ const EMPTY_PROFILE: UserProfile = {
 export function getStoredUserProfile(): UserProfile {
   if (typeof window === "undefined") return EMPTY_PROFILE;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_USER_PROFILE);
+    const storage = sessionStorage.getItem(STORAGE_KEY_AUTH) === "true" ? sessionStorage : localStorage;
+    const raw = storage.getItem(STORAGE_KEY_USER_PROFILE);
     if (!raw) return EMPTY_PROFILE;
     const parsed = JSON.parse(raw);
     const username = parsed.username || "";
-    const isAdminUser = username.toLowerCase() === "admin" || parsed.role === "admin";
     return {
       displayName: parsed.displayName || parsed.display_name || username || "User",
       username,
       email: parsed.email || "",
-      role: isAdminUser ? "admin" : (parsed.role || "user"),
+      role: parsed.role === "admin" ? "admin" : "user",
     };
   } catch (e) {
     return EMPTY_PROFILE;
@@ -46,7 +47,8 @@ export function saveStoredUserProfile(profile: Partial<UserProfile>): void {
   try {
     const current = getStoredUserProfile();
     const updated = { ...current, ...profile };
-    localStorage.setItem(STORAGE_KEY_USER_PROFILE, JSON.stringify(updated));
+    const storage = sessionStorage.getItem(STORAGE_KEY_AUTH) === "true" ? sessionStorage : localStorage;
+    storage.setItem(STORAGE_KEY_USER_PROFILE, JSON.stringify(updated));
     window.dispatchEvent(new Event(EVENT_AUTH_CHANGED));
   } catch (e) {
     // ignore storage error
@@ -65,14 +67,19 @@ export function getIsLoggedIn(): boolean {
   }
 }
 
-export function setLoggedIn(loggedIn: boolean): void {
+export function setLoggedIn(loggedIn: boolean, remember = false): void {
   if (typeof window === "undefined") return;
   try {
     if (loggedIn) {
-      sessionStorage.setItem(STORAGE_KEY_AUTH, "true");
-    } else {
       sessionStorage.removeItem(STORAGE_KEY_AUTH);
       localStorage.removeItem(STORAGE_KEY_AUTH);
+      (remember ? localStorage : sessionStorage).setItem(STORAGE_KEY_AUTH, "true");
+    } else {
+      checkedToken = null;
+      sessionStorage.removeItem(STORAGE_KEY_AUTH);
+      localStorage.removeItem(STORAGE_KEY_AUTH);
+      localStorage.removeItem(STORAGE_KEY_USER_PROFILE);
+      sessionStorage.removeItem(STORAGE_KEY_USER_PROFILE);
       setToken(null);
     }
     window.dispatchEvent(new Event(EVENT_AUTH_CHANGED));
@@ -92,9 +99,9 @@ export function logout(): void {
 // ==============================================================================
 
 /** Log in against the backend, store the JWT and cache the user profile. */
-export async function loginWithBackend(identifier: string, password: string): Promise<UserProfile> {
+export async function loginWithBackend(identifier: string, password: string, remember = false): Promise<UserProfile> {
   const result = await authApi.login(identifier.trim(), password);
-  setToken(result.access_token);
+  setToken(result.access_token, remember);
   const role: "admin" | "user" = result.role === "admin" ? "admin" : "user";
 
   let profile: UserProfile = {
@@ -105,6 +112,7 @@ export async function loginWithBackend(identifier: string, password: string): Pr
   };
   try {
     const { profile: p } = await settingsApi.getProfile();
+    checkedToken = result.access_token;
     profile = {
       displayName: p.display_name || p.username,
       username: p.username,
@@ -115,8 +123,8 @@ export async function loginWithBackend(identifier: string, password: string): Pr
     // keep the minimal profile
   }
 
+  setLoggedIn(true, remember);
   saveStoredUserProfile(profile);
-  setLoggedIn(true);
   return profile;
 }
 
@@ -306,25 +314,51 @@ export function useAuth() {
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   useEffect(() => {
-    setIsLoggedInState(getIsLoggedIn());
-    setProfileState(getStoredUserProfile());
-    setIsLoading(false);
-
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    const expireSession = () => setLoggedIn(false);
     const handleAuthChange = () => {
-      setIsLoggedInState(getIsLoggedIn());
-      setProfileState(getStoredUserProfile());
+      clearTimeout(expiry);
+      const loggedIn = getIsLoggedIn();
+      if (loggedIn) {
+        try {
+          const token = getToken()!;
+          const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+          const remaining = JSON.parse(atob(payload)).exp * 1000 - Date.now();
+          if (!Number.isFinite(remaining) || remaining <= 0) {
+            expireSession();
+            return;
+          }
+          expiry = setTimeout(expireSession, remaining);
+          if (checkedToken !== token) {
+            checkedToken = token;
+            settingsApi.getProfile().catch((error) => {
+              if (getToken() === token && error instanceof ApiError && error.status === 404) expireSession();
+            });
+          }
+        } catch {
+          expireSession();
+          return;
+        }
+      }
+      setIsLoggedInState(loggedIn);
+      setProfileState(loggedIn ? getStoredUserProfile() : EMPTY_PROFILE);
     };
 
     window.addEventListener(EVENT_AUTH_CHANGED, handleAuthChange);
     window.addEventListener("storage", handleAuthChange);
+    window.addEventListener("datanarrator_session_expired", expireSession);
+    handleAuthChange();
+    setIsLoading(false);
 
     return () => {
       window.removeEventListener(EVENT_AUTH_CHANGED, handleAuthChange);
       window.removeEventListener("storage", handleAuthChange);
+      window.removeEventListener("datanarrator_session_expired", expireSession);
+      clearTimeout(expiry);
     };
   }, []);
 
-  const isAdmin = profile.role === "admin" || profile.username.toLowerCase() === "admin";
+  const isAdmin = isLoggedIn && profile.role === "admin";
 
   return {
     isLoggedIn,

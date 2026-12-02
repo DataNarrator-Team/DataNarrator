@@ -9,6 +9,7 @@ from collections import OrderedDict
 from threading import Lock
 
 from models.dataset import Dataset
+from models.project import Project
 from database.database import db
 
 from services.dataset_service import (
@@ -39,7 +40,7 @@ from services.dataset_service import (
     classify_columns,
     recommend_missing_value_strategy,
     apply_missing_value_strategies,
-    analysis_blocked_columns,
+    has_labelled_measurements,
     can_remove_currency,
     save_uploaded_file,
     get_dataset_for_user,
@@ -53,6 +54,7 @@ from services.ai_service import (
     build_column_recommendation_prompt,
     get_validated_ai_column_recommendation,
     generate_ai_quick_examples,
+    get_analysis_eligibility,
 )
 
 dataset_bp = Blueprint("dataset", __name__)
@@ -87,6 +89,35 @@ def saved_inspection(file_path):
         if report is not None:
             inspection_cache.move_to_end(key)
         return report
+
+
+def remove_replaced_dataset(file_path):
+    saved_reference = db.exists().where(Project.dataset_path == file_path)
+    if db.session.query(saved_reference).scalar() is not True:
+        os.remove(file_path)
+
+
+def inspection_analysis_roles(report):
+    if report is None:
+        return None
+    categories = report["column_categories"]
+    numeric = set(categories["numerical"])
+    dates = set(categories["datetime"])
+    roles = {}
+    for position, column in enumerate(report["column_names"], start=1):
+        key = f"{column} (column {position})"
+        role = "numeric" if key in numeric else "datetime" if key in dates else "category"
+        roles.setdefault(column, role)
+    return roles
+
+
+def validate_columns_from_inspection(report, selected_columns):
+    invalid = [
+        column for column in selected_columns
+        if not isinstance(column, str)
+        or column not in report["column_names"] or column in report["analysis_blocked_columns"]
+    ]
+    return {"is_valid": not invalid, "invalid_columns": invalid}
 
 
 def dataset_revision(file_path):
@@ -177,10 +208,11 @@ def inspect_dataset_dataframe(dataframe, timing_details=None):
     )
     timing_details["recommend_missing_value_strategy"] = time.perf_counter() - t0
 
-    blocked_columns = analysis_blocked_columns(dataframe, [
+    blocked_columns = [
         column for position, column in enumerate(dataframe.columns)
         if inferred_types[f"{column} (column {position + 1})"] == "numeric"
-    ])
+        and has_labelled_measurements(dataframe.iloc[:, position])
+    ]
     report = {
         "message": "Dataset read successfully",
         "rows": len(dataframe),
@@ -488,7 +520,7 @@ def correct_dates(dataset_id):
 
         # حذف الملف القديم بعد نجاح الحفظ
         if os.path.exists(old_file_path):
-            os.remove(old_file_path)
+            remove_replaced_dataset(old_file_path)
 
         return {
             "dataset_id": dataset_id,
@@ -557,7 +589,7 @@ def standardize_dates(dataset_id):
 
         # حذف الملف القديم بعد نجاح الحفظ
         if os.path.exists(old_file_path):
-            os.remove(old_file_path)
+            remove_replaced_dataset(old_file_path)
 
         return {
             "dataset_id": dataset_id,
@@ -631,7 +663,7 @@ def standardize_formats(dataset_id):
         db.session.commit()
 
         if os.path.exists(old_file_path):
-            os.remove(old_file_path)
+            remove_replaced_dataset(old_file_path)
 
         return {
             "dataset_id": dataset_id,
@@ -702,7 +734,7 @@ def correct_numeric_range(dataset_id):
 
         # حذف الملف القديم بعد نجاح الحفظ
         if os.path.exists(old_file_path):
-            os.remove(old_file_path)
+            remove_replaced_dataset(old_file_path)
 
         return {
             "dataset_id": dataset_id,
@@ -795,7 +827,7 @@ def clean_missing_values(dataset_id):
     # حذف الملف القديم بعد نجاح الحفظ وتحديث قاعدة البيانات
     try:
         if os.path.exists(old_file_path):
-            os.remove(old_file_path)
+            remove_replaced_dataset(old_file_path)
     except OSError:
         pass
 
@@ -1028,6 +1060,7 @@ def get_dataset_quick_examples(dataset_id):
 )
 @jwt_required()
 def select_dataset_columns(dataset_id):
+    started = time.perf_counter()
 
     # الحصول على معرف المستخدم من JWT
     user_id = int(get_jwt_identity())
@@ -1071,12 +1104,9 @@ def select_dataset_columns(dataset_id):
 
     # قراءة Dataset المحفوظ
     report = saved_inspection(dataset.file_path)
+    dataframe = None
     if report is not None:
-        invalid = [
-            column for column in selected_columns
-            if column not in report["column_names"] or column in report["analysis_blocked_columns"]
-        ]
-        validation_result = {"is_valid": not invalid, "invalid_columns": invalid}
+        validation_result = validate_columns_from_inspection(report, selected_columns)
     else:
         dataframe = read_saved_dataset(dataset.file_path)
         if dataframe is None:
@@ -1090,11 +1120,31 @@ def select_dataset_columns(dataset_id):
             "invalid_columns": validation_result["invalid_columns"]
         }, 400
 
-    return {
+    result = {
         "message": "Columns selected successfully.",
         "dataset_id": dataset.id,
         "selected_columns": selected_columns
-    }, 200
+    }
+    if "selected_goals" in request_data:
+        selected_goals = request_data["selected_goals"]
+        if not isinstance(selected_goals, list):
+            return {"error": "Selected goals must be a list."}, 400
+        if selected_goals and dataframe is None:
+            dataframe = read_saved_dataset(dataset.file_path)
+            if dataframe is None:
+                return {"error": "Could not read dataset."}, 400
+        goal_errors = []
+        try:
+            compatible_ids, _ = get_analysis_eligibility(
+                dataframe, selected_columns, selected_goals, goal_errors, inspection_analysis_roles(report)
+            )
+        except ValueError as error:
+            return {"error": str(error)}, 400
+        result["compatible_analysis_types"] = compatible_ids
+        result["goal_errors"] = goal_errors
+
+    duration_ms = (time.perf_counter() - started) * 1000
+    return result, 200, {"Server-Timing": f"eligibility;dur={duration_ms:.1f}"}
 
 # اكتشاف الصفوف المكررة في Dataset
 @dataset_bp.route("/dataset/<int:dataset_id>/detect-duplicate-rows", methods=["POST"])
@@ -1255,7 +1305,7 @@ def clean_dataset_request(dataset_id, data):
 
         # إزالة الملف القديم بعد نجاح الحفظ والـ commit فقط
         try:
-            os.remove(old_file_path)
+            remove_replaced_dataset(old_file_path)
         except FileNotFoundError:
             pass
         except OSError:

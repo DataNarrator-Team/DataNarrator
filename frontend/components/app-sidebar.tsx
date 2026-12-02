@@ -220,9 +220,11 @@ export function AppSidebar() {
   }
 
   return (
+    <>
+    {open && <div aria-hidden="true" className="w-16 shrink-0 sm:hidden" />}
     <aside
-      className={`sticky top-0 z-20 flex h-screen shrink-0 flex-col justify-between border-r border-slate-200/80 bg-white dark:border-zinc-700/60 dark:bg-[#1e2127] transition-all duration-300 select-none ${
-        open ? "w-64" : "w-16"
+      className={`sticky top-0 z-20 flex h-dvh shrink-0 flex-col justify-between overflow-y-auto border-r border-slate-200/80 bg-white dark:border-zinc-700/60 dark:bg-[#1e2127] transition-all duration-300 select-none ${
+        open ? "w-64 max-sm:fixed max-sm:left-0 max-sm:z-40 max-sm:shadow-xl" : "w-16"
       }`}
     >
       <div className="flex flex-col">
@@ -351,6 +353,7 @@ export function AppSidebar() {
         )}
       </div>
     </aside>
+    </>
   )
 }
 

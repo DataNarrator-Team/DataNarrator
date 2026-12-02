@@ -2,11 +2,15 @@ import json
 import sys
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 import pandas as pd
+from flask import Flask
+from flask_jwt_extended import JWTManager, create_access_token
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from routes import dataset_routes
 from services.ai_service import (
     determine_compatible_analysis_options,
     generate_ai_quick_examples,
@@ -78,6 +82,39 @@ class TestAiRecommendation(unittest.TestCase):
         goals = generate_fallback_quick_examples(dataframe=self.df)
         self.assertEqual(len(goals), 3)
         self.assertEqual(validate_selected_goals(self.df, self.df.columns, goals), goals)
+
+    def test_column_selection_returns_eligible_types_without_waiting_for_gemini(self):
+        app = Flask(__name__)
+        app.config["JWT_SECRET_KEY"] = "analysis-eligibility-test-secret-key"
+        JWTManager(app)
+        app.register_blueprint(dataset_routes.dataset_bp)
+        with app.app_context():
+            headers = {"Authorization": "Bearer " + create_access_token(identity="1")}
+        client = app.test_client()
+        columns = ["Category", "Sales", "Order_Date"]
+        report, _ = dataset_routes.inspect_dataset_dataframe(self.df)
+        with (
+            patch.object(dataset_routes, "get_dataset_for_user", return_value=SimpleNamespace(id=1, file_path="fixture.csv")),
+            patch.object(dataset_routes, "saved_inspection", return_value=report),
+            patch.object(dataset_routes, "read_saved_dataset", return_value=self.df) as read,
+            patch("services.ai_service.get_ai_analysis_recommendation") as gemini,
+        ):
+            manual = client.post("/dataset/1/select-columns", headers=headers, json={
+                "selected_columns": columns, "selected_goals": [],
+            })
+            self.assertEqual(manual.status_code, 200, manual.get_json())
+            self.assertEqual(
+                manual.get_json()["compatible_analysis_types"],
+                determine_compatible_analysis_options(self.df, columns)["compatible_ids"],
+            )
+            read.assert_not_called()
+            with_goal = client.post("/dataset/1/select-columns", headers=headers, json={
+                "selected_columns": columns,
+                "selected_goals": [{"label": "Compare sales", "columns": columns[:2], "analysis_type": "comparison"}],
+            })
+            self.assertEqual(with_goal.status_code, 200, with_goal.get_json())
+            self.assertEqual(with_goal.get_json()["compatible_analysis_types"], ["comparison"])
+            gemini.assert_not_called()
 
     def test_comparison_examples_describe_the_average_per_group(self):
         frame = pd.DataFrame({"Item": ["Salad", "Salad", "Cookie"], "Total Spent": [10, 20, 4]})

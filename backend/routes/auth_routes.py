@@ -1,5 +1,8 @@
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from sqlalchemy.exc import IntegrityError
+from database.database import db
+from models.user import User
 
 from services.auth_service import (
     create_user,
@@ -49,15 +52,21 @@ def register_user():
     # التحقق المبدئي من صيغة البريد الإلكتروني
     if "@" not in email or "." not in email.rsplit("@", 1)[-1]:
         return {"message": "Invalid email address."}, 400
+    if len(username) > 100 or len(email) > 150 or not 6 <= len(password) <= 128:
+        return {"message": "Use a valid username and email and a password of 6–128 characters."}, 400
+    if User.query.filter_by(email=email).first() is not None:
+        return {"message": "This email is already registered."}, 409
 
     # إنشاء بيانات المستخدم وحفظ الحساب
     prepared_user = create_user(username, email, password)
 
-    saved_user = save_user_to_database(
-        prepared_user["username"],
-        prepared_user["email"],
-        prepared_user["password"]
-    )
+    try:
+        saved_user = save_user_to_database(
+            prepared_user["username"], prepared_user["email"], prepared_user["password"]
+        )
+    except IntegrityError:
+        db.session.rollback()
+        return {"message": "This email is already registered."}, 409
 
     return {
         "message": "User registered successfully",
@@ -67,17 +76,20 @@ def register_user():
 # تسجيل دخول المستخدم
 @auth_bp.route("/login", methods=["POST"])
 def login_user():
-    user_data = request.get_json()
+    user_data = request.get_json(silent=True)
+    if not isinstance(user_data, dict):
+        return {"message": "A valid JSON object is required."}, 400
+    login = user_data.get("login")
+    password = user_data.get("password")
+    if not isinstance(login, str) or not login.strip() or not isinstance(password, str) or not password:
+        return {"message": "Login and password are required."}, 400
 
-    login = user_data["login"]
-    password = user_data["password"]
-
-    user = find_user_by_username_or_email(login)
+    user = find_user_by_username_or_email(login.strip())
 
     if user is None:
         return {
-            "message": "User not found"
-        }, 404
+            "message": "Invalid login or password."
+        }, 401
 
     password_is_correct = verify_user_password(
         password,
@@ -86,7 +98,7 @@ def login_user():
 
     if not password_is_correct:
         return {
-            "message": "Incorrect password"
+            "message": "Invalid login or password."
         }, 401
 
     # إنشاء رمز دخول للمستخدم

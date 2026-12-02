@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useEffect, useRef } from "react"
+import React from "react"
 import {
   BarChart3,
   TrendingUp,
@@ -15,8 +15,6 @@ import {
   Database,
 } from "lucide-react"
 import { DatasetMeta } from "@/lib/dataset-models"
-import { analysisApi } from "@/lib/api"
-import type { QuickGoalExample } from "./column-recommendation-step"
 
 export interface AnalysisTypeItem {
   id: string
@@ -390,142 +388,33 @@ function AnalysisActionControls({
 
 export function AnalysisType({
   datasetMeta,
-  confirmedColumns,
-  selectedGoals,
-  prefetchedRecommendation,
-  isRecommendationLoading = false,
-  fetchRecommendation,
+  recommendation,
+  compatibleTypes,
+  recommendationErrors,
+  isRecommendationLoading,
+  manualSelection,
+  onSelect,
   onBack,
   onGenerate,
-  onUpdateDatasetMeta,
 }: {
   datasetMeta?: DatasetMeta | null
-  confirmedColumns?: string[]
-  selectedGoals?: QuickGoalExample[]
-  prefetchedRecommendation?: AiRecommendationPayload | null
-  isRecommendationLoading?: boolean
-  fetchRecommendation?: (backendId: number, columns: string[], goals?: QuickGoalExample[]) => Promise<AiRecommendationPayload>
+  recommendation?: AiRecommendationPayload
+  compatibleTypes: string[]
+  recommendationErrors: string[]
+  isRecommendationLoading: boolean
+  manualSelection?: string
+  onSelect: (id: string) => void
   onBack: () => void
   onGenerate: (analysisTypeId: string, recommendationMeta?: { reason: string; source: string }) => void
-  onUpdateDatasetMeta?: (updater: (prev: DatasetMeta | null) => DatasetMeta | null) => void
 }) {
-  const [recommendedAnalysisId, setRecommendedAnalysisId] = useState<string>(
-    prefetchedRecommendation?.recommended_analysis_type || ""
-  )
-  const [recommendationReason, setRecommendationReason] = useState<string>(
-    prefetchedRecommendation?.reason || ""
-  )
-  const [recommendationSource, setRecommendationSource] = useState<"AI" | "Rule-Based Fallback" | "">(
-    prefetchedRecommendation?.recommendation_source || ""
-  )
-  const [compatibleTypes, setCompatibleTypes] = useState<string[]>(
-    prefetchedRecommendation?.compatible_analysis_types || []
-  )
-  const [selectedAnalysisId, setSelectedAnalysisId] = useState<string>(
-    prefetchedRecommendation?.recommended_analysis_type || ""
-  )
-  const [isLoadingRecommendation, setIsLoadingRecommendation] = useState<boolean>(
-    !prefetchedRecommendation && isRecommendationLoading
-  )
-  const [recommendationErrors, setRecommendationErrors] = useState<string[]>(
-    prefetchedRecommendation?.goal_errors || []
-  )
-  const [userHasManuallySelected, setUserHasManuallySelected] = useState<boolean>(false)
-
-  const userHasManuallySelectedRef = useRef<boolean>(false)
-  useEffect(() => {
-    userHasManuallySelectedRef.current = userHasManuallySelected
-  }, [userHasManuallySelected])
-
-  // Synchronize when prefetchedRecommendation becomes available or updates
-  useEffect(() => {
-    if (prefetchedRecommendation) {
-      setRecommendedAnalysisId(prefetchedRecommendation.recommended_analysis_type)
-      setRecommendationReason(prefetchedRecommendation.reason)
-      setRecommendationSource(prefetchedRecommendation.recommendation_source)
-      setCompatibleTypes(prefetchedRecommendation.compatible_analysis_types || [])
-      setRecommendationErrors(prefetchedRecommendation.goal_errors || [])
-      setIsLoadingRecommendation(false)
-
-      if (!userHasManuallySelectedRef.current) {
-        setSelectedAnalysisId(prefetchedRecommendation.recommended_analysis_type)
-      }
-    } else {
-      setIsLoadingRecommendation(isRecommendationLoading)
-    }
-  }, [prefetchedRecommendation, isRecommendationLoading])
-
-  // If no prefetched recommendation exists, fetch or attach to the active promise
-  useEffect(() => {
-    let isCancelled = false
-    const backendId = datasetMeta?.backendId
-
-    if (!backendId || !confirmedColumns || confirmedColumns.length === 0) {
-      setIsLoadingRecommendation(false)
-      return
-    }
-
-    // If already provided via prefetch, skip redundant fetch
-    if (prefetchedRecommendation) {
-      setIsLoadingRecommendation(false)
-      return
-    }
-
-    setIsLoadingRecommendation(true)
-    setRecommendationErrors([])
-
-    const requestPromise = fetchRecommendation
-      ? fetchRecommendation(backendId, confirmedColumns, selectedGoals)
-      : analysisApi.aiRecommend(backendId, confirmedColumns, selectedGoals)
-
-    requestPromise
-      .then((res) => {
-        if (isCancelled) return
-        const recId = res.recommended_analysis_type
-        const reason = res.reason
-        const source = res.recommendation_source
-        const compatible = res.compatible_analysis_types || []
-
-        setRecommendedAnalysisId(recId)
-        setRecommendationReason(reason)
-        setRecommendationSource(source)
-        setCompatibleTypes(compatible)
-        setRecommendationErrors(res.goal_errors || [])
-
-        // Only default the selection if the user hasn't manually clicked another card
-        if (!userHasManuallySelectedRef.current) {
-          setSelectedAnalysisId(recId)
-        }
-
-        // Keep datasetMeta in sync
-        if (onUpdateDatasetMeta) {
-          onUpdateDatasetMeta((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  recommendedAnalysisId: recId,
-                  analysisReason: reason,
-                }
-              : prev
-          )
-        }
-      })
-      .catch((err) => {
-        if (isCancelled) return
-        setCompatibleTypes([])
-        setRecommendationErrors([err instanceof Error ? err.message : "Could not load analysis options."])
-        console.error("AI recommendation request failed:", err)
-      })
-      .finally(() => {
-        if (!isCancelled) {
-          setIsLoadingRecommendation(false)
-        }
-      })
-
-    return () => {
-      isCancelled = true
-    }
-  }, [datasetMeta?.backendId, confirmedColumns, selectedGoals, prefetchedRecommendation, fetchRecommendation])
+  const recommendedAnalysisId = recommendation && compatibleTypes.includes(recommendation.recommended_analysis_type)
+    ? recommendation.recommended_analysis_type
+    : ""
+  const recommendationReason = recommendation?.reason ?? ""
+  const recommendationSource = recommendation?.recommendation_source ?? ""
+  const selectedAnalysisId = manualSelection && compatibleTypes.includes(manualSelection)
+    ? manualSelection
+    : recommendedAnalysisId || compatibleTypes[0] || ""
 
   // Build analysis options with recommendation state
   const analysisOptions = buildAnalysisOptionsWithRecommendation(
@@ -537,15 +426,11 @@ export function AnalysisType({
 
   // Single Responsibility Action Handlers
   function handleSelectOption(id: string): void {
-    setUserHasManuallySelected(true)
-    setSelectedAnalysisId(id)
+    onSelect(id)
   }
 
   function handleResetToRecommended(): void {
-    if (recommendedAnalysisId) {
-      setUserHasManuallySelected(false)
-      setSelectedAnalysisId(recommendedAnalysisId)
-    }
+    onSelect("")
   }
 
   function handleAcceptRecommended(): void {
@@ -573,7 +458,7 @@ export function AnalysisType({
 
   return (
     <div className="my-auto flex w-full max-w-xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
-      <AnalysisHeaderSection datasetName={datasetMeta?.name} isLoading={isLoadingRecommendation} />
+      <AnalysisHeaderSection datasetName={datasetMeta?.name} isLoading={isRecommendationLoading} />
 
       {recommendationErrors.length > 0 && (
         <div role="alert" className="mb-3 rounded-lg border border-amber-300 p-3 text-sm text-slate-700 dark:border-amber-700 dark:text-slate-200">

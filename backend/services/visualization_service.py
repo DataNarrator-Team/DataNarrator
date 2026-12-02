@@ -624,6 +624,10 @@ def execute_comparative_chart(dataframe, selected_columns, chart_type):
     from services.analysis_service import execute_comparative_analysis
 
     result = execute_comparative_analysis(dataframe, selected_columns)
+    return build_comparative_chart(result, chart_type)
+
+
+def build_comparative_chart(result, chart_type):
     if "error" in result:
         return None, result["error"]
 

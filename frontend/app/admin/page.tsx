@@ -28,7 +28,7 @@ export default function AdminPage() {
   // Protect route
   useEffect(() => {
     if (!isLoading && !isLoggedIn && !isDevPreview) {
-      router.replace("/");
+      router.replace("/signin");
     }
   }, [isLoggedIn, isLoading, router, isDevPreview]);
 
@@ -78,12 +78,12 @@ export default function AdminPage() {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#f8fafc] dark:bg-[#181a20]">
+    <div className="flex h-dvh w-full overflow-hidden bg-[#f8fafc] dark:bg-[#181a20]">
       {/* Sidebar Navigation matching user sidebar */}
       <AdminSidebar activeTab={activeTab} setActiveTab={setActiveTab} />
 
       {/* Main Dynamic View matching user workspace */}
-      <div className="relative flex flex-1 flex-col overflow-y-auto bg-white dark:bg-zinc-950 text-slate-800 dark:text-zinc-100">
+      <div className="relative flex min-w-0 flex-1 flex-col overflow-y-auto bg-white dark:bg-zinc-950 text-slate-800 dark:text-zinc-100">
         <DecorativeBackground />
 
         {activeTab === "requests" ? (

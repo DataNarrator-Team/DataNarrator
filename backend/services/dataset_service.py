@@ -950,6 +950,8 @@ def is_identifier_column(column_data, column_name=""):
     col_name = column_name or getattr(column_data, "name", "") or ""
     is_id_name = check_identifier_name(col_name)
     is_financial = check_numeric_measurement_name(col_name)
+    if is_financial and not is_id_name:
+        return False
 
     missing_mask = column_data.apply(is_missing_value)
     non_missing = column_data[~missing_mask]
@@ -964,9 +966,6 @@ def is_identifier_column(column_data, column_name=""):
         return False
 
     # إذا كان الاسم مالياً بوضوح ولم يكن اسم معرّف صريح، يبقى Numeric
-    if is_financial and not is_id_name:
-        return False
-
     # القاعدة 1: اسم العمود يدل بوضوح على معرّف أو هاتف أو هوية
     if is_id_name:
         return True

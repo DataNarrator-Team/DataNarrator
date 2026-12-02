@@ -698,7 +698,7 @@ def execute_outlier_analysis(dataframe, selected_columns):
     return result
 
 
-def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None):
+def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None, primary_goal=None, primary_result=None):
     """
     Executes specific statistical analysis for each selected goal / quick example.
     Supports 1, 2, or 3 goals dynamically.
@@ -709,7 +709,7 @@ def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None)
     if not selected_goals or not isinstance(selected_goals, list):
         return goal_results
 
-    datetime_cols_set = set(detect_datetime_columns(dataframe))
+    datetime_cols_set = None
     goal_methods = {
         "trend": ("trend", execute_comparative_analysis),
         "comparison": ("comparative", execute_comparative_analysis),
@@ -742,7 +742,9 @@ def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None)
             continue
         if isinstance(goal_type, str) and goal_type in goal_methods:
             analysis_type, execute_goal = goal_methods[goal_type]
-            if goal_type == "trend":
+            if goal is primary_goal and primary_result is not None:
+                goal_result = primary_result.copy()
+            elif goal_type == "trend":
                 goal_result = execute_goal(dataframe, valid_columns, trend_intervals)
             else:
                 goal_result = execute_goal(dataframe, valid_columns)
@@ -755,6 +757,8 @@ def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None)
             })
             continue
 
+        if datetime_cols_set is None:
+            datetime_cols_set = set(detect_datetime_columns(dataframe))
         num_cols = [c for c in valid_columns if pd.api.types.is_numeric_dtype(dataframe[c])]
         
         def _is_dt(col_name):

@@ -1,14 +1,14 @@
 "use client";
 
-import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { AuthView } from "@/components/auth-view";
 
 export default function SignInPage() {
   const router = useRouter();
 
-  useEffect(() => {
-    router.replace("/");
-  }, [router]);
-
-  return null;
+  return <AuthView openLogin onSuccess={(role) => {
+    const destination = new URLSearchParams(window.location.search).get("redirect") ?? "";
+    const allowed = /^\/(?:upload|settings|projects(?:\/[\da-f-]{36})?)$/i.test(destination);
+    router.replace(allowed ? destination : role === "admin" ? "/admin" : "/upload");
+  }} />;
 }

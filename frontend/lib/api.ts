@@ -21,15 +21,12 @@ export function getToken(): string | null {
   }
 }
 
-export function setToken(token: string | null): void {
+export function setToken(token: string | null, remember = false): void {
   if (typeof window === "undefined") return;
   try {
-    if (token) {
-      sessionStorage.setItem(STORAGE_KEY_TOKEN, token);
-    } else {
-      sessionStorage.removeItem(STORAGE_KEY_TOKEN);
-      localStorage.removeItem(STORAGE_KEY_TOKEN);
-    }
+    sessionStorage.removeItem(STORAGE_KEY_TOKEN);
+    localStorage.removeItem(STORAGE_KEY_TOKEN);
+    if (token) (remember ? localStorage : sessionStorage).setItem(STORAGE_KEY_TOKEN, token);
   } catch {
     // ignore storage error
   }
@@ -90,6 +87,10 @@ export async function apiRequest<T = any>(path: string, options: RequestOptions 
   }
 
   if (!response.ok) {
+    if (headers.Authorization && headers.Authorization === `Bearer ${getToken()}` &&
+      ((response.status === 401 || response.status === 422) && typeof data?.msg === "string")) {
+      window.dispatchEvent(new Event("datanarrator_session_expired"));
+    }
     const message =
       data?.error || data?.message || data?.msg || `Request failed (${response.status})`;
     throw new ApiError(message, response.status, data);
@@ -220,8 +221,10 @@ export const datasetApi = {
   preview: (id: number) => apiRequest(`/dataset/${id}/preview`),
   aiRecommendColumns: (id: number) => apiRequest(`/dataset/${id}/ai-recommend-columns`),
   quickExamples: (id: number) => apiRequest<{ quick_examples: AnalyticalGoalBundle[] }>(`/dataset/${id}/quick-examples`),
-  selectColumns: (id: number, selected_columns: string[]) =>
-    apiRequest(`/dataset/${id}/select-columns`, { method: "POST", body: { selected_columns } }),
+  selectColumns: (id: number, selected_columns: string[], selected_goals: AnalyticalGoalBundle[]) =>
+    apiRequest<{ compatible_analysis_types: string[]; goal_errors: string[] }>(
+      `/dataset/${id}/select-columns`, { method: "POST", body: { selected_columns, selected_goals } }
+    ),
   cleanMissing: (
     id: number,
     payload: { strategies: Record<string, string>; custom_values?: Record<string, string> } | Record<string, any>
@@ -308,11 +311,12 @@ export const analysisApi = {
     selected_goals?: any,
     defer_insights?: boolean,
     analysis_option?: string,
-    trend_intervals?: Record<string, string>
+    trend_intervals?: Record<string, string>,
+    project_id?: string
   ) =>
     apiRequest("/analysis/execute", {
       method: "POST",
-      body: { dataset_id, selected_columns, analysis_type, selected_goals, defer_insights, analysis_option, trend_intervals },
+      body: { dataset_id, selected_columns, analysis_type, selected_goals, defer_insights, analysis_option, trend_intervals, project_id },
     }),
   generateInsights: (
     analysis_session_id: number,

@@ -16,6 +16,7 @@ from routes.dataset_routes import dataset_bp
 from routes.analysis_routes import analysis_bp
 from routes.settings_routes import settings_bp
 from routes.admin_routes import admin_bp
+from routes.project_routes import project_bp
 
 
 # تحميل متغيرات البيئة من ملف .env في المجلد الرئيسي للمشروع
@@ -48,6 +49,7 @@ app.register_blueprint(dataset_bp)
 app.register_blueprint(analysis_bp)
 app.register_blueprint(settings_bp)
 app.register_blueprint(admin_bp)
+app.register_blueprint(project_bp)
 
 
 # اختبار الاتصال وإنشاء الجداول في Supabase

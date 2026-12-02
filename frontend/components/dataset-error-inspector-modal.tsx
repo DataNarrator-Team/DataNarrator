@@ -1238,7 +1238,7 @@ export function DatasetErrorInspectorContent({
             </p>
           </div>
         ) : (
-          <div ref={horizontalScrollRef} onScroll={handleTableScroll} className="w-full overflow-auto max-h-[58vh] rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1a1c22] shadow-xs">
+          <div ref={horizontalScrollRef} onScroll={handleTableScroll} className="w-full overflow-auto max-h-[58dvh] rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1a1c22] shadow-xs">
             <table className="min-w-full text-left text-xs border-collapse font-sans table-auto">
               <thead className="sticky top-0 z-20 bg-slate-100 dark:bg-[#252831] shadow-2xs">
                 <tr className="border-b border-slate-200 dark:border-zinc-700">
@@ -1492,7 +1492,7 @@ export function DatasetErrorInspectorModal({
   return (
     <div className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-200">
       <div className="fixed inset-0 bg-black/70 backdrop-blur-xs" onClick={onClose} />
-      <div className="relative z-10 w-full max-w-5xl max-h-[85vh] flex flex-col rounded-2xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-[#1a1c23] shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+      <div className="relative z-10 w-full max-w-5xl max-h-[94dvh] flex flex-col rounded-2xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-[#1a1c23] shadow-2xl overflow-y-auto animate-in fade-in zoom-in-95 duration-200">
         <DatasetErrorInspectorContent {...props} onClose={onClose} />
       </div>
     </div>

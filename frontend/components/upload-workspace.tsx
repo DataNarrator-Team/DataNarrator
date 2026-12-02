@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useRef, useEffect, useCallback } from "react"
+import React, { useState, useRef, useEffect } from "react"
 import { useRouter } from "next/navigation"
 import { useAuth } from "@/lib/auth"
 import {
@@ -33,7 +33,7 @@ import DataValidationModal, { DataCleaningModal, CleaningDecisions, ValidationRe
 import { ColumnRecommendationStep, type QuickGoalExample, type QuickExamplesStatus } from "@/components/column-recommendation-step"
 import { AnalysisType, type AiRecommendationPayload } from "@/components/analysis-type"
 import { resolveDynamicChartRecommendation } from "@/components/chart-selection-step"
-import { StoryDashboard } from "@/components/story-dashboard"
+import { StoryDashboard, type StoryboardRequest } from "@/components/story-dashboard"
 import { DatasetMeta, ColumnDefinition } from "@/lib/dataset-models"
 import { datasetApi, analysisApi, ANALYSIS_TYPE_MAP, cleanColumnKey } from "@/lib/api"
 import {
@@ -279,7 +279,7 @@ function WorkspaceHeader({
         )}
       </div>
       {/* Reserved spacing for unified top-right user menu */}
-      <div className="w-36" />
+      <div className="hidden w-36 shrink-0 sm:block" />
     </header>
   )
 }
@@ -323,7 +323,7 @@ function DropzoneView({
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
-        className={`relative flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition-all sm:p-10 ${
+        className={`relative flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-3 py-7 text-center transition-all sm:p-10 2xl:py-14 ${
           isDragging ? "scale-[1.01] border-[#4a7ff7] bg-[#4a7ff7]/5 dark:bg-[#4a7ff7]/10" : "border-slate-300/80 dark:border-zinc-600/80 bg-white/50 dark:bg-[#252831]/70"
         }`}
       >
@@ -684,7 +684,7 @@ function SuccessCard({
                       : "None selected for removal"}</span>
                   </li>
                   {Boolean(cleaningSummary.excludedColumns?.length) && (
-                    <li><strong>Columns left out</strong><span className="ml-2">{cleaningSummary.excludedColumns?.join(", ")}</span></li>
+                    <li><strong>Columns left out</strong><span className="ml-2 wrap-anywhere">{cleaningSummary.excludedColumns?.join(", ")}</span></li>
                   )}
                 </ul>
                 {(missingRules.length > 0 || formatRules.length > 0) && (
@@ -696,7 +696,7 @@ function SuccessCard({
                           <h3 className="mb-2 font-bold">Missing values</h3>
                           <ul className="grid gap-2 lg:grid-cols-2">
                             {missingRules.map(([column, rule]) => (
-                              <li key={column} className="break-words">
+                              <li key={column} className="min-w-0 wrap-anywhere">
                                 <strong className="block">{column}</strong>
                                 <span className="text-slate-600 dark:text-zinc-400">{missingRuleLabels.get(rule) || `Custom value "${rule}"`} · {ruleCounts[column]?.filled ?? 0} filled · {missingValues.find((item: any) => item.columnName === column)?.count ?? 0} remaining</span>
                               </li>
@@ -709,7 +709,7 @@ function SuccessCard({
                           <h3 className="mb-2 font-bold">Column formats</h3>
                           <ul className="grid gap-2 lg:grid-cols-2">
                             {formatRules.map(([column, format]) => (
-                              <li key={column} className="break-words">
+                              <li key={column} className="min-w-0 wrap-anywhere">
                                 <strong className="block">{column}</strong>
                                 <span className="text-slate-600 dark:text-zinc-400">{format} · {ruleCounts[column]?.format_changed ?? 0} changed · {formatErrors.find((item: any) => item.columnName === column)?.count ?? 0} remaining</span>
                               </li>
@@ -737,7 +737,7 @@ function SuccessCard({
           <button
             type="button"
             onClick={onViewCleanedDataset || onOpenPreview}
-            className="w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 py-3 px-4 text-xs font-bold text-emerald-800 dark:text-emerald-200 shadow-sm hover:bg-emerald-100 cursor-pointer transition-all active:scale-[0.99]"
+            className="w-full sm:flex-1 flex items-center justify-center gap-2 rounded-xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 py-3 px-4 text-xs font-bold text-emerald-800 dark:text-emerald-200 shadow-sm hover:bg-emerald-100 dark:hover:bg-emerald-950/70 cursor-pointer transition-all active:scale-[0.99]"
           >
             <Table className="size-4 text-emerald-600 dark:text-emerald-400" />
             <span>View Cleaned Dataset</span>
@@ -815,7 +815,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
   useEffect(() => {
     if (!isAuthLoading && !isLoggedIn) {
-      router.replace("/")
+      router.replace("/signin?redirect=/upload")
     }
   }, [isAuthLoading, isLoggedIn, router])
 
@@ -852,59 +852,37 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   const [selectedAnalysisType, setSelectedAnalysisType] = useState<string>("")
   const [selectedChartType, setSelectedChartType] = useState<string>("")
 
-  // In-memory cache for AI recommendations to prevent redundant Gemini API calls and enable prefetching
+  // Reuse a recommendation when the same column and goal selection is confirmed again.
   const recommendationCacheRef = useRef(new Map<string, Promise<AiRecommendationPayload> | AiRecommendationPayload>())
   const [cachedRecommendation, setCachedRecommendation] = useState<{ key: string; data: AiRecommendationPayload } | null>(null)
   const latestRecommendationKey = useRef<string | null>(null)
   const [isRecommendationLoading, setIsRecommendationLoading] = useState<boolean>(false)
-  const prefetchDebounceRef = useRef<NodeJS.Timeout | null>(null)
 
   function getRecommendationKey(datasetId: number, columns: string[], goals: QuickGoalExample[] = []): string {
     return JSON.stringify([datasetId, columns, goals.map((goal) => [goal.label, goal.analysis_type, goal.visualization_type, goal.columns])])
   }
 
-  const fetchOrReuseRecommendation = useCallback(
-    (datasetId: number, columns: string[], goals?: QuickGoalExample[]) => {
-      if (!datasetId || columns.length === 0) return Promise.reject("Missing required parameters")
+  function fetchOrReuseRecommendation(datasetId: number, columns: string[], goals: QuickGoalExample[]) {
+    const key = getRecommendationKey(datasetId, columns, goals)
+    latestRecommendationKey.current = key
+    const existing = recommendationCacheRef.current.get(key)
+    const request = existing ?? analysisApi.aiRecommend(datasetId, columns, goals)
+    recommendationCacheRef.current.set(key, request)
+    setIsRecommendationLoading(request instanceof Promise)
 
-      const key = getRecommendationKey(datasetId, columns, goals)
-      latestRecommendationKey.current = key
-      const existing = recommendationCacheRef.current.get(key)
-      const request = existing ?? analysisApi.aiRecommend(datasetId, columns, goals)
-      recommendationCacheRef.current.set(key, request)
-      setIsRecommendationLoading(request instanceof Promise)
-
-      return Promise.resolve(request).then((data) => {
-        const isCurrent = recommendationCacheRef.current.get(key) === request
-        if (isCurrent) {
-          recommendationCacheRef.current.set(key, data)
-        }
-        if (isCurrent && latestRecommendationKey.current === key) {
-          setCachedRecommendation({ key, data })
-          setIsRecommendationLoading(false)
-        }
-        return data
-      }).catch((error) => {
-        const isCurrent = recommendationCacheRef.current.get(key) === request
-        if (isCurrent) {
-          recommendationCacheRef.current.delete(key)
-        }
-        if (isCurrent && latestRecommendationKey.current === key) setIsRecommendationLoading(false)
-        throw error
-      })
-    },
-    []
-  )
-
-  const prefetchRecommendation = useCallback((columns: string[], goals: QuickGoalExample[]) => {
-    if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
-    const datasetId = activeDataset?.backendId
-    if (!datasetId || columns.length === 0) return
-
-    prefetchDebounceRef.current = setTimeout(() => {
-      fetchOrReuseRecommendation(datasetId, columns, goals).catch(() => {})
-    }, 250)
-  }, [activeDataset?.backendId, fetchOrReuseRecommendation])
+    return Promise.resolve(request).then((data) => {
+      if (recommendationCacheRef.current.get(key) !== request) return
+      recommendationCacheRef.current.set(key, data)
+      if (latestRecommendationKey.current === key) {
+        setCachedRecommendation({ key, data })
+        setIsRecommendationLoading(false)
+      }
+    }).catch(() => {
+      if (recommendationCacheRef.current.get(key) !== request) return
+      recommendationCacheRef.current.delete(key)
+      if (latestRecommendationKey.current === key) setIsRecommendationLoading(false)
+    })
+  }
 
   const [isDragging, setIsDragging] = useState(false)
   const [selectedFile, setSelectedFile] = useState<any>(null)
@@ -915,19 +893,32 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
   const [isCleaningOpen, setIsCleaningOpen] = useState(false)
   const [isApplyingCleaning, setIsApplyingCleaning] = useState(false)
   const [isCleanedViewerOpen, setIsCleanedViewerOpen] = useState(false)
-  const [isPreviewLoading, setIsPreviewLoading] = useState<boolean>(false)
   const [validationReport, setValidationReport] = useState<any>({ missingValues: [], formatErrors: [], duplicateRows: [] })
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const uploadRequest = useRef<AbortController | null>(null)
   const cleaningRequest = useRef(false)
+  const storyboardRequest = useRef<StoryboardRequest | null>(null)
+  const projectIdentity = useRef<{ key: string; id: string } | null>(null)
   const columnValidation = useRef<symbol | null>(null)
-  const validatedColumns = useRef<string | null>(null)
+  const [validatedColumns, setValidatedColumns] = useState<{
+    key: string
+    eligibility: Awaited<ReturnType<typeof datasetApi.selectColumns>>
+  } | null>(null)
+  const [manualAnalysisSelection, setManualAnalysisSelection] = useState<{ key: string; id: string } | null>(null)
+  const eligibilityStarted = useRef<number | null>(null)
   const [isValidatingColumns, setIsValidatingColumns] = useState(false)
   const previewRequest = useRef<string | null>(null)
   const activeInspectionRevision = useRef<string | undefined>(undefined)
 
-  function loadCleanedPreview() {
+  useEffect(() => {
+    if (currentStep === 3 && eligibilityStarted.current !== null) {
+      reportTimingLog("Analysis eligibility click to Step 3 commit", performance.now() - eligibilityStarted.current)
+      eligibilityStarted.current = null
+    }
+  }, [currentStep])
+
+  function loadDatasetPreview() {
     const id = activeDataset?.backendId
     const revision = validationReport.datasetRevision
     if (!id || !revision || validationReport.previewRows || previewRequest.current === revision) return
@@ -1000,47 +991,10 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
       setValidationReport({
         ...report,
         previewRows: undefined,
-        isPreviewLoading: true,
+        isPreviewLoading: false,
       })
-      setIsPreviewLoading(true)
       setUploadStatus("complete")
       setIsValidationOpen(true)
-
-      // Preview & duplicate row detection load asynchronously in the background
-      const tPrevStart = performance.now()
-      previewRequest.current = report.datasetRevision ?? null
-      reportTimingLog("Concurrent Initial Preview - Request Dispatched to Backend", 0)
-      datasetApi
-        .preview(uploadResult.dataset_id)
-        .then((preview) => {
-          const tRoundTrip = performance.now() - tPrevStart
-          reportTimingLog("Concurrent Initial Preview (Round-trip received)", tRoundTrip)
-          const tMapStart = performance.now()
-          setIsPreviewLoading(false)
-          if (!preview) {
-            setValidationReport((prev: any) => prev ? { ...prev, isPreviewLoading: false } : prev)
-            return
-          }
-          setValidationReport((prev: any) => {
-            if (prev?.datasetRevision !== preview.dataset_revision) return prev
-            return {
-              ...prev,
-              previewRows: preview.rows,
-              previewColumns: preview.columns,
-              isPreviewLoading: false,
-            }
-          })
-        })
-        .catch((err) => {
-          reportTimingLog(`Concurrent Initial Preview FAILED after ${(performance.now() - tPrevStart).toFixed(1)}ms: ${err?.message}`)
-          setIsPreviewLoading(false)
-          setValidationReport((prev: ValidationReport) => prev.datasetRevision === report.datasetRevision
-            ? { ...prev, isPreviewLoading: false }
-            : prev)
-        })
-        .finally(() => {
-          if (previewRequest.current === report.datasetRevision) previewRequest.current = null
-        })
 
       // AI column recommendation (Gemini) runs in the background
       const tAiColsStart = performance.now()
@@ -1158,7 +1112,10 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         })
         setSelectedGoals([])
         setConfirmedColumns([])
-        if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
+        storyboardRequest.current = null
+        projectIdentity.current = null
+        setValidatedColumns(null)
+        setManualAnalysisSelection(null)
         recommendationCacheRef.current.clear()
         latestRecommendationKey.current = null
         setCachedRecommendation(null)
@@ -1182,7 +1139,6 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           cleaningResult
         )
         activeInspectionRevision.current = cleanVerifiedReport.datasetRevision
-        setIsPreviewLoading(false)
         setValidationReport({
           ...cleanVerifiedReport,
           originalIssuePercentages: validationReport.originalIssuePercentages,
@@ -1241,13 +1197,14 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     previewRequest.current = null
     activeInspectionRevision.current = undefined
     cancelColumnValidation()
-    validatedColumns.current = null
-    if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
+    setValidatedColumns(null)
+    setManualAnalysisSelection(null)
+    storyboardRequest.current = null
+    projectIdentity.current = null
     recommendationCacheRef.current.clear()
     setCachedRecommendation(null)
     latestRecommendationKey.current = null
     setIsRecommendationLoading(false)
-    setIsPreviewLoading(false)
     setCurrentStep(1)
     setUploadStatus("idle")
     setSelectedFile(null)
@@ -1292,13 +1249,12 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         isOpen={isValidationOpen}
         report={validationReport}
         datasetMeta={activeDataset}
-        isPreviewLoading={isPreviewLoading}
         onClose={() => setIsValidationOpen(false)}
         onSkip={handleProceedDespiteIssues}
         onProceed={handleProceedToNextStep}
         onCancel={() => setIsValidationOpen(false)}
         onOpenCleaning={handleOpenDataCleaningStudio}
-        onInspect={loadCleanedPreview}
+        onInspect={loadDatasetPreview}
       />
 
       {/* 2. Interactive Data Cleaning Studio (modifies data and triggers re-validation) */}
@@ -1318,7 +1274,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
           }
         }}
         onApplyCleaning={handleApplyCleaningAndRecheck}
-        onInspect={loadCleanedPreview}
+        onInspect={loadDatasetPreview}
       />
 
       {/* 3. Standalone Cleaned Dataset Table Viewer Modal */}
@@ -1329,7 +1285,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         report={validationReport}
         datasetMeta={activeDataset}
         allowCellEditing={false}
-        isLoading={Boolean(isPreviewLoading || validationReport?.isPreviewLoading)}
+        isLoading={Boolean(validationReport?.isPreviewLoading)}
       />
 
       <WorkspaceHeader
@@ -1355,7 +1311,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         
         {/* Step 1: Upload & Quality Verification */}
         {currentStep === 1 && (
-          <div className={`my-auto flex w-full shrink-0 flex-col transition-all duration-300 sm:max-h-full ${uploadStatus === "complete" ? "max-w-4xl lg:max-w-5xl" : "max-w-2xl"}`}>
+          <div className={`my-auto flex w-full shrink-0 flex-col transition-all duration-300 ${uploadStatus === "complete" ? "max-w-4xl lg:max-w-5xl 2xl:max-w-6xl" : "max-w-2xl xl:max-w-3xl 2xl:max-w-4xl"}`}>
             <div className="mb-3 flex shrink-0 items-center justify-center">
               <span className="inline-flex items-center gap-2 rounded-full border border-slate-200/80 dark:border-zinc-800 bg-white/80 dark:bg-zinc-900/80 px-3.5 py-1 text-xs font-medium text-slate-600 dark:text-zinc-300 shadow-sm backdrop-blur-sm">
                 <Sparkles className="size-3.5 text-[#e99842]" />
@@ -1415,7 +1371,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
                   onOpenPreview={handleOpenQualityReport}
                   onOpenCleaning={handleOpenDataCleaningStudio}
                   onContinue={handleProceedDespiteIssues}
-                  onViewCleanedDataset={() => { loadCleanedPreview(); setIsCleanedViewerOpen(true) }}
+                  onViewCleanedDataset={() => { loadDatasetPreview(); setIsCleanedViewerOpen(true) }}
                 />
               )}
 
@@ -1440,59 +1396,60 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             onBack={() => { cancelColumnValidation(); setCurrentStep(1) }}
             initialColumns={confirmedColumns}
             initialGoals={selectedGoals}
-            onSelectionChange={prefetchRecommendation}
-            onNext={async (chosenCols, chosenGoals) => {
+            onNext={async (chosenCols, chosenGoals = []) => {
               if (columnValidation.current) return
-              if (prefetchDebounceRef.current) clearTimeout(prefetchDebounceRef.current)
               const backendId = activeDataset?.backendId
-              if (backendId) {
-                const key = JSON.stringify([backendId, cleaningRevision, chosenCols])
-                fetchOrReuseRecommendation(backendId, chosenCols, chosenGoals).catch(() => {})
-                if (validatedColumns.current !== key) {
-                  const request = Symbol()
-                  columnValidation.current = request
-                  setIsValidatingColumns(true)
-                  try {
-                    await datasetApi.selectColumns(backendId, chosenCols)
-                    if (columnValidation.current !== request) return
-                    validatedColumns.current = key
-                  } catch (err: any) {
-                    if (columnValidation.current === request) {
-                      setModalState({
-                        isOpen: true,
-                        title: "Column Selection",
-                        message: err?.message || "The selected columns could not be validated.",
-                      })
-                    }
-                    return
-                  } finally {
-                    if (columnValidation.current === request) cancelColumnValidation()
+              if (!backendId) return
+              const key = getRecommendationKey(backendId, chosenCols, chosenGoals)
+              const started = performance.now()
+              eligibilityStarted.current = started
+              if (validatedColumns?.key !== key) {
+                const request = Symbol()
+                columnValidation.current = request
+                setIsValidatingColumns(true)
+                try {
+                  const eligibility = await datasetApi.selectColumns(backendId, chosenCols, chosenGoals)
+                  if (columnValidation.current !== request) return
+                  reportTimingLog("Analysis eligibility API round trip", performance.now() - started)
+                  setValidatedColumns({ key, eligibility })
+                } catch (err: any) {
+                  if (columnValidation.current === request) {
+                    setModalState({
+                      isOpen: true,
+                      title: "Column Selection",
+                      message: err?.message || "The selected columns could not be validated.",
+                    })
                   }
+                  return
+                } finally {
+                  if (columnValidation.current === request) cancelColumnValidation()
                 }
               }
-              setSelectedGoals(chosenGoals || [])
+              setSelectedGoals(chosenGoals)
               setConfirmedColumns(chosenCols)
               setCurrentStep(3)
+              void fetchOrReuseRecommendation(backendId, chosenCols, chosenGoals)
             }}
           />
         )}
 
         {/* Step 3: Analysis Approach Selection */}
-        {currentStep === 3 && (
+        {currentStep === 3 && validatedColumns && (
           <AnalysisType
             datasetMeta={activeDataset}
-            confirmedColumns={confirmedColumns}
-            selectedGoals={selectedGoals}
-            prefetchedRecommendation={
-              activeDataset?.backendId && cachedRecommendation?.key === getRecommendationKey(activeDataset.backendId, confirmedColumns, selectedGoals)
-                ? cachedRecommendation.data
-                : null
-            }
+            compatibleTypes={validatedColumns.eligibility.compatible_analysis_types}
+            recommendationErrors={validatedColumns.eligibility.goal_errors}
+            recommendation={cachedRecommendation?.key === validatedColumns.key ? cachedRecommendation.data : undefined}
             isRecommendationLoading={isRecommendationLoading}
-            fetchRecommendation={fetchOrReuseRecommendation}
+            manualSelection={manualAnalysisSelection?.key === validatedColumns.key ? manualAnalysisSelection.id : undefined}
+            onSelect={(id) => setManualAnalysisSelection({ key: validatedColumns.key, id })}
             onBack={() => setCurrentStep(2)}
-            onUpdateDatasetMeta={setActiveDataset}
             onGenerate={(analysisTypeId, recommendationMeta) => {
+              const key = JSON.stringify([validatedColumns.key, analysisTypeId])
+              if (projectIdentity.current?.key !== key) {
+                projectIdentity.current = { key, id: crypto.randomUUID() }
+              }
+              setManualAnalysisSelection({ key: validatedColumns.key, id: analysisTypeId })
               setSelectedAnalysisType(analysisTypeId)
               if (recommendationMeta) {
                 setActiveDataset((prev) =>
@@ -1516,11 +1473,14 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         {/* Step 4 of 4: Dashboard Visualization & Insights */}
         {currentStep === 4 && (
           <StoryDashboard
+            projectId={projectIdentity.current?.id}
+            cleaningSummary={validationReport.cleaningSummary}
             datasetMeta={activeDataset}
             analysisTypeId={selectedAnalysisType}
             selectedChartId={selectedChartType}
             confirmedColumns={confirmedColumns}
             selectedGoals={selectedGoals}
+            savedRequest={storyboardRequest}
             onBack={() => setCurrentStep(3)}
             onNewProject={handleReset}
           />

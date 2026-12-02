@@ -1,6 +1,7 @@
 "use client"
 
 import React, { useState, useRef, useEffect } from "react"
+import { useRouter } from "next/navigation"
 import {
   User,
   UserCog,
@@ -50,6 +51,16 @@ import { settingsApi } from "@/lib/api"
 import { AppFooter } from "@/components/app-footer"
 
 export function SettingsWorkspace() {
+  const router = useRouter()
+  const { isLoggedIn, isLoading } = useAuth()
+  useEffect(() => {
+    if (!isLoading && !isLoggedIn) router.replace("/signin?redirect=/settings")
+  }, [isLoading, isLoggedIn, router])
+  if (!isLoggedIn) return null
+  return <AccountSettings />
+}
+
+function AccountSettings() {
   // --------------------------------------------------------------------------
   // 1. Profile State
   // --------------------------------------------------------------------------
@@ -1246,7 +1257,7 @@ export function SettingsWorkspace() {
       {/* ===================================================================== */}
       {showDeleteModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-in fade-in duration-200">
-          <div className="w-full max-w-md rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-[#1e2026] p-6 shadow-xl animate-in zoom-in-95 duration-200">
+          <div className="max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-[#1e2026] p-6 shadow-xl animate-in zoom-in-95 duration-200">
             <div className="flex items-center gap-3 text-rose-600 mb-3">
               <div className="flex size-10 items-center justify-center rounded-xl bg-rose-100 dark:bg-rose-950/50">
                 <AlertTriangle className="size-5" />

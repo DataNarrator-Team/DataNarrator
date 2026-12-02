@@ -199,3 +199,27 @@
   animation: progress-shimmer 2s ease-in-out infinite;
   will-change: transform;
 }
+.storyboard-kpi-grid {
+  --tracks: 2;
+  grid-template-columns: repeat(var(--tracks), minmax(0, 1fr));
+  max-inline-size: calc(var(--tracks) / 2 * 16.75rem - 0.75rem);
+}
+
+.storyboard-kpi-grid > * {
+  grid-column: var(--card-start, auto) / span 2;
+}
+
+@container (min-width: 26rem) {
+  .storyboard-kpi-grid { --tracks: var(--small-tracks); }
+  .storyboard-kpi-grid > * { --card-start: var(--small-start); }
+}
+
+@container (min-width: 42rem) {
+  .storyboard-kpi-grid { --tracks: var(--medium-tracks); }
+  .storyboard-kpi-grid > * { --card-start: var(--medium-start); }
+}
+
+@container (min-width: 56rem) {
+  .storyboard-kpi-grid { --tracks: var(--wide-tracks); }
+  .storyboard-kpi-grid > * { --card-start: var(--wide-start); }
+}
