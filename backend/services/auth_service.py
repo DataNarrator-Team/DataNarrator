@@ -43,11 +43,21 @@ def find_user_by_username_or_email(login):
     ).first()
 
 # إنشاء رمز دخول للمستخدم
-def create_access_token_for_user(user_id):
-    return create_access_token(identity=str(user_id))
+def create_access_token_for_user(user):
+    return create_access_token(identity=str(user.id), additional_claims={"session_key": user.session_key})
+
+
+def account_token_revoked(_header, token):
+    try:
+        user = db.session.get(User, int(token["sub"]))
+    except (KeyError, ValueError, TypeError):
+        return True
+    return user is None or not user.is_active or token.get("session_key", "") != user.session_key
 
 
 def create_admin_user(username, email, password):
+    if User.query.filter_by(role="super_admin").first():
+        raise ValueError("A Super Admin already exists. Assign Admin privileges from the dashboard.")
     # التحقق من عدم وجود اسم المستخدم مسبقًا
     existing_user = find_user_by_username_or_email(username)
 
@@ -68,7 +78,7 @@ def create_admin_user(username, email, password):
         username=username,
         email=email,
         password=hashed_password,
-        role="admin"
+        role="super_admin"
     )
 
     # إضافة حساب المسؤول إلى قاعدة البيانات وحفظه

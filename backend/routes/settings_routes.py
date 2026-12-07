@@ -13,8 +13,8 @@ from services.settings_service import (
     update_currency,
     update_number_display,
     update_theme,
-    delete_user_account
 )
+from services.account_service import request_account_deletion
 
 
 settings_bp = Blueprint(
@@ -493,41 +493,8 @@ def logout_user():
 )
 @jwt_required()
 def delete_account():
-    user_id = int(
-        get_jwt_identity()
-    )
-
-    request_data = request.get_json()
-
-    if not request_data:
-        return {
-            "error": "No request data was provided."
-        }, 400
-
-    current_password = request_data.get(
-        "current_password"
-    )
-
-    if current_password is None:
-        return {
-            "error": "Current password is required."
-        }, 400
-
-    success, error = delete_user_account(
-        user_id,
-        current_password
-    )
-
-    if error:
-        if error == "Current password is incorrect.":
-            return {
-                "error": error
-            }, 401
-
-        return {
-            "error": error
-        }, 404
-
-    return {
-        "message": "Account deleted successfully."
-    }, 200
+    data = request.get_json(silent=True)
+    password = data.get("current_password") if isinstance(data, dict) else None
+    if not isinstance(password, str) or not password:
+        return {"error": "Current password is required."}, 400
+    return request_account_deletion(int(get_jwt_identity()), password)

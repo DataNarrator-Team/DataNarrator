@@ -14,7 +14,7 @@ new_password = getpass("Enter new password: ")
 
 # تحديث كلمة المرور في قاعدة البيانات
 with app.app_context():
-    admin = User.query.filter_by(email=email, role="admin").first()
+    admin = User.query.filter(User.email == email, User.role.in_(("admin", "super_admin"))).first()
 
     if admin is None:
         print("Admin account not found.")

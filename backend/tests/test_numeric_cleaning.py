@@ -14,22 +14,39 @@ from flask_jwt_extended import JWTManager, create_access_token
 from openpyxl import Workbook, load_workbook
 
 from routes import dataset_routes
-from services.analysis_service import execute_descriptive_analysis
+from services.analysis_service import execute_comparative_analysis, execute_descriptive_analysis
 from services.analysis_service import prepare_analysis_data
+from services.visualization_service import execute_frequency_bar_chart
 from services.dataset_service import (
     CleaningValidationError,
+    allowed_date_output_formats,
     apply_missing_value_strategies,
     detect_invalid_column_formats,
+    detect_missing_values,
+    first_mode_value,
     infer_dataset_column_types,
     read_saved_dataset,
     recommend_missing_value_strategy,
     standardize_numeric_formats,
     standardize_date_formats,
     validate_selected_columns,
+    validate_custom_fill,
 )
 
 
 class TestNumericCleaning(TestCase):
+    def test_mode_uses_first_valid_occurrence_and_groups_equivalent_values(self):
+        for kind, values, expected in [
+            ("numeric", [float("inf"), "12", 5, 5.0, 12.0, None], "12"),
+            ("text", ["#REF!", "West", "East", None], "West"),
+            ("boolean", ["bad", "Yes", False, True, "no"], "Yes"),
+            ("datetime", ["not-a-date", "05/01/2026", "2026-01-09",
+                          "2026-01-03", "Jan 9, 2026"], "2026-01-09"),
+            ("datetime", ["2026-01-09", "2026-01-03", None], "2026-01-09"),
+            ("datetime", ["not-a-date", "05/01/2026", None], None),
+        ]:
+            with self.subTest(kind=kind, values=values):
+                self.assertEqual(first_mode_value(values, kind), expected)
     def test_boolean_conventions_preserve_numeric_and_identifier_types(self):
         data = pd.DataFrame({
             "Approved": ["Yes", "false", 1, "0", "True", "no"],
@@ -46,8 +63,9 @@ class TestNumericCleaning(TestCase):
         data = pd.DataFrame({"Date": ["2026-01-10", "2026-01-11", "Jan 15, 2026", "01/02/2026", "2026-02-30"]})
         report = detect_invalid_column_formats(data)
         self.assertEqual(report["issue_rows"]["Date (column 1)"], {
-            3: "inconsistent", 4: "ambiguous", 5: "invalid",
+            3: "inconsistent", 4: "ambiguous",
         })
+        self.assertEqual(detect_missing_values(data)["columns"], {"Date (column 1)": 1})
         pd.testing.assert_frame_equal(standardize_date_formats(data, ["Date"], {"Date": []}), data)
         cleaned = standardize_date_formats(data, ["Date"], {"Date": "iso"})
         self.assertEqual(cleaned["Date"].tolist()[-3:], ["2026-01-15", "01/02/2026", "2026-02-30"])
@@ -62,12 +80,36 @@ class TestNumericCleaning(TestCase):
         with self.assertRaisesRegex(CleaningValidationError, "remain unambiguous"):
             standardize_date_formats(pd.DataFrame({"Date": ["2026-02-01", "2026-03-02"]}), ["Date"], {"Date": "eu"})
 
+    def test_date_choices_and_temporal_analysis_use_strict_source_dates(self):
+        values = pd.Series(["2026-01-02", "2026-01-16", "05/01/2026", "not-a-date"])
+        self.assertEqual(allowed_date_output_formats(values), ["iso"])
+        self.assertEqual(allowed_date_output_formats(values.iloc[:2]), ["iso", "eu", "us"])
+        self.assertEqual(allowed_date_output_formats(pd.Series(["2026-01-02", "2026-01-03"])), ["iso"])
+        result = execute_comparative_analysis(pd.DataFrame({"Date": values, "Sales": [20, 30, 900, 800]}),
+                                              ["Date", "Sales"])
+        self.assertEqual(result["total_groups"], 2)
+
+    def test_custom_date_rejects_ambiguity_and_boolean_aliases_keep_their_meaning(self):
+        with self.assertRaisesRegex(CleaningValidationError, "unambiguous date"):
+            validate_custom_fill("05/01/2026", "datetime", "Date")
+        self.assertTrue(validate_custom_fill("yes", "boolean", "Active"))
+        self.assertFalse(validate_custom_fill("0", "boolean", "Active"))
+
+    def test_invalid_date_is_filled_only_by_selected_missing_strategy(self):
+        frame = pd.DataFrame({"Date": ["2026-01-03", "05/01/2026", "not-a-date", "2026-02-30"]})
+        key = "Date (column 1)"
+        skipped = apply_missing_value_strategies(frame, {key: "leave_missing"})
+        pd.testing.assert_frame_equal(skipped, frame)
+        filled = apply_missing_value_strategies(frame, {key: "custom"}, {key: "2026-01-20"})
+        self.assertEqual(filled.Date.tolist(), ["2026-01-03", "05/01/2026", "2026-01-20", "2026-01-20"])
+
     def test_currency_removal_requires_consistent_labelled_values(self):
         consistent = pd.DataFrame({"Price": ["SAR 10.50", "12 sar", None]})
         pd.testing.assert_frame_equal(standardize_numeric_formats(consistent, ["Price"], {"Price": "decimal"}), consistent)
         result = standardize_numeric_formats(consistent, ["Price"], {"Price": "clean_currency"})
         self.assertEqual(result["Price"].tolist(), [10.5, 12, None])
-        for values in (["USD 10", "SAR 12"], ["USD 10", "12"], ["USD 10", "USD 1,234"], ["1USD2", "USD 12"]):
+        for values in (["USD 10", "SAR 12"], ["USD 10", "12 kg"], ["10 kg", "12 kg"],
+                       ["1USD2", "USD 12"], ["USD 10", 12], ["12", "USD 10"]):
             data = pd.DataFrame({"Price": values})
             with self.subTest(values=values), self.assertRaises(CleaningValidationError):
                 standardize_numeric_formats(data, ["Price"], {"Price": "clean_currency"})
@@ -150,6 +192,58 @@ class TestCleaningRequest(TestCase):
                     database.session.commit.assert_not_called()
         return response
 
+    def test_normalization_round_trips_markers_without_changing_valid_values(self):
+        original = pd.DataFrame({
+            "Revenue": [25, "unknown", None],
+            "Region": ["East", "West", "--"],
+            "Order Date": ["2025-01-01", "2025-01-02", None],
+            "Item ID": ["001", "002", None],
+        })
+        keys = [f"{column} (column {i})" for i, column in enumerate(original.columns, start=1)]
+        for extension in ("csv", "xlsx"):
+            for marker in ("NaN", "null", "None", "N/A", "NaT"):
+                with self.subTest(extension=extension, marker=marker):
+                    path = Path(self.folder.name) / f"input.{extension}"
+                    if extension == "csv":
+                        original.to_csv(path, index=False)
+                    else:
+                        original.to_excel(path, index=False)
+                    self.dataset.file_path = str(path)
+                    response = self.apply({"missing": {
+                        "strategies": dict.fromkeys(keys, "normalize"),
+                        "custom_values": dict.fromkeys(keys, marker),
+                    }})
+                    self.assertEqual(response.status_code, 200, response.get_json())
+                    self.assertEqual(response.get_json()["missing_values"], 5)
+                    with patch.object(dataset_routes, "get_dataset_for_user", return_value=self.dataset):
+                        preview = self.client.get("/dataset/1/preview", headers=self.headers).get_json()
+                    self.assertEqual(preview["rows"][2], dict.fromkeys(original.columns, marker))
+                    self.assertEqual(preview["rows"][1]["Revenue"], marker)
+                    self.assertEqual(preview["rows"][0]["Item ID"], "001")
+                    self.assertEqual(preview["rows"][1]["Order Date"], "2025-01-02")
+                    saved = read_saved_dataset(self.dataset.file_path)
+                    prepared = prepare_analysis_data(saved, list(original.columns))
+                    summary = execute_descriptive_analysis(prepared, ["Revenue"])["numerical_summary"]["Revenue"]
+                    self.assertEqual((summary["count"], summary["sum"]), (1, 25))
+                    chart, error = execute_frequency_bar_chart(prepared, ["Region"])
+                    self.assertIsNone(error)
+                    self.assertEqual(chart["charts"][0]["data"], [
+                        {"category": "East", "count": 1}, {"category": "West", "count": 1},
+                    ])
+
+    def test_unsafe_currency_columns_allow_unrelated_cleaning(self):
+        for unlabeled_or_mixed in ("20", "SAR 20"):
+            with self.subTest(amount=unlabeled_or_mixed):
+                self.path.write_text(f"Price,Region\nUSD 10,East\n{unlabeled_or_mixed},unknown\n")
+                self.dataset.file_path = str(self.path)
+                response = self.apply({"missing": {"strategies": {"Region (column 2)": "mode"}}})
+                self.assertEqual(response.status_code, 200, response.get_json())
+                self.assertEqual(response.get_json()["analysis_blocked_columns"], ["Price"])
+                self.assertEqual(response.get_json()["safe_currency_columns"], [])
+                saved = read_saved_dataset(self.dataset.file_path)
+                self.assertEqual(saved["Price"].tolist(), ["USD 10", unlabeled_or_mixed])
+                self.assertEqual(saved["Region"].tolist(), ["East", "East"])
+
     def test_duplicate_selection_rejects_stale_and_invalid_requests(self):
         self.path.write_text("Value,Item\n10,A\n10,A\n10,A\n10,A\n20,B\n")
         revision = dataset_routes.dataset_revision(str(self.path))
@@ -221,6 +315,38 @@ class TestCleaningRequest(TestCase):
         payload = {"numeric_columns": ["Amount"], "format_decisions": {"Amount": "integer"}}
         self.assertEqual(self.apply(payload).status_code, 200)
         self.assertEqual(read_saved_dataset(self.dataset.file_path)["Amount"].tolist(), [1, -3])
+
+    def test_excel_date_output_uses_reliable_source_order_and_survives_recleaning(self):
+        path = self.path.with_suffix(".xlsx")
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in (["Date", "Sales"], ["01/13/2026", 5], ["05/01/2026", 10], ["not-a-date", 20]):
+            sheet.append(row)
+        workbook.save(path)
+        workbook.close()
+        self.dataset.file_path = str(path)
+        key = "Date (column 1)"
+        response = self.apply({"date_columns": [key], "format_decisions": {key: "eu"}})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["date_missing_rows"], {key: [3]})
+        self.assertNotIn(key, response.get_json()["invalid_formats"]["columns"])
+        response = self.apply({"strategies": {key: "leave_missing"}})
+        self.assertEqual(response.status_code, 200)
+        workbook = load_workbook(self.dataset.file_path)
+        try:
+            self.assertEqual(workbook.active["A2"].number_format, "dd/mm/yyyy")
+            self.assertEqual(workbook.active["A3"].value.date().isoformat(), "2026-05-01")
+            self.assertEqual(workbook.active["A4"].value, "not-a-date")
+        finally:
+            workbook.close()
+
+    def test_boolean_standardizes_valid_values_and_keeps_unresolved_value(self):
+        self.path.write_text("Is Active,Item\nYes,A\nfalse,B\n1,C\n0,D\ninvalid,E\n", encoding="utf-8")
+        response = self.apply({"boolean_columns": ["Is Active (column 1)"],
+                               "format_decisions": {"Is Active": "uppercase"}})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(Path(self.dataset.file_path).read_text().splitlines()[1:],
+                         ["TRUE,A", "FALSE,B", "TRUE,C", "FALSE,D", "invalid,E"])
 
     def test_xlsx_identifiers_keep_stored_zeros_through_upload_and_cleaning(self):
         workbook = Workbook()
@@ -330,6 +456,14 @@ class TestCleaningRequest(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(self.path.exists())
         self.assertNotEqual(self.dataset.file_path, str(self.path))
+        self.assertEqual(self.preview_rows()[-1]["Amount"], 19)
+
+    def test_cache_failure_after_commit_returns_success(self):
+        self.path.write_text("Amount,Item\n12.5,A\n25.5,B\n,C\n", encoding="utf-8")
+        with patch.object(dataset_routes, "remember_inspection", side_effect=RuntimeError("cache failed")):
+            with self.assertLogs(level="WARNING"):
+                response = self.apply({"strategies": {"Amount (column 1)": "mean"}})
+        self.assertEqual(response.status_code, 200)
         self.assertEqual(self.preview_rows()[-1]["Amount"], 19)
 
     def test_invalid_custom_and_unsupported_strategies_do_not_save_changes(self):
@@ -489,6 +623,96 @@ class TestCleaningRequest(TestCase):
                     expected = [22, 2] if target == "integer" else [21.5, 2.5]
                     self.assertEqual(saved[["Age", "Quantity"]].iloc[-1].tolist(), expected)
                     self.assertEqual(response.get_json()["quality_report"]["invalid_formats"]["total"], 0)
+
+    def test_fill_formats_in_csv_preview_and_download(self):
+        original = [
+            "4,5,75.45,4.2,2025-01-13",
+            "4,6,75.46,4.2,2025-02-14",
+            "4,6,75.46,5.2,2025-03-15",
+            "4,NA,75.46,NA,",
+            "5,NA,75.45,NA,",
+        ]
+        header = "customer_rating,delivery_days,Price,Quantity,Date"
+        self.path.write_text(header + "\n" + "\n".join(original) + "\nNA,NA,NA,NA,\n", encoding="utf-8")
+        response = self.apply({
+            "date_columns": ["Date"],
+            "numeric_columns": ["delivery_days"],
+            "format_decisions": {"Date": "eu", "delivery_days": "integer"},
+            "strategies": {
+                "customer_rating (column 1)": "mean",
+                "delivery_days (column 2)": "mean",
+                "Price (column 3)": "mean",
+                "Quantity (column 4)": "mode",
+                "Date (column 5)": {"strategy": "custom", "value": "2025-04-16"},
+            },
+        })
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(self.preview_rows()[-1], {
+            "customer_rating": 4.2, "delivery_days": 6, "Price": 75.46, "Quantity": 4.2,
+            "Date": "16/04/2025",
+        })
+        with patch.object(dataset_routes, "get_dataset_for_user", return_value=self.dataset):
+            with self.client.post("/dataset/1/download", headers=self.headers) as download:
+                self.assertEqual(download.status_code, 200)
+                rows = download.data.decode().splitlines()
+        self.assertEqual(rows[1].split(",")[:4], original[0].split(",")[:4])
+        self.assertEqual(rows[-1], "4.2,6,75.46,4.2,16/04/2025")
+
+    def test_custom_fill_rejects_incompatible_numeric_formats(self):
+        self.path.write_text("Quantity,Price,Item\n4,75.45,A\n5,75.46,B\n,,C\n", encoding="utf-8")
+        formats = {"numeric_columns": ["Quantity"], "format_decisions": {"Quantity": "integer"}}
+        for column, rule, message in [
+            ("Quantity (column 1)", {"value": "4.2"}, "whole number"),
+            ("Price (column 2)", {"value": "75.456"}, "at most 2 decimal places"),
+        ]:
+            with self.subTest(column=column):
+                self.assert_rejected_without_saving({
+                    **formats,
+                    "strategies": {column: {"strategy": "custom", **rule}},
+                }, message)
+        response = self.apply({**formats, "strategies": {
+            "Quantity (column 1)": {"strategy": "custom", "value": "6"},
+            "Price (column 2)": {"strategy": "custom", "value": "75.47"},
+        }})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(self.preview_rows()[-1], {"Quantity": 6, "Price": 75.47, "Item": "C"})
+
+    def test_fill_formats_in_xlsx_preview_and_download(self):
+        path = self.path.with_suffix(".xlsx")
+        self.dataset.file_path = str(path)
+        pd.DataFrame({
+            "Date": ["2025-01-13", "2025-02-14", "2025-03-15", None],
+            "Rating": [4, 4, 5, None],
+            "Delivery Days": [5, 6, 6, None],
+            "Price": [75.45, 75.46, 75.46, None],
+            "Quantity": [4.2, 4.2, 5.2, None],
+            "Item": ["A", "B", "C", "D"],
+        }).to_excel(path, index=False)
+        response = self.apply({
+            "date_columns": ["Date"],
+            "numeric_columns": ["Delivery Days"],
+            "format_decisions": {"Date": "eu", "Delivery Days": "integer"},
+            "strategies": {
+                "Date (column 1)": "mode",
+                "Rating (column 2)": "mean",
+                "Delivery Days (column 3)": "mean",
+                "Price (column 4)": "mean",
+                "Quantity (column 5)": "mode",
+            },
+        })
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(self.preview_rows()[-1], {
+            "Date": "13/01/2025", "Rating": 4.3, "Delivery Days": 6, "Price": 75.46,
+            "Quantity": 4.2, "Item": "D",
+        })
+        with patch.object(dataset_routes, "get_dataset_for_user", return_value=self.dataset):
+            with self.client.post("/dataset/1/download", headers=self.headers) as download:
+                self.assertEqual(download.status_code, 200)
+                workbook = load_workbook(BytesIO(download.data))
+        self.addCleanup(workbook.close)
+        self.assertEqual(workbook.active["A5"].value.date().isoformat(), "2025-01-13")
+        self.assertEqual(workbook.active["A5"].number_format, "dd/mm/yyyy")
+        self.assertEqual([workbook.active[f"{column}5"].value for column in "BCDE"], [4.3, 6, 75.46, 4.2])
 
     def test_integer_imputation_after_rounding_observations_to_zero_and_one(self):
         self.path.write_text("Amount,Item\n0.2,A\n0.8,B\n,C\n", encoding="utf-8")

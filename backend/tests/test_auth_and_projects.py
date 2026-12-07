@@ -54,6 +54,34 @@ class AuthAndProjectTests(unittest.TestCase):
         self.assertNotIn("password", login.get_json())
         return {"Authorization": "Bearer " + login.get_json()["access_token"]}
 
+    def test_password_reset_delivers_one_use_link(self):
+        settings = {
+            "RESET_SMTP_HOST": "smtp.example.test",
+            "RESET_SMTP_EMAIL": "reset@example.test",
+            "RESET_SMTP_PASSWORD": "test-only",
+            "RESET_SITE_URL": "http://localhost:3000",
+        }
+        with patch.dict("os.environ", settings), patch("routes.auth_routes.reset_email_requests", {}), \
+                patch("routes.auth_routes.smtplib.SMTP_SSL") as smtp:
+            response = self.client.post("/forgot-password", json={"email": "owner@example.test"})
+            unknown = self.client.post("/forgot-password", json={"email": "unknown@example.test"})
+            repeat = self.client.post("/forgot-password", json={"email": "owner@example.test"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json(), unknown.get_json())
+            self.assertEqual(response.get_json(), repeat.get_json())
+            deliver = smtp.return_value.__enter__.return_value.send_message
+            deliver.assert_called_once()
+            mail = deliver.call_args.args[0]
+            self.assertEqual(mail["To"], "owner@example.test")
+            token = mail.get_content().split("http://localhost:3000/reset-password#", 1)[1].split()[0]
+
+        payload = {"token": token, "password": "NewExample@123"}
+        self.assertEqual(self.client.post("/reset-password", json={**payload, "token": token + "."}).status_code, 400)
+        self.assertEqual(self.client.post("/reset-password", json=payload).status_code, 200)
+        self.assertEqual(self.client.post("/reset-password", json=payload).status_code, 400)
+        self.assertEqual(self.client.post("/login", json={"login": "owner", "password": "Example@123"}).status_code, 401)
+        self.assertEqual(self.client.post("/login", json={"login": "owner", "password": payload["password"]}).status_code, 200)
+
     def test_authentication(self):
         with self.app.app_context():
             self.assertNotEqual(db.session.get(User, self.owner_id).password, "Example@123")

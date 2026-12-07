@@ -131,7 +131,7 @@ const ALLOWED_CHARTS_BY_ANALYSIS: Record<string, AllowedChartOption[]> = {
     {
       id: "histogram",
       title: "Frequency Histogram",
-      description: "Aggregates continuous numeric values into equal-interval bins.",
+      description: "Groups numeric values into equal-width intervals.",
       icon: BarChart3,
       isAiPick: true,
       aiReason: "Recommended: Essential for examining distribution shape, skewness, and central clustering.",
@@ -383,6 +383,16 @@ function ChartOptionCard({
   return (
     <div
       onClick={onSelect}
+      // Keyboard support: the card works like a selectable button
+      role="button"
+      tabIndex={0}
+      aria-pressed={isSelected}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onSelect()
+        }
+      }}
       className={`flex items-start justify-between rounded-2xl p-4.5 border transition-all cursor-pointer select-none ${
         isSelected
           ? chart.isAiPick

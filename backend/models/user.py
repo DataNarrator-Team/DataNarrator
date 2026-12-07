@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from database.database import db
 
 
@@ -29,6 +31,8 @@ class User(db.Model):
         nullable=False,
         default="user"
     )
+    is_active = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
+    session_key = db.Column(db.String(32), nullable=False, default=lambda: uuid4().hex, server_default="")
 
     display_name = db.Column(
         db.String(150),

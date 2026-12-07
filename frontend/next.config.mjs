@@ -2,10 +2,15 @@
 
 // Flask backend address (see backend/app.py). Override with BACKEND_URL.
 const BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:5000"
+const uatHost = process.env.DATANARRATOR_UAT_HOST?.trim()
+if (uatHost && !/^[a-z0-9-]+\.ngrok-free\.dev$/i.test(uatHost)) {
+  throw new Error("DATANARRATOR_UAT_HOST must be the ngrok-free.dev hostname, without a scheme or path.")
+}
 
 const nextConfig = {
+  ...(uatHost ? { allowedDevOrigins: [uatHost] } : {}),
   typescript: {
-    ignoreBuildErrors: true,
+    ignoreBuildErrors: false,
   },
   images: {
     unoptimized: true,

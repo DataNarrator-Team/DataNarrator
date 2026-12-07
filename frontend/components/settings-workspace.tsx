@@ -44,11 +44,17 @@ import {
 } from "@/lib/theme"
 import {
   useAuth,
-  userDeleteAccount,
   logout,
 } from "@/lib/auth"
 import { settingsApi } from "@/lib/api"
 import { AppFooter } from "@/components/app-footer"
+
+// Initials shown when no profile photo is uploaded (e.g. "Sara Ahmed" -> "SA")
+function getInitials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean)
+  const letters = words.slice(0, 2).map((word) => word.charAt(0).toUpperCase()).join("")
+  return letters || "U"
+}
 
 export function SettingsWorkspace() {
   const router = useRouter()
@@ -56,7 +62,7 @@ export function SettingsWorkspace() {
   useEffect(() => {
     if (!isLoading && !isLoggedIn) router.replace("/signin?redirect=/settings")
   }, [isLoading, isLoggedIn, router])
-  if (!isLoggedIn) return null
+  if (isLoading || !isLoggedIn) return null
   return <AccountSettings />
 }
 
@@ -67,13 +73,13 @@ function AccountSettings() {
   const { profile, updateProfile } = useAuth()
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const [displayName, setDisplayName] = useState(profile?.displayName || "Shahad Saif")
+  const [displayName, setDisplayName] = useState(profile?.displayName || "")
   const [nameError, setNameError] = useState("")
   const [nameNonEnglishWarn, setNameNonEnglishWarn] = useState(false)
-  const [username, setUsername] = useState(profile?.username || "shahad_saif")
+  const [username, setUsername] = useState(profile?.username || "")
   const [usernameError, setUsernameError] = useState("")
   const [usernameNonEnglishWarn, setUsernameNonEnglishWarn] = useState(false)
-  const [email, setEmail] = useState(profile?.email || "shahad.saif@example.com")
+  const [email, setEmail] = useState(profile?.email || "")
   const [emailError, setEmailError] = useState("")
   const [emailNonEnglishWarn, setEmailNonEnglishWarn] = useState(false)
   const [profileSaved, setProfileSaved] = useState(false)
@@ -185,23 +191,26 @@ function AccountSettings() {
 
   const [deletePassword, setDeletePassword] = useState("")
   const [deleteError, setDeleteError] = useState<string | null>(null)
+  const [submittingDeletion, setSubmittingDeletion] = useState(false)
 
   // DELETE /settings/account (requires the current password)
   const handleConfirmUserDelete = () => {
-    if (deleteConfirmationText !== "DELETE" || !profile?.username) return
+    if (submittingDeletion || deleteConfirmationText !== "DELETE" || !profile?.username || profile.role !== "user") return
     if (!deletePassword) {
       setDeleteError("Please enter your current password.")
       return
     }
     setDeleteError(null)
+    setSubmittingDeletion(true)
     settingsApi
       .deleteAccount(deletePassword)
-      .then(() => {
+      .then(({ message }) => {
         logout()
-        alert("Your account has been deleted. You will now be redirected.")
+        alert(message)
         window.location.href = "/"
       })
-      .catch((err) => setDeleteError(err?.message || "Account could not be deleted."))
+      .catch((err) => setDeleteError(err?.message || "Account deletion could not be requested."))
+      .finally(() => setSubmittingDeletion(false))
   }
 
   // Quick navigation anchors
@@ -272,8 +281,8 @@ function AccountSettings() {
       setPasswordFeedback("Please provide your current password")
       return
     }
-    if (newPassword.length < 8) {
-      setPasswordFeedback("New password must be at least 8 characters long")
+    if (newPassword.length < 6) {
+      setPasswordFeedback("New password must be at least 6 characters long")
       return
     }
     if (newPassword !== confirmPassword) {
@@ -405,7 +414,7 @@ function AccountSettings() {
                     />
                   ) : (
                     <div className="flex size-24 items-center justify-center rounded-full bg-gradient-to-tr from-[#4a7ff7] to-[#82a6fc] text-2xl font-extrabold text-white shadow-md border-4 border-white dark:border-zinc-800">
-                      SM
+                      {getInitials(displayName)}
                     </div>
                   )}
                 </div>
@@ -455,7 +464,7 @@ function AccountSettings() {
                           if (nameError) setNameError("")
                         }
                       }}
-                      placeholder="e.g. Shahad Saif"
+                      placeholder="e.g. Sara Ahmed"
                       className={`w-full rounded-xl border pl-10 pr-3.5 py-2.5 text-xs font-medium text-slate-800 dark:text-zinc-100 transition focus:outline-none focus:ring-2 ${
                         nameError || nameNonEnglishWarn
                           ? "border-rose-400 focus:border-rose-500 focus:ring-rose-200 bg-rose-50/20"
@@ -500,7 +509,7 @@ function AccountSettings() {
                           if (usernameError) setUsernameError("")
                         }
                       }}
-                      placeholder="e.g. shahad_saif"
+                      placeholder="e.g. sara_ahmed"
                       className={`w-full rounded-xl border pl-10 pr-3.5 py-2.5 text-xs font-medium text-slate-800 dark:text-zinc-100 transition focus:outline-none focus:ring-2 ${
                         usernameError || usernameNonEnglishWarn
                           ? "border-rose-400 focus:border-rose-500 focus:ring-rose-200 bg-rose-50/20"
@@ -669,7 +678,7 @@ function AccountSettings() {
                           setNewPassword(val)
                         }
                       }}
-                      placeholder="At least 8 characters"
+                      placeholder="At least 6 characters"
                       className={`w-full rounded-xl border px-3.5 py-2.5 pr-10 text-xs font-medium text-slate-800 dark:text-zinc-100 transition focus:outline-none focus:ring-2 ${
                         newPasswordWarn
                           ? "border-rose-400 focus:border-rose-500 focus:ring-rose-200 bg-rose-50/20"
@@ -908,6 +917,14 @@ function AccountSettings() {
                   {/* 1. Warm Signature (Royal Blue & Sunset Orange) */}
                   <div
                     onClick={() => handleSelectPalette("warm")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("warm")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "warm"
                         ? "border-blue-600 bg-blue-50/40 dark:bg-blue-950/40 ring-2 ring-blue-500/25 shadow-xs"
@@ -931,6 +948,14 @@ function AccountSettings() {
                   {/* 2. Emerald Forest & Golden Amber */}
                   <div
                     onClick={() => handleSelectPalette("emerald")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("emerald")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "emerald" || palettePreset === "accessible"
                         ? "border-emerald-600 bg-emerald-50/40 dark:bg-emerald-950/40 ring-2 ring-emerald-500/25 shadow-xs"
@@ -956,6 +981,14 @@ function AccountSettings() {
                   {/* 3. Amethyst Violet & Neon Fuchsia */}
                   <div
                     onClick={() => handleSelectPalette("purple")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("purple")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "purple"
                         ? "border-purple-600 bg-purple-50/40 dark:bg-purple-950/40 ring-2 ring-purple-500/25 shadow-xs"
@@ -979,6 +1012,14 @@ function AccountSettings() {
                   {/* 4. Cyber Teal & Coral Crimson */}
                   <div
                     onClick={() => handleSelectPalette("cool")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault()
+                        handleSelectPalette("cool")
+                      }
+                    }}
                     className={`rounded-2xl border p-4 cursor-pointer transition-all ${
                       palettePreset === "cool"
                         ? "border-teal-600 bg-teal-50/40 dark:bg-teal-950/40 ring-2 ring-teal-500/25 shadow-xs"
@@ -1218,6 +1259,7 @@ function AccountSettings() {
                   </div>
                   <a
                     href="/"
+                    onClick={logout}
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1e2026] px-4 py-2 text-xs font-bold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-700 transition cursor-pointer self-start sm:self-auto shrink-0 shadow-2xs"
                   >
                     <LogOut className="size-3.5 text-slate-500 dark:text-zinc-400" />
@@ -1225,12 +1267,12 @@ function AccountSettings() {
                   </a>
                 </div>
 
-                {/* Delete Account */}
+                {profile.username && profile.role === "user" && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-[#282b35] p-4">
                   <div>
                     <h3 className="text-xs font-bold text-slate-800 dark:text-zinc-100">Delete Account &amp; Stored Data</h3>
                     <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                      Permanently delete your profile, all uploaded datasets, and generated visual storyboards.
+                      Deactivate your account and request permanent deletion.
                     </p>
                   </div>
                   <button
@@ -1246,6 +1288,7 @@ function AccountSettings() {
                     <span>Delete Account</span>
                   </button>
                 </div>
+                )}
               </div>
             </section>
           )}
@@ -1255,7 +1298,7 @@ function AccountSettings() {
       {/* ===================================================================== */}
       {/* Delete Account Confirmation Modal */}
       {/* ===================================================================== */}
-      {showDeleteModal && (
+      {showDeleteModal && profile.role === "user" && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-in fade-in duration-200">
           <div className="max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-[#1e2026] p-6 shadow-xl animate-in zoom-in-95 duration-200">
             <div className="flex items-center gap-3 text-rose-600 mb-3">
@@ -1263,13 +1306,13 @@ function AccountSettings() {
                 <AlertTriangle className="size-5" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">Permanently Delete Account?</h3>
-                <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">This action cannot be undone.</p>
+                <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">Request Account Deletion?</h3>
+                <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">Your account will be deactivated.</p>
               </div>
             </div>
 
             <p className="text-xs leading-relaxed text-slate-600 dark:text-zinc-300 mt-2">
-              All your saved datasets, custom column configurations, AI-generated storyboards, and cached analyses will be wiped immediately from our servers.
+              You will be logged out. Your account and saved data will be permanently deleted if an administrator approves your request.
             </p>
 
             <div className="mt-4 rounded-xl border border-rose-100 dark:border-rose-950/60 bg-rose-50 dark:bg-rose-950/30 p-3">
@@ -1310,7 +1353,7 @@ function AccountSettings() {
               <button
                 type="button"
                 data-testid="confirm-delete-account-btn"
-                disabled={deleteConfirmationText !== "DELETE"}
+                disabled={submittingDeletion || deleteConfirmationText !== "DELETE"}
                 onClick={handleConfirmUserDelete}
                 className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold text-white transition ${
                   deleteConfirmationText === "DELETE"
@@ -1319,7 +1362,7 @@ function AccountSettings() {
                 }`}
               >
                 <Trash2 className="size-3.5" />
-                <span>Permanently Delete</span>
+                <span>Submit Deletion Request</span>
               </button>
             </div>
           </div>

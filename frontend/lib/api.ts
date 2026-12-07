@@ -160,7 +160,7 @@ export interface BackendProfile {
   email: string;
   display_name: string;
   profile_image?: string | null;
-  role?: string;
+  role: UserRole;
 }
 
 export const settingsApi = {
@@ -190,7 +190,7 @@ export const settingsApi = {
     apiRequest("/settings/preferences/theme", { method: "PATCH", body: { theme } }),
   logout: () => apiRequest("/settings/logout", { method: "POST" }),
   deleteAccount: (current_password: string) =>
-    apiRequest("/settings/account", { method: "DELETE", body: { current_password } }),
+    apiRequest<{ message: string }>("/settings/account", { method: "DELETE", body: { current_password } }),
 };
 
 // ------------------------------------------------------------------------------
@@ -219,6 +219,9 @@ export const datasetApi = {
   },
   columns: (id: number) => apiRequest<{ column_names: string[] }>(`/dataset/${id}/columns`),
   preview: (id: number) => apiRequest(`/dataset/${id}/preview`),
+  downloadSaved: (id: number, filename: string) =>
+    apiDownload(`/dataset/${id}/download`, undefined, filename.replace(/\.(?:xlsx?|csv)$/i, "") +
+      (/\.csv$/i.test(filename) ? "-cleaned.csv" : "-cleaned.xlsx")),
   aiRecommendColumns: (id: number) => apiRequest(`/dataset/${id}/ai-recommend-columns`),
   quickExamples: (id: number) => apiRequest<{ quick_examples: AnalyticalGoalBundle[] }>(`/dataset/${id}/quick-examples`),
   selectColumns: (id: number, selected_columns: string[], selected_goals: AnalyticalGoalBundle[]) =>
@@ -256,6 +259,7 @@ export const datasetApi = {
       format_decisions?: Record<string, any>;
       strategies?: Record<string, string>;
       custom_values?: Record<string, string>;
+      excluded_columns?: string[];
       duplicate_rows?: number[];
       dataset_revision?: string;
     }
@@ -325,6 +329,7 @@ export const analysisApi = {
     apiRequest<{
       analysis_session_id: number;
       explanation_source: string;
+      summary_source?: string;
       ai_explanation: string;
       summary: string;
       insights: any[];
@@ -352,17 +357,39 @@ export const analysisApi = {
 // ------------------------------------------------------------------------------
 // Admin
 // ------------------------------------------------------------------------------
+export type UserRole = "super_admin" | "admin" | "user";
+export const ROLE_LABELS = { super_admin: "Super Admin", admin: "Admin", user: "User" };
+
 export interface BackendUser {
   id: number;
   username: string;
   email: string;
-  role: string;
+  role: UserRole;
+  display_name: string;
+  status: "active" | "deletion_requested";
+  datasets_count?: number;
+  deletion_request_id?: string | null;
+  deletion_requested_at?: string | null;
+}
+
+export interface AccountDeletionRequest {
+  id: string;
+  username: string;
+  userDisplayName: string;
+  email: string;
+  timestamp: string;
+  status: "pending" | "approved" | "rejected";
 }
 
 export const adminApi = {
   listUsers: () => apiRequest<{ users: BackendUser[] }>("/admin/users"),
-  addUser: (username: string, email: string, password: string) =>
-    apiRequest("/admin/users", { method: "POST", body: { username, email, password } }),
+  addUser: (data: { username: string; email: string; password: string; display_name: string; role?: UserRole }) =>
+    apiRequest<{ user: BackendUser }>("/admin/users", { method: "POST", body: data }),
+  updateUser: (id: number, data: { display_name: string; email: string; role?: UserRole }) =>
+    apiRequest<{ user: BackendUser }>(`/admin/users/${id}`, { method: "PATCH", body: data }),
   deleteUser: (id: number) => apiRequest(`/admin/users/${id}`, { method: "DELETE" }),
   getUser: (id: number) => apiRequest(`/admin/users/${id}`),
+  listDeletionRequests: () => apiRequest<{ requests: AccountDeletionRequest[] }>("/admin/deletion-requests"),
+  resolveDeletionRequest: (id: string, action: "approve" | "reject") =>
+    apiRequest<{ message: string }>(`/admin/deletion-requests/${id}/${action}`, { method: "POST" }),
 };

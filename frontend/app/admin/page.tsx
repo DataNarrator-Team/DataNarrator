@@ -14,26 +14,15 @@ export default function AdminPage() {
   const router = useRouter();
   const { isLoggedIn, isAdmin, isLoading } = useAuth();
   const [activeTab, setActiveTab] = useState<string>("users");
-  const [isDevPreview, setIsDevPreview] = useState(false);
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get("preview") === "true") {
-        setIsDevPreview(true);
-      }
-    }
-  }, []);
-
   // Protect route
   useEffect(() => {
-    if (!isLoading && !isLoggedIn && !isDevPreview) {
+    if (!isLoading && !isLoggedIn) {
       router.replace("/signin");
     }
-  }, [isLoggedIn, isLoading, router, isDevPreview]);
+  }, [isLoggedIn, isLoading, router]);
 
   // Loading state
-  if (isLoading && !isDevPreview) {
+  if (isLoading) {
     return (
       <div className="min-h-screen w-full flex items-center justify-center bg-[#f8fafc] dark:bg-[#181a20] text-slate-700 dark:text-zinc-200">
         <div className="flex flex-col items-center gap-3">
@@ -45,12 +34,12 @@ export default function AdminPage() {
   }
 
   // Not logged in
-  if (!isLoggedIn && !isDevPreview) {
+  if (!isLoggedIn) {
     return null;
   }
 
   // Not an admin
-  if (!isAdmin && !isDevPreview) {
+  if (!isAdmin) {
     return (
       <div className="min-h-screen w-full flex items-center justify-center bg-[#f8fafc] dark:bg-[#181a20] p-4 text-center">
         <div className="bg-white dark:bg-[#252831] border border-rose-200 dark:border-rose-900/60 rounded-3xl p-8 max-w-md w-full shadow-xl space-y-4">

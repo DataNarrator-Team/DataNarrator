@@ -17,6 +17,7 @@ from services.visualization_service import (
     build_trend_chart,
     execute_visualization,
     validate_visualization_for_analysis,
+    visualization_column_counts,
 )
 
 from services.analysis_service import (
@@ -50,6 +51,7 @@ from services.ai_service import (
 
 
 from services.dataset_service import (
+    analysis_blocked_columns,
     get_dataset_for_user,
     read_saved_dataset,
     validate_selected_columns,
@@ -439,9 +441,9 @@ def select_analysis_type():
 # ثم تنفيذ ثلاثة رسوم بيانية موصى بها من الـAI
 # ثم الحصول على AI Explanation وحفظ جلسة التحليل
 
-def explanation_column_roles(dataframe):
+def explanation_column_roles(dataframe, blocked_columns=()):
     return {column: get_quick_goal_column_role(dataframe.iloc[:, index])
-            for index, column in enumerate(dataframe.columns)}
+            for index, column in enumerate(dataframe.columns) if column not in blocked_columns}
 
 
 def explain_verified_results(evidence, column_roles=None, timings=None):
@@ -455,7 +457,10 @@ def explain_verified_results(evidence, column_roles=None, timings=None):
         timings["gemini"] = (perf_counter() - provider_started) * 1000
     if error or not response:
         print("[AI Explanation] Fallback: provider failed or returned no response (see provider diagnostic)")
-    return extract_explanation_components(None if error else response, evidence=evidence, column_roles=column_roles)
+    return extract_explanation_components(
+        None if error else response, evidence=evidence, column_roles=column_roles,
+        require_supported_next_step=True,
+    )
 
 
 @analysis_bp.route(
@@ -631,6 +636,7 @@ def execute_analysis():
             dataframe,
             analysis_columns,
             trend_intervals,
+            matching_goal["label"] if matching_goal else None,
         )
 
     elif analysis_type == "relationship":
@@ -678,9 +684,23 @@ def execute_analysis():
         )
         if goal_results:
             result["goal_results"] = goal_results
-            result["unselected_columns"] = [c for c in dataframe.columns if c not in selected_columns]
+            excluded = dataframe.attrs.get("excluded_columns", ())
+            result["unselected_columns"] = [
+                column for column in dataframe.columns if column not in selected_columns and column not in excluded
+            ]
 
     # تنفيذ الرسوم البيانية المحددة من الأهداف التحليلية أولاً إن وجدت
+    chart_column_counts = {}
+
+    def chart_is_compatible(columns, analysis_kind, chart_kind):
+        # Counts apply only to this prepared dataframe and column selection.
+        scope = tuple(columns)
+        if scope not in chart_column_counts:
+            chart_column_counts[scope] = visualization_column_counts(dataframe, columns)
+        return validate_visualization_for_analysis(
+            dataframe, columns, analysis_kind, chart_kind, column_counts=chart_column_counts[scope]
+        )["is_valid"]
+
     charts_results = []
     if goal_results:
         for g in goal_results:
@@ -707,7 +727,7 @@ def execute_analysis():
             else:
                 pref_viz = "donut_chart"
                 options = ["donut_chart", "pie_chart", "frequency_bar_chart"]
-                if not validate_visualization_for_analysis(dataframe, g_cols, validation_type, pref_viz)["is_valid"]:
+                if not chart_is_compatible(g_cols, validation_type, pref_viz):
                     pref_viz = "frequency_bar_chart"
 
             if g_type == "proportion":
@@ -728,9 +748,7 @@ def execute_analysis():
                     "analysis_type": validation_type if g_type == "proportion" else g_type,
                     "visualization_options": [
                         option for option in options
-                        if option == pref_viz or validate_visualization_for_analysis(
-                            dataframe, g_cols, validation_type, option
-                        )["is_valid"]
+                        if option == pref_viz or chart_is_compatible(g_cols, validation_type, option)
                     ],
                     "selected_visualization": pref_viz,
                     "visualization": viz_res
@@ -781,13 +799,7 @@ def execute_analysis():
             # فحص جميع الخيارات الصالحة لهذا الرسم
             valid_options = []
             for opt in options:
-                val_res = validate_visualization_for_analysis(
-                    dataframe,
-                    analysis_columns,
-                    analysis_type,
-                    opt
-                )
-                if val_res.get("is_valid") and opt not in valid_options:
+                if chart_is_compatible(analysis_columns, analysis_type, opt) and opt not in valid_options:
                     valid_options.append(opt)
 
             if not valid_options:
@@ -920,7 +932,31 @@ def execute_analysis():
     }
 
     evidence = prepare_explanation_evidence(analysis_type, analysis_columns, result)
-    column_roles = explanation_column_roles(dataframe)
+    evidence[0]["selection"] = {
+        "selected_columns": selected_columns,
+        "selected_analysis": matching_goal["analysis_type"] if matching_goal else evidence[0]["analysis"],
+        "selected_goals": [goal.get("label") for goal in selected_goals or [] if isinstance(goal, dict)],
+    }
+    for group in evidence:
+        group["chart_purposes"] = list(dict.fromkeys(
+            chart["purpose"] for chart in charts_results
+            if chart.get("purpose") and chart.get("goal_id") == group.get("goal_id")
+        ))
+    inspection = saved_inspection(analysis_file_path) or {}
+    filled_counts = inspection.get("cleaning_counts", {}).get("columns", {})
+    filled_columns = {
+        column for index, column in enumerate(dataframe.columns, 1)
+        if filled_counts.get(f"{column} (column {index})", {}).get("filled", 0) > 0
+    }
+    for group in evidence:
+        filled = [column for column in group["columns"] if column in filled_columns]
+        if filled:
+            group["filled_columns"] = filled
+    column_roles = explanation_column_roles(
+        dataframe, [
+            *inspection.get("analysis_blocked_columns", ()), *inspection.get("excluded_columns", ())
+        ] if inspection else analysis_blocked_columns(dataframe)
+    )
 
     if defer_insights:
         explanation_components = {"summary": "", "insights": [], "recommended_action": "", "explanation_source": None}
@@ -954,6 +990,7 @@ def execute_analysis():
         "analysis_type": analysis_type,
         "result": result,
         "explanation_source": explanation_source,
+        "summary_source": explanation_components.get("summary_source"),
         "ai_explanation": ai_explanation,
         "summary": explanation_components["summary"],
         "insights": explanation_components["insights"],
@@ -1000,7 +1037,7 @@ def generate_analysis_insights():
         dataset = get_dataset_for_user(dataset_id, user_id)
         dataframe = read_saved_dataset(dataset.file_path) if dataset else None
         if dataframe is not None:
-            column_roles = explanation_column_roles(dataframe)
+            column_roles = explanation_column_roles(dataframe, analysis_blocked_columns(dataframe))
     # Older sessions have chart scopes instead of saved explanation evidence.
     if not evidence:
         dataset = get_dataset_for_user(dataset_id, user_id)
@@ -1032,7 +1069,7 @@ def generate_analysis_insights():
         if goals:
             result["goal_results"] = execute_multi_goal_analysis(dataframe, goals)
         evidence = prepare_explanation_evidence(analysis_type, selected_columns, result)
-        column_roles = explanation_column_roles(dataframe)
+        column_roles = explanation_column_roles(dataframe, analysis_blocked_columns(dataframe))
 
     explanation_components = explain_verified_results(evidence, column_roles, timings)
     explanation_source = explanation_components["explanation_source"]
@@ -1050,6 +1087,7 @@ def generate_analysis_insights():
     return {
         "analysis_session_id": analysis_session_id,
         "explanation_source": explanation_source,
+        "summary_source": explanation_components.get("summary_source"),
         "ai_explanation": ai_explanation,
         "summary": explanation_components["summary"],
         "insights": explanation_components["insights"],

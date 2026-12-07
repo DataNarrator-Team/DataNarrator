@@ -39,7 +39,8 @@ def prepare_analysis_data(dataframe, selected_columns):
             )
             numbers = pd.to_numeric(numeric_text, errors="coerce")
             number_words = numeric_text[numbers.isna()].map(word_to_number).dropna()
-            numbers.loc[number_words.index] = number_words
+            if not number_words.empty:
+                numbers.loc[number_words.index] = pd.to_numeric(number_words)
             prepared.isetitem(position, numbers.where(np.isfinite(numbers)))
         elif column_type != "numeric" and stored_as_number:
             prepared.isetitem(position, prepared.iloc[:, position].astype(object))
@@ -101,6 +102,36 @@ def recommend_analysis_types(dataframe, selected_columns):
     return recommendations
 
 # Execute descriptive analysis
+def describe_distribution_shape(values):
+    """Describe the observed sample without inferring normality."""
+    sample = np.sort(np.asarray(values, dtype=float))
+    if len(sample) < 2:
+        return None
+    if sample[0] == sample[-1]:
+        return "constant"
+    if len(sample) < 4:
+        return None
+
+    # Scale before taking powers to avoid overflow or underflow in skewness.
+    scaled = sample / max(abs(sample[0]), abs(sample[-1]))
+    spread = scaled[-1] - scaled[0]
+    if not spread:
+        return None
+    scaled = (scaled - scaled[0]) / spread
+    unique, counts = np.unique(scaled, return_counts=True)
+    if len(unique) >= 4 and np.all(counts == counts[0]) and np.allclose(np.diff(unique), 1 / (len(unique) - 1)):
+        return "uniform"
+    centered = scaled - scaled.mean()
+    skewness = float(np.mean((centered / centered.std()) ** 3))
+    if skewness >= 0.5:
+        return "right-skewed"
+    if skewness <= -0.5:
+        return "left-skewed"
+    if np.allclose(scaled + scaled[::-1], 1, rtol=0, atol=1e-9):
+        return "symmetric"
+    return None
+
+
 def execute_descriptive_analysis(dataframe, selected_columns):
 
     selected_data = dataframe[selected_columns]
@@ -131,21 +162,18 @@ def execute_descriptive_analysis(dataframe, selected_columns):
                 sum_val = float(s.sum())
                 diff = mean_val - median_val
 
-                if std_val > 0 and abs(diff) / std_val >= 0.2:
-                    skew = "right-skewed" if diff > 0 else "left-skewed"
-                else:
-                    skew = "symmetric"
+                skew = describe_distribution_shape(s)
 
                 numerical_summary[column] = {
                     "count": int(s.count()),
-                    "mean": round(mean_val, 2),
-                    "median": round(median_val, 2),
-                    "std": round(std_val, 2),
-                    "minimum": round(min_val, 2),
-                    "maximum": round(max_val, 2),
-                    "sum": round(sum_val, 2),
+                    "mean": mean_val,
+                    "median": median_val,
+                    "std": std_val,
+                    "minimum": min_val,
+                    "maximum": max_val,
+                    "sum": sum_val,
                     "skew_direction": skew,
-                    "mean_median_diff": round(diff, 2)
+                    "mean_median_diff": diff
                 }
 
         result["numerical_summary"] = numerical_summary
@@ -193,7 +221,7 @@ def execute_descriptive_analysis(dataframe, selected_columns):
 
     return result
 
-def determine_measure_aggregation(measure_column):
+def determine_measure_aggregation(measure_column, goal_label=None):
     """
     Determine whether a numerical metric should be aggregated using 'mean' or 'sum':
     - Intensive metrics, rates, unit prices, percentages, averages, and ratios must be averaged (mean).
@@ -203,11 +231,20 @@ def determine_measure_aggregation(measure_column):
     if not measure_column:
         return "mean"
     name = str(measure_column).lower().strip()
+    # A measure name such as "Total Spent" is not itself an aggregation instruction.
+    measure_words = re.sub(r"[\W_]+", " ", name).strip()
+    goal = re.sub(r"[\W_]+", " ", (goal_label or "").lower())
+    if measure_words:
+        goal = re.sub(r"\b" + re.escape(measure_words) + r"\b", "", goal)
+    average_requested = re.search(r"\b(?:average|mean|avg)\b", goal)
+    total_requested = re.search(r"\b(?:total|sum|cumulative)\b", goal)
+    if bool(average_requested) != bool(total_requested):
+        return "mean" if average_requested else "sum"
     mean_indicators = [
         "price", "unit_price", "price_per_unit", "cost_per", "rate", "ratio",
         "percent", "pct", "percentage", "margin", "discount", "score", "rating",
         "average", "avg", "mean", "cpi", "roi", "gpa", "speed", "temperature",
-        "index", "yield", "probability", "prob", "fare"
+        "index", "yield", "probability", "prob", "fare", "weight", "duration", "delivery time"
     ]
     tokens = [t for t in re.split(r"[\s_\-]+", name) if t]
     for ind in mean_indicators:
@@ -244,7 +281,7 @@ def group_trend_dates(dates, date_column, measure_column, trend_intervals):
     return dates, interval, options
 
 
-def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=None):
+def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=None, goal_label=None):
 
     selected_data = dataframe[selected_columns].copy()
 
@@ -281,7 +318,9 @@ def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=No
 
     if is_temporal:
         # Group by parsed dates so equivalent date strings share one period.
-        parsed_dates = pd.to_datetime(group_values, format="mixed", errors="coerce", utc=trend_intervals is not None)
+        source_dates = (group_values if pd.api.types.is_datetime64_any_dtype(group_values)
+                        else parse_date_column(group_values))
+        parsed_dates = pd.to_datetime(source_dates, errors="coerce", utc=trend_intervals is not None)
         selected_data[grouping_column] = parsed_dates.dt.tz_convert(None) if trend_intervals is not None else parsed_dates
 
     selected_data = selected_data.dropna(subset=[grouping_column, numerical_column])
@@ -290,7 +329,9 @@ def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=No
 
     interval = None
     options = []
+    recorded_days = None
     if is_temporal and trend_intervals is not None:
+        recorded_days = selected_data[grouping_column].dt.normalize()
         selected_data[grouping_column], interval, options = group_trend_dates(
             selected_data[grouping_column], grouping_column, numerical_column, trend_intervals
         )
@@ -303,24 +344,42 @@ def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=No
         .reset_index()
     )
 
+    coverage_note = None
+    coverage = None
+    if recorded_days is not None:
+        coverage = recorded_days.groupby(selected_data[grouping_column]).nunique()
+        periods = grouped[grouping_column].dt.to_period(TREND_INTERVALS[interval])
+        if len(periods) >= 2:
+            first, last = periods.iloc[0], periods.iloc[-1]
+            first_days, last_days = int(coverage.iloc[0]), int(coverage.iloc[-1])
+            first_length = (first.end_time.normalize() - first.start_time).days + 1
+            last_length = (last.end_time.normalize() - last.start_time).days + 1
+            if abs(first_days / first_length - last_days / last_length) >= 0.1 and first_days != last_days:
+                coverage_note = (
+                    f"The first period has {first_days} recorded {'day' if first_days == 1 else 'days'} and the last has "
+                    f"{last_days}. Results may not be directly comparable."
+                )
+            if last.ordinal - first.ordinal + 1 > len(periods):
+                gap_note = "Some calendar periods have no recorded values."
+                coverage_note = f"{coverage_note} {gap_note}" if coverage_note else gap_note
     if is_temporal:
         grouped[grouping_column] = grouped[grouping_column].astype(str)
 
     # Comparative bar charts show mean by default for fair category comparison,
     # unless it is a temporal/additive quantity where sum is preferred.
-    val_key = determine_measure_aggregation(numerical_column) if is_temporal else "mean"
+    val_key = determine_measure_aggregation(numerical_column, goal_label) if is_temporal else "mean"
     agg_label = "Average" if val_key == "mean" else "Total"
 
-    overall_mean = float(round(selected_data[numerical_column].mean(), 2))
-    total_sum = float(round(selected_data[numerical_column].sum(), 2))
-    overall_benchmark = overall_mean if val_key == "mean" else float(round(total_sum / max(len(grouped), 1), 2))
+    overall_mean = float(selected_data[numerical_column].mean())
+    total_sum = float(selected_data[numerical_column].sum())
+    overall_benchmark = overall_mean if val_key == "mean" else float(total_sum / max(len(grouped), 1))
 
     # Backward-compatible comparison array
     comparison_list = [
         {
             grouping_column: row[grouping_column],
-            "mean": float(round(row["mean"], 2)),
-            "sum": float(round(row["sum"], 2)),
+            "mean": float(row["mean"]),
+            "sum": float(row["sum"]),
             "count": int(row["count"])
         }
         for _, row in grouped.iterrows()
@@ -330,30 +389,30 @@ def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=No
     sorted_df = grouped.sort_values(by=val_key, ascending=False).reset_index(drop=True)
     top_group = {
         "name": str(sorted_df.iloc[0][grouping_column]),
-        "mean": float(round(sorted_df.iloc[0]["mean"], 2)),
-        "sum": float(round(sorted_df.iloc[0]["sum"], 2)),
+        "mean": float(sorted_df.iloc[0]["mean"]),
+        "sum": float(sorted_df.iloc[0]["sum"]),
         "count": int(sorted_df.iloc[0]["count"])
     }
     bottom_group = {
         "name": str(sorted_df.iloc[-1][grouping_column]),
-        "mean": float(round(sorted_df.iloc[-1]["mean"], 2)),
-        "sum": float(round(sorted_df.iloc[-1]["sum"], 2)),
+        "mean": float(sorted_df.iloc[-1]["mean"]),
+        "sum": float(sorted_df.iloc[-1]["sum"]),
         "count": int(sorted_df.iloc[-1]["count"])
     }
 
-    gap_val = float(round(top_group[val_key] - bottom_group[val_key], 2))
+    gap_val = float(top_group[val_key] - bottom_group[val_key])
     gap_pct = None
     if bottom_group[val_key] != 0:
-        gap_pct = float(round(((top_group[val_key] - bottom_group[val_key]) / max(abs(bottom_group[val_key]), 0.001)) * 100, 1))
-    lead_above_avg_pct = float(round(((top_group[val_key] - overall_benchmark) / max(abs(overall_benchmark), 0.001)) * 100, 1))
+        gap_pct = float(((top_group[val_key] - bottom_group[val_key]) / abs(bottom_group[val_key])) * 100)
+    lead_above_avg_pct = float(((top_group[val_key] - overall_benchmark) / abs(overall_benchmark)) * 100) if overall_benchmark else None
     groups_above_avg = int((sorted_df[val_key] >= overall_benchmark).sum())
     groups_below_avg = int((sorted_df[val_key] < overall_benchmark).sum())
     total_groups = int(len(sorted_df))
 
     # Statistical magnitude & parity assessment
     mean_std = float(sorted_df[val_key].std()) if total_groups > 1 else 0.0
-    cv = float(round(mean_std / max(abs(overall_benchmark), 0.001), 3))
-    is_parity = gap_pct is not None and ((gap_pct < 5.0) or (cv < 0.05 and gap_pct < 8.0))
+    cv = float(mean_std / abs(overall_benchmark)) if overall_benchmark else None
+    is_parity = gap_pct is not None and ((gap_pct < 5.0) or (cv is not None and cv < 0.05 and gap_pct < 8.0))
     is_large_gap = gap_pct is not None and gap_pct >= 25.0
     gap_magnitude = "parity" if is_parity else "large" if is_large_gap else "moderate"
     if gap_pct is None:
@@ -381,59 +440,62 @@ def execute_comparative_analysis(dataframe, selected_columns, trend_intervals=No
         "identical_values": total_groups > 1 and sorted_df[val_key].nunique() == 1,
         "gap_magnitude": gap_magnitude,
         "coefficient_of_variation": cv,
-        "group_means": {str(r[grouping_column]): float(round(r["mean"], 2)) for _, r in grouped.iterrows()}
+        "group_means": {str(r[grouping_column]): float(r["mean"]) for _, r in grouped.iterrows()}
     }
     if interval:
         result["time_interval"] = interval
         result["time_intervals"] = options
+        result["observed_days"] = {str(period): int(days) for period, days in coverage.items()}
+        if coverage_note:
+            result["coverage_note"] = coverage_note
 
     # Temporal specific calculations
     if is_temporal and len(grouped) >= 2:
         start_period = str(grouped.iloc[0][grouping_column])
-        start_val = float(round(grouped.iloc[0][val_key], 2))
+        start_val = float(grouped.iloc[0][val_key])
         end_period = str(grouped.iloc[-1][grouping_column])
-        end_val = float(round(grouped.iloc[-1][val_key], 2))
-        net_change = float(round(end_val - start_val, 2))
+        end_val = float(grouped.iloc[-1][val_key])
+        net_change = float(end_val - start_val)
         pct_change = None
         if start_val != 0:
-            pct_change = float(round(((end_val - start_val) / max(abs(start_val), 0.001)) * 100, 1))
+            pct_change = float(((end_val - start_val) / abs(start_val)) * 100)
 
         peak_idx = grouped[val_key].idxmax()
         peak_period = str(grouped.loc[peak_idx, grouping_column])
-        peak_val = float(round(grouped.loc[peak_idx, val_key], 2))
+        peak_val = float(grouped.loc[peak_idx, val_key])
 
         min_idx = grouped[val_key].idxmin()
         min_period = str(grouped.loc[min_idx, grouping_column])
-        min_val = float(round(grouped.loc[min_idx, val_key], 2))
+        min_val = float(grouped.loc[min_idx, val_key])
 
-        peak_to_min_gap = float(round(peak_val - min_val, 2))
+        peak_to_min_gap = float(peak_val - min_val)
         peak_to_min_pct = None
         if min_val != 0:
-            peak_to_min_pct = float(round(((peak_val - min_val) / max(abs(min_val), 0.001)) * 100, 1))
+            peak_to_min_pct = float(((peak_val - min_val) / abs(min_val)) * 100)
 
         # Period-over-period shift
         grouped["diff"] = grouped[val_key].diff()
         grouped["abs_diff"] = grouped["diff"].abs()
         max_jump_idx = grouped["abs_diff"].idxmax()
-        mean_abs_diff = float(round(grouped["abs_diff"].mean(), 2)) if len(grouped) > 1 else 0.0
-        rel_volatility = float(round(mean_abs_diff / max(abs(overall_benchmark), 0.001) * 100, 1))
+        mean_abs_diff = float(grouped["abs_diff"].mean()) if len(grouped) > 1 else 0.0
+        rel_volatility = float(mean_abs_diff / abs(overall_benchmark) * 100) if overall_benchmark else None
 
         is_stable = pct_change is not None and abs(pct_change) < 3.0
         is_strong_trend = pct_change is not None and abs(pct_change) >= 15.0
         trend_magnitude = "stable" if is_stable else "strong" if is_strong_trend else "moderate"
         if pct_change is None:
             trend_magnitude = None
-        is_volatile = rel_volatility >= 8.0
+        is_volatile = rel_volatility is not None and rel_volatility >= 8.0
 
         largest_jump = None
         if pd.notna(max_jump_idx) and max_jump_idx > 0:
             jump_from = str(grouped.loc[max_jump_idx - 1, grouping_column])
             jump_to = str(grouped.loc[max_jump_idx, grouping_column])
-            jump_delta = float(round(grouped.loc[max_jump_idx, "diff"], 2))
+            jump_delta = float(grouped.loc[max_jump_idx, "diff"])
             prev_val = float(grouped.loc[max_jump_idx - 1, val_key])
             jump_pct = None
             if prev_val != 0:
-                jump_pct = float(round((jump_delta / max(abs(prev_val), 0.001)) * 100, 1))
+                jump_pct = float((jump_delta / abs(prev_val)) * 100)
             largest_jump = {
                 "from_period": jump_from,
                 "to_period": jump_to,
@@ -548,8 +610,8 @@ def execute_relationship_analysis(dataframe, selected_columns):
         "strength": strength,
         "direction": direction,
         "sample_size": sample_size,
-        "x_mean": float(round(relationship_data[x_column].mean(), 2)) if len(relationship_data) else 0.0,
-        "y_mean": float(round(relationship_data[y_column].mean(), 2)) if len(relationship_data) else 0.0,
+        "x_mean": float(round(relationship_data[x_column].mean(), 2)) if sample_size else None,
+        "y_mean": float(round(relationship_data[y_column].mean(), 2)) if sample_size else None,
         "data": [
             {
                 x_column: float(row[x_column]),
@@ -598,15 +660,12 @@ def execute_distribution_analysis(dataframe, selected_columns):
         iqr = float(q3 - q1)
 
         diff = mean_val - median_val
-        if std_val > 0 and abs(diff) / std_val >= 0.2:
-            skew = "right-skewed" if diff > 0 else "left-skewed"
-        else:
-            skew = "symmetric"
+        skew = describe_distribution_shape(values)
 
         lower_bound = q1 - (1.5 * iqr)
         upper_bound = q3 + (1.5 * iqr)
         outlier_count = int(((values < lower_bound) | (values > upper_bound)).sum())
-        outlier_pct = round((outlier_count / count) * 100, 1) if count > 0 else 0.0
+        outlier_pct = (outlier_count / count) * 100 if count > 0 else 0.0
 
         result["distributions"][column] = {
             "values": [
@@ -616,20 +675,20 @@ def execute_distribution_analysis(dataframe, selected_columns):
         }
         result["metrics"][column] = {
             "count": count,
-            "mean": round(mean_val, 2),
-            "median": round(median_val, 2),
-            "std": round(std_val, 2),
-            "minimum": round(vmin, 2),
-            "maximum": round(vmax, 2),
-            "q1": round(q1, 2),
-            "q3": round(q3, 2),
-            "iqr": round(iqr, 2),
+            "mean": mean_val,
+            "median": median_val,
+            "std": std_val,
+            "minimum": vmin,
+            "maximum": vmax,
+            "q1": q1,
+            "q3": q3,
+            "iqr": iqr,
             "skew_direction": skew,
-            "mean_median_diff": round(diff, 2),
+            "mean_median_diff": diff,
             "outlier_count": outlier_count,
             "outlier_pct": outlier_pct,
-            "lower_bound": round(lower_bound, 2),
-            "upper_bound": round(upper_bound, 2)
+            "lower_bound": lower_bound,
+            "upper_bound": upper_bound
         }
 
     if not result["metrics"]:
@@ -675,18 +734,21 @@ def execute_outlier_analysis(dataframe, selected_columns):
             (values > upper_bound)
         ]
         outlier_count = int(len(outlier_values))
-        outlier_pct = round((outlier_count / count) * 100, 1) if count > 0 else 0.0
-        min_outlier = float(round(outlier_values.min(), 2)) if outlier_count > 0 else None
-        max_outlier = float(round(outlier_values.max(), 2)) if outlier_count > 0 else None
+        outlier_pct = (outlier_count / count) * 100 if count > 0 else 0.0
+        min_outlier = float(outlier_values.min()) if outlier_count > 0 else None
+        max_outlier = float(outlier_values.max()) if outlier_count > 0 else None
 
         result["outliers"][column] = {
-            "q1": float(round(q1, 2)),
-            "q3": float(round(q3, 2)),
-            "iqr": float(round(iqr, 2)),
-            "lower_bound": float(round(lower_bound, 2)),
-            "upper_bound": float(round(upper_bound, 2)),
+            "count": count,
+            "minimum": float(values.min()),
+            "maximum": float(values.max()),
+            "q1": float(q1),
+            "q3": float(q3),
+            "iqr": float(iqr),
+            "lower_bound": float(lower_bound),
+            "upper_bound": float(upper_bound),
             "outliers": [
-                float(round(value, 2))
+                float(value)
                 for value in outlier_values
             ],
             "outlier_count": outlier_count,
@@ -745,7 +807,7 @@ def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None,
             if goal is primary_goal and primary_result is not None:
                 goal_result = primary_result.copy()
             elif goal_type == "trend":
-                goal_result = execute_goal(dataframe, valid_columns, trend_intervals)
+                goal_result = execute_goal(dataframe, valid_columns, trend_intervals, goal_label)
             else:
                 goal_result = execute_goal(dataframe, valid_columns)
             goal_results.append({
@@ -784,7 +846,7 @@ def execute_multi_goal_analysis(dataframe, selected_goals, trend_intervals=None,
         # 1. Temporal Trend (Datetime + Numeric, or goal explicitly targeting Trend with date/time)
         if dt_cols and num_cols:
             analysis_type = "trend"
-            result_payload = execute_comparative_analysis(dataframe, [dt_cols[0], num_cols[0]])
+            result_payload = execute_comparative_analysis(dataframe, [dt_cols[0], num_cols[0]], trend_intervals, goal_label)
 
         # 2. Comparative (Categorical + Numeric)
         elif cat_cols and num_cols:

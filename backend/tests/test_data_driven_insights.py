@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import unittest
@@ -60,12 +61,14 @@ class TestDataDrivenInsights(unittest.TestCase):
         self.assertIn("values were close", insights[0]["title"])
 
         # Recommendation must advise treating categories similarly without shifting focus
-        self.assertIn("records are in each group", insights_data["recommended_action"])
+        self.assertIn('Count the records in each "Category" group', insights_data["recommended_action"])
 
         # Verify prompt communicates parity to Gemini
         prompt = build_ai_explanation_prompt("comparative", ["Category", "Quantity"], res)
-        self.assertIn('"gap_percent":2.7', prompt)
-        self.assertIn("Do not calculate, guess causes", prompt)
+        evidence = json.loads(prompt.rsplit(". Evidence: ", 1)[1])
+        # Gemini receives the calculated percentage. The takeaway formats it to one place.
+        self.assertAlmostEqual(evidence[0]["facts"]["1.1"]["metrics"]["gap_percent"], (3.06 - 2.98) / 2.98 * 100)
+        self.assertIn("without calculating new results, guessing causes", prompt)
 
     def test_comparison_large_differences(self):
         """
@@ -124,7 +127,8 @@ class TestDataDrivenInsights(unittest.TestCase):
         # Primary finding must be STEADY BASELINE, NOT upward growth
         self.assertEqual(insights[0]["stage_label"], "SMALL NET CHANGE")
         self.assertIn("%", insights[0]["highlight_metric"])
-        self.assertIn("net change", insights[0]["takeaway"].lower())
+        self.assertIn("went from 10 to 10.035", insights[0]["takeaway"].lower())
+        self.assertIn("0.35%", insights[0]["takeaway"])
         self.assertNotIn("upward growth", insights[0]["takeaway"].lower())
 
         # Must describe average price per unit, not sum
@@ -166,7 +170,7 @@ class TestDataDrivenInsights(unittest.TestCase):
 
         insights_data = generate_deterministic_insights("comparative", ["Date", "Active_Users"], res)
         insights = insights_data["insights"]
-        self.assertEqual(insights[0]["stage_label"], "DECREASING TREND")
+        self.assertEqual(insights[0]["stage_label"], "NET CHANGE")
         self.assertIn("-50", insights[0]["highlight_metric"])
 
     def test_relationship_no_correlation(self):
@@ -186,8 +190,8 @@ class TestDataDrivenInsights(unittest.TestCase):
         insights = insights_data["insights"]
 
         self.assertEqual(insights[0]["stage_label"], "LINEAR CORRELATION")
-        self.assertIn("little straight-line association", insights[0]["title"])
-        self.assertIn("Other patterns may still exist", insights[0]["what_it_means"])
+        self.assertIn("little linear relationship", insights[0]["title"])
+        self.assertIn("A curved pattern could still be present", insights[0]["what_it_means"])
 
     def test_line_chart_aggregation_unit_price_mean(self):
         """

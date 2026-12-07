@@ -34,7 +34,7 @@ import { ColumnRecommendationStep, type QuickGoalExample, type QuickExamplesStat
 import { AnalysisType, type AiRecommendationPayload } from "@/components/analysis-type"
 import { resolveDynamicChartRecommendation } from "@/components/chart-selection-step"
 import { StoryDashboard, type StoryboardRequest } from "@/components/story-dashboard"
-import { DatasetMeta, ColumnDefinition } from "@/lib/dataset-models"
+import { DatasetMeta } from "@/lib/dataset-models"
 import { datasetApi, analysisApi, ANALYSIS_TYPE_MAP, cleanColumnKey } from "@/lib/api"
 import {
   buildDatasetMetaFromBackend,
@@ -57,29 +57,6 @@ function reportTimingLog(label: string, durationMs?: number) {
       console.log(`[FRONTEND TIMING] ${label}`)
     }
   }
-}
-
-/**
- * Pure function responsible strictly for modifying column schema according to user decisions:
- * - Renames duplicate columns (Case 1: Same name, distinct contents)
- * - Merges overlapping columns and fills missing values non-destructively (Case 2: Complementary Data)
- * - Purges redundant identical duplicate columns upon user consent (Case 3: 100% exact match)
- * - Excludes columns exceeding maximum allowed missing value threshold
- */
-function applyCleaningDecisionsToColumns(
-  currentColumns: ColumnDefinition[],
-  decisions: CleaningDecisions
-): ColumnDefinition[] {
-  let updatedColumns = [...currentColumns]
-
-  // Exclude columns exceeding missing value threshold if chosen by user
-  if (decisions.excludedColumns && decisions.excludedColumns.length > 0) {
-    updatedColumns = updatedColumns.filter(
-      (col) => !decisions.excludedColumns!.includes(col.name)
-    )
-  }
-
-  return updatedColumns
 }
 
 function buildFormatRuleLabels(
@@ -684,7 +661,7 @@ function SuccessCard({
                       : "None selected for removal"}</span>
                   </li>
                   {Boolean(cleaningSummary.excludedColumns?.length) && (
-                    <li><strong>Columns left out</strong><span className="ml-2 wrap-anywhere">{cleaningSummary.excludedColumns?.join(", ")}</span></li>
+                    <li><strong>Excluded from analysis</strong><span className="ml-2 wrap-anywhere">{cleaningSummary.excludedColumns?.join(", ")}</span></li>
                   )}
                 </ul>
                 {(missingRules.length > 0 || formatRules.length > 0) && (
@@ -809,7 +786,7 @@ function SuccessCard({
 // 3. Main Container Component (UploadWorkspace)
 // ==========================================
 
-export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: string }) {
+export function UploadWorkspace({ userName = "" }: { userName?: string }) {
   const router = useRouter()
   const { isLoggedIn, isLoading: isAuthLoading } = useAuth()
 
@@ -1055,11 +1032,16 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
     // Persist all cleaning decisions in a single atomic backend request:
     // Selected duplicate copies are removed before format changes and imputation.
     if (activeDataset.backendId) {
+      let serverSaved = false
       try {
         // 1. Format Cleaning (Dates, Numbers, Words to digits, Identifiers)
         const dateCols = extractDateColumnsForStandardization(decisions, validationReport)
         const numericCols = extractNumericColumnsForStandardization(decisions, validationReport)
         const identifierCols = extractIdentifierColumnsForStandardization(decisions, validationReport)
+        const formatErrors: ValidationReport["formatErrors"] = validationReport.formatErrors
+        const booleanCols = (formatErrors || []).filter((item) =>
+          item.columnType === "Boolean" && decisions.selectedFormats[item.columnName]?.length
+        ).map((item) => item.backendKey || item.columnName)
 
         // 2. Missing Values Cleaning
         const missingPayload = mapCleaningToStrategies(decisions, validationReport)
@@ -1075,33 +1057,35 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         const tApplyReqStart = performance.now()
         const payload = {
           date_columns: dateCols,
+          boolean_columns: booleanCols,
           numeric_columns: numericCols,
           identifier_columns: identifierCols,
           format_decisions: decisions.selectedFormats,
           strategies: missingPayload.strategies,
           custom_values: missingPayload.custom_values,
+          excluded_columns: (validationReport.previewColumns as string[])
+            .flatMap((name, index) => {
+              const hasMissing = (validationReport.missingValues as ValidationReport["missingValues"])
+                ?.some((item) => item.columnName === name)
+              const excluded = hasMissing ? decisions.excludedColumns : validationReport.cleaningSummary?.excludedColumns
+              return excluded?.includes(name) ? [`${name} (column ${index + 1})`] : []
+            }),
           duplicate_rows: duplicateRows,
           dataset_revision: validationReport.datasetRevision,
         }
         const cleaningResult = await datasetApi.applyCleaning(activeDataset.backendId, payload)
+        serverSaved = true
         const tApplyReqDuration = performance.now() - tApplyReqStart
         reportTimingLog("Total frontend request duration (applyCleaning API round-trip)", tApplyReqDuration)
 
         const newRowCount = cleaningResult.rows
-        const excludedColumns = Array.from(new Set([
-          ...(validationReport.cleaningSummary?.excludedColumns || []).filter(
-            (name: string) => !validationReport.missingValues?.some((item: { columnName: string }) => item.columnName === name)
-          ),
-          ...(decisions.excludedColumns || []),
-        ]))
+        const excludedColumns = cleaningResult.excluded_columns || []
         const updatedDecisions = { ...decisions, excludedColumns }
-        const originalPercentages = activeDataset.columns
         const savedColumns = buildDatasetMetaFromBackend(activeDataset, cleaningResult, activeDataset.backendId).columns
-        const updatedColumns = applyCleaningDecisionsToColumns(savedColumns, updatedDecisions).map((column) => {
-          const original = originalPercentages.find((item) => item.name === column.name)
-          return { ...column, originalIssuePercentage: original?.originalIssuePercentage ??
-            validationReport.originalIssuePercentages?.[column.name] }
-        })
+        const updatedColumns = savedColumns.map((column) => ({
+          ...column,
+          originalIssuePercentage: validationReport.originalIssuePercentages?.[column.name],
+        }))
 
         setActiveDataset({
           ...activeDataset,
@@ -1159,12 +1143,14 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
 
         return
       } catch (err: any) {
+        // Keep the Cleaning Studio open so the user's selections are not lost
         setIsApplyingCleaning(false)
-        setIsCleaningOpen(false)
         setModalState({
           isOpen: true,
-          title: "Cleaning Failed",
-          message: err?.message || "The cleaning rules could not be applied on the server.",
+          title: serverSaved ? "Cleaning Saved" : "Cleaning Failed",
+          message: serverSaved
+            ? "The server saved your changes, but the report could not be displayed. Refresh before applying any more changes."
+            : err?.message || "The cleaning rules could not be applied on the server.",
         })
         return
       } finally {
@@ -1265,7 +1251,8 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
         datasetMeta={activeDataset}
         isApplying={isApplyingCleaning}
         onClose={() => {
-          if (!isApplyingCleaning) setIsCleaningOpen(false)
+          // Ignore Escape while an error message is shown on top of the studio
+          if (!isApplyingCleaning && !modalState.isOpen) setIsCleaningOpen(false)
         }}
         onBack={() => {
           if (!isApplyingCleaning) {
@@ -1280,6 +1267,14 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
       {/* 3. Standalone Cleaned Dataset Table Viewer Modal */}
       <DatasetErrorInspectorModal
         isOpen={isCleanedViewerOpen}
+        cleanedView
+        onDownload={activeDataset?.backendId ? () => {
+          const id = activeDataset.backendId
+          if (!id) return
+          void datasetApi.downloadSaved(id, activeDataset.name).catch((error) => {
+            setModalState({ isOpen: true, title: "Download Failed", message: error.message })
+          })
+        } : undefined}
         onClose={() => setIsCleanedViewerOpen(false)}
         datasetName={activeDataset?.name}
         report={validationReport}
@@ -1439,6 +1434,7 @@ export function UploadWorkspace({ userName = "Shahad Saif" }: { userName?: strin
             datasetMeta={activeDataset}
             compatibleTypes={validatedColumns.eligibility.compatible_analysis_types}
             recommendationErrors={validatedColumns.eligibility.goal_errors}
+            hasQuickExamples={selectedGoals.length > 0}
             recommendation={cachedRecommendation?.key === validatedColumns.key ? cachedRecommendation.data : undefined}
             isRecommendationLoading={isRecommendationLoading}
             manualSelection={manualAnalysisSelection?.key === validatedColumns.key ? manualAnalysisSelection.id : undefined}

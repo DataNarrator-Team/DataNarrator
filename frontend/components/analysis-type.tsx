@@ -58,9 +58,9 @@ const BASE_ANALYSIS_MATRIX: AnalysisTypeItem[] = [
   },
   {
     id: "desc_freq",
-    title: "Frequency & Share Analysis",
+    title: "Category Frequency Analysis",
     targetCols: "Single Categorical Dimension",
-    objective: "See how your data is divided, like percentage shares or most common reasons.",
+    objective: "Count records in each category and show each category's share of the record count.",
     icon: PieChart,
     isAiRecommended: false,
     reason: "Displays value distribution and percentage share across channels/plans",
@@ -68,7 +68,7 @@ const BASE_ANALYSIS_MATRIX: AnalysisTypeItem[] = [
   {
     id: "desc_numeric",
     title: "Distribution & Spread Analysis",
-    targetCols: "Single Continuous Numeric",
+    targetCols: "Single Numeric Variable",
     objective: "Understand typical values and spot unusually high or low numbers.",
     icon: Activity,
     isAiRecommended: false,
@@ -161,16 +161,20 @@ function StepHeaderBadge({
 function AnalysisHeaderSection({
   datasetName,
   isLoading,
+  hasQuickExamples,
 }: {
   datasetName?: string
   isLoading?: boolean
+  hasQuickExamples?: boolean
 }) {
   return (
     <header className="text-center mb-5">
       <StepHeaderBadge datasetName={datasetName} isLoading={isLoading} />
       <h1 className="text-2xl font-bold text-slate-800 dark:text-zinc-100">Select Analysis Type</h1>
       <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
-        Choose your analytical objective from the compatible options below.
+        {hasQuickExamples
+          ? "Choose a primary approach. The Storyboard uses each valid Quick Example’s own columns. Shares of a numeric total use Comparison Analysis."
+          : "Choose your analytical objective from the compatible options below."}
       </p>
     </header>
   )
@@ -220,6 +224,17 @@ function AnalysisOptionCard({
   return (
     <div
       onClick={isCompat ? onSelect : undefined}
+      // Keyboard support: compatible cards work like a selectable button
+      role="button"
+      tabIndex={isCompat ? 0 : -1}
+      aria-pressed={isSelected}
+      aria-disabled={!isCompat}
+      onKeyDown={(event) => {
+        if (isCompat && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault()
+          onSelect()
+        }
+      }}
       className={`flex items-start justify-between rounded-2xl p-4 border transition-all select-none ${
         !isCompat
           ? "opacity-50 border-slate-200 dark:border-zinc-800/60 bg-slate-50/50 dark:bg-zinc-800/20 cursor-not-allowed"
@@ -391,6 +406,7 @@ export function AnalysisType({
   recommendation,
   compatibleTypes,
   recommendationErrors,
+  hasQuickExamples,
   isRecommendationLoading,
   manualSelection,
   onSelect,
@@ -401,6 +417,7 @@ export function AnalysisType({
   recommendation?: AiRecommendationPayload
   compatibleTypes: string[]
   recommendationErrors: string[]
+  hasQuickExamples?: boolean
   isRecommendationLoading: boolean
   manualSelection?: string
   onSelect: (id: string) => void
@@ -458,7 +475,7 @@ export function AnalysisType({
 
   return (
     <div className="my-auto flex w-full max-w-xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
-      <AnalysisHeaderSection datasetName={datasetMeta?.name} isLoading={isRecommendationLoading} />
+      <AnalysisHeaderSection datasetName={datasetMeta?.name} isLoading={isRecommendationLoading} hasQuickExamples={hasQuickExamples} />
 
       {recommendationErrors.length > 0 && (
         <div role="alert" className="mb-3 rounded-lg border border-amber-300 p-3 text-sm text-slate-700 dark:border-amber-700 dark:text-slate-200">

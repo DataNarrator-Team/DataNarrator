@@ -84,7 +84,7 @@ def test_build_verified_analytical_evidence_temporal():
     assert group["analysis"] == "trend"
     assert "between 2024-01 and 2024-12" in group["findings"][0]["takeaway"]
     assert "14.5%" in group["findings"][0]["takeaway"]
-    assert group["findings"][0]["stage_label"] == "INCREASING TREND"
+    assert group["findings"][0]["stage_label"] == "NET CHANGE"
     print("✓ Passed!")
 
 

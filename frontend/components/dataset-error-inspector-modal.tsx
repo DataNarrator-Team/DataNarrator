@@ -49,6 +49,8 @@ export interface DatasetErrorInspectorProps {
   isSidePane?: boolean
   allowCellEditing?: boolean
   isLoading?: boolean
+  cleanedView?: boolean
+  onDownload?: () => void
 }
 
 export interface DatasetErrorInspectorModalProps extends DatasetErrorInspectorProps {
@@ -100,6 +102,7 @@ export const MISSING_VALUE_INDICATORS = new Set([
   "na",
   "n/a",
   "nan",
+  "nat",
   "-",
   "--",
   "unknown",
@@ -705,6 +708,8 @@ export function DatasetErrorInspectorContent({
   onOpenCleaning,
   allowCellEditing = false,
   isLoading = false,
+  cleanedView = false,
+  onDownload,
 }: DatasetErrorInspectorProps) {
   const activeDatasetName = datasetName || datasetMeta?.name || "Uploaded Dataset"
 
@@ -821,7 +826,7 @@ export function DatasetErrorInspectorContent({
       }
     >()
 
-    for (let i = 0; i < rawRows.length; i++) {
+    for (let i = 0; !cleanedView && i < rawRows.length; i++) {
       const row = rawRows[i]
       const rowNum = row.rowNum
       const missingCols = new Set<string>()
@@ -832,7 +837,7 @@ export function DatasetErrorInspectorContent({
         const val = row[col]
         const colType = columnTypesMap[col] || "other"
 
-        if (isMissingCellValue(val, col)) {
+        if (isMissingCellValue(val, col) || report?.dateMissingRows?.[`${col} (column ${j + 1})`]?.includes(rowNum)) {
           missingCols.add(col)
         } else if (report?.formatIssueRows
           ? report.formatIssueRows[`${col} (column ${j + 1})`]?.[rowNum]
@@ -872,7 +877,7 @@ export function DatasetErrorInspectorContent({
       allIssuesCount,
       rowStatusMap,
     }
-  }, [rawRows, allColumns, columnTypesMap, report, duplicateSets])
+  }, [rawRows, allColumns, columnTypesMap, report, duplicateSets, cleanedView])
 
   // Keep original dataset column order strictly consistent at all times (never reorder columns)
   const displayedColumns = allColumns
@@ -885,6 +890,7 @@ export function DatasetErrorInspectorContent({
 
   // Filter rows strictly based on the active viewMode using cached row statuses (O(1) lookup per row)
   const filteredRows = useMemo(() => {
+    if (cleanedView) return rawRows
     const matchedRows: TableRow[] = []
     const seenRowNums = new Set<number>()
 
@@ -920,7 +926,7 @@ export function DatasetErrorInspectorContent({
     }
 
     return matchedRows
-  }, [rawRows, datasetEvaluation, viewMode, activeIssue])
+  }, [rawRows, datasetEvaluation, viewMode, activeIssue, cleanedView])
 
   // All matching rows count
   const totalRows = filteredRows.length
@@ -1039,21 +1045,14 @@ export function DatasetErrorInspectorContent({
           <div>
             <div className="flex items-center gap-2">
               <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-100">
-                {report?.isCleaned ? "Dataset Table • Cleaned & Standardized" : "Dataset Table • Detected Issues"}
+                {cleanedView ? "Cleaned Dataset" : "Dataset Table • Detected Issues"}
               </h3>
               <span className="rounded-full bg-slate-200/80 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 text-[10px] font-bold px-2 py-0.5 border border-slate-300 dark:border-zinc-700">
                 {activeDatasetName}
               </span>
-              <span className={`rounded-full text-[10px] font-bold px-2.5 py-0.5 border ${
-                report?.isCleaned
-                  ? "bg-emerald-100/80 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700"
-                  : "bg-blue-100/80 dark:bg-blue-950 text-[#4a7ff7] dark:text-sky-300 border-blue-200 dark:border-blue-800"
-              }`}>
-                {report?.isCleaned ? `Cleaned (${filteredRows.length} Rows)` : `All ${filteredRows.length} Rows • Continuous Scroll`}
-              </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
-              {allowCellEditing ? (
+              {cleanedView ? `${rawRows.length} rows · ${allColumns.length} columns` : allowCellEditing ? (
                 <span>
                   Select a category below or <strong className="text-amber-600 dark:text-amber-400 font-semibold">double-click any empty cell</strong> to edit its value directly.
                 </span>
@@ -1079,25 +1078,7 @@ export function DatasetErrorInspectorContent({
       </div>
 
       {/* Top Options Bar: Missing Data, Duplicated, Format, and All Issues */}
-      <div className="px-3.5 sm:px-5 py-2.5 bg-slate-100/80 dark:bg-[#20222a] border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-        {report?.isCleaned ? (
-          <div className="flex items-center gap-2 py-0.5">
-            {isDataLoading ? (
-              <span className="inline-flex items-center gap-1.5 rounded-xl bg-blue-100 dark:bg-blue-950/70 border border-blue-300 dark:border-blue-700 px-3 py-1 text-xs font-bold text-blue-900 dark:text-blue-200 shadow-2xs">
-                <Sparkles className="size-3.5 text-blue-600 dark:text-blue-400 animate-spin" />
-                <span>Refreshing Cleaned Dataset Preview...</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-950/70 border border-emerald-300 dark:border-emerald-700 px-3 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 shadow-2xs">
-                <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Cleaned Dataset ({filteredRows.length} Rows)</span>
-              </span>
-            )}
-            <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-              • All values imputed, formats standardized, and duplicate rows purged
-            </span>
-          </div>
-        ) : (
+      {!cleanedView && <div className="px-3.5 sm:px-5 py-2.5 bg-slate-100/80 dark:bg-[#20222a] border-b border-slate-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="flex items-center gap-2 overflow-x-auto py-0.5">
           {isDataLoading && (
             <span className="inline-flex items-center gap-1.5 rounded-xl bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-700 px-2.5 py-0.5 text-[11px] font-bold text-amber-900 dark:text-amber-200 shadow-2xs shrink-0">
@@ -1168,7 +1149,7 @@ export function DatasetErrorInspectorContent({
             }`}
           >
             <span className="size-2.5 rounded-full bg-[#0284c7]" />
-            <span>Format</span>
+            <span>Wrong Format</span>
             {formatRowsCount > 0 && (
               <span className="rounded-full bg-sky-200/80 dark:bg-sky-900/60 text-sky-950 dark:text-sky-200 text-[10px] px-1.5 py-0.2 font-mono">
                 {formatRowsCount}
@@ -1198,9 +1179,7 @@ export function DatasetErrorInspectorContent({
             )}
           </button>
         </div>
-        )}
-
-        {activeIssue && !report?.isCleaned && (
+        {activeIssue && (
           <button
             type="button"
             onClick={() => setActiveIssue(null)}
@@ -1210,7 +1189,15 @@ export function DatasetErrorInspectorContent({
             <span>Reset Target Filter</span>
           </button>
         )}
-      </div>
+      </div>}
+      {cleanedView && ((report?.missingValues?.length ?? 0) > 0 ||
+        (report?.formatErrors?.length ?? 0) > 0 || duplicateRowsCount > 0) && (
+        <p className="px-5 pt-3 text-xs text-slate-600 dark:text-zinc-300">
+          Remaining issues · {report?.missingValues?.reduce((sum, item) => sum + item.count, 0) ?? 0} missing values,
+          {" "}{report?.formatErrors?.reduce((sum, item) => sum + item.count, 0) ?? 0} format issues,
+          {" "}{duplicateRowsCount} removable duplicate rows.
+        </p>
+      )}
 
       {/* Table Container */}
       <div ref={tableContainerRef} className="p-3.5 sm:p-5 flex-1 min-h-0">
@@ -1221,28 +1208,28 @@ export function DatasetErrorInspectorContent({
               <Sparkles className="size-4 text-[#e99842] absolute inset-0 m-auto animate-pulse" />
             </div>
             <div className="text-sm font-bold text-slate-800 dark:text-zinc-200">
-              Loading Dataset Preview &amp; Scanning Records...
+              {cleanedView ? "Loading saved dataset…" : "Loading Dataset Preview & Scanning Records..."}
             </div>
-            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 max-w-sm">
+            {!cleanedView && <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 max-w-sm">
               Loading dataset records and verifying data quality criteria. Issues and records will appear automatically once ready.
-            </p>
+            </p>}
           </div>
         ) : filteredRows.length === 0 ? (
           <div className="flex flex-col items-center justify-center p-8 text-center rounded-xl border border-dashed border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900/40">
             <CheckCircle2 className="size-8 text-emerald-500 mb-2" />
             <div className="text-sm font-bold text-slate-800 dark:text-zinc-200">
-              No Issues Found in this Category
+              {cleanedView ? "No saved rows available" : "No Issues Found in this Category"}
             </div>
-            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
+            {!cleanedView && <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
               All rows for this category are clean or within allowable limits.
-            </p>
+            </p>}
           </div>
         ) : (
           <div ref={horizontalScrollRef} onScroll={handleTableScroll} className="w-full overflow-auto max-h-[58dvh] rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#1a1c22] shadow-xs">
             <table className="min-w-full text-left text-xs border-collapse font-sans table-auto">
               <thead className="sticky top-0 z-20 bg-slate-100 dark:bg-[#252831] shadow-2xs">
                 <tr className="border-b border-slate-200 dark:border-zinc-700">
-                  <th className="sticky left-0 top-0 z-30 py-2.5 px-2.5 font-mono font-bold text-slate-500 dark:text-zinc-400 border-r border-slate-200 dark:border-zinc-700 w-12 min-w-[48px] max-w-[48px] text-center select-none bg-slate-200 dark:bg-zinc-800 shrink-0">                    #
+                  <th className={`sticky left-0 top-0 z-30 py-2.5 px-2.5 font-mono font-bold text-slate-500 dark:text-zinc-400 border-r border-slate-200 dark:border-zinc-700 text-center select-none bg-slate-200 dark:bg-zinc-800 shrink-0 ${!cleanedView && duplicateRowsCount > 0 ? "min-w-18" : "w-12 min-w-12 max-w-12"}`}>#
                   </th>
                   {displayedColumns.map((col: string) => (
                     <th
@@ -1267,7 +1254,8 @@ export function DatasetErrorInspectorContent({
                     (activeIssue.targetRowIndex === row.rowNum - 1 || activeIssue.targetRowIndex === row.rowNum)
 
                   const rowStatus = datasetEvaluation.rowStatusMap.get(row.rowNum)
-                  const isDuplicatePair = rowStatus?.isDuplicatePair ?? false
+                  const isDuplicateCopy = rowStatus?.isDuplicateCopy ?? false
+                  const isDuplicateOriginal = rowStatus?.isDuplicateOriginal ?? false
 
                   return (
                     <tr
@@ -1276,18 +1264,21 @@ export function DatasetErrorInspectorContent({
                       className={`transition-colors ${
                         isRowTarget
                           ? "ring-2 ring-blue-500/60 z-10 relative bg-blue-50/70 dark:bg-blue-950/40"
-                          : !report?.isCleaned && (viewMode === "duplicates" || viewMode === "all") && isDuplicatePair
+                          : !cleanedView && (viewMode === "duplicates" || viewMode === "all") && isDuplicateCopy
                           ? "bg-rose-50/50 dark:bg-rose-950/25"
                           : "hover:bg-slate-50/60 dark:hover:bg-zinc-800/40"
                       }`}
                     >
                       {/* Row number column */}
-                      <td className={`sticky left-0 z-10 py-2 px-2.5 text-center select-none font-mono text-[11px] font-bold border-r w-12 min-w-[48px] max-w-[48px] shrink-0 ${
-                        !report?.isCleaned && (viewMode === "duplicates" || viewMode === "all") && isDuplicatePair
+                      <td className={`sticky left-0 z-10 py-2 px-2.5 text-center select-none font-mono text-[11px] font-bold border-r shrink-0 ${!cleanedView && duplicateRowsCount > 0 ? "min-w-18" : "w-12 min-w-12 max-w-12"} ${
+                        !cleanedView && (viewMode === "duplicates" || viewMode === "all") && isDuplicateCopy
                           ? "bg-rose-100/90 dark:bg-rose-950/80 text-rose-900 dark:text-rose-200 border-rose-300 dark:border-rose-800"
                           : "bg-slate-100/95 dark:bg-[#20222a]/95 text-slate-500 dark:text-zinc-400 border-slate-200/80 dark:border-zinc-800"
                       }`}>
                         {row.rowNum}
+                        {!cleanedView && (isDuplicateCopy || isDuplicateOriginal) && (
+                          <span className="block text-[10px]">{isDuplicateCopy ? "Duplicate" : "Original"}</span>
+                        )}
                       </td>
 
                       {/* Cells */}
@@ -1317,8 +1308,8 @@ export function DatasetErrorInspectorContent({
                           viewMode,
                           isCellMissing: isMissing,
                           isCellFormatError: isFormatError,
-                          isDuplicateRow: isDuplicatePair,
-                          isCleaned: Boolean(report?.isCleaned),
+                          isDuplicateRow: isDuplicateCopy,
+                          isCleaned: cleanedView,
                         })
 
                         return (
@@ -1373,20 +1364,24 @@ export function DatasetErrorInspectorContent({
                 <span className="size-2 rounded-full bg-emerald-500" />
                 Showing <strong>{visibleRows.length.toLocaleString()}</strong> of <strong>{filteredRows.length.toLocaleString()}</strong> rows
               </span>
-              <span className="text-slate-300 dark:text-zinc-700">&bull;</span>
-              <span className="rounded bg-slate-200/80 dark:bg-zinc-800 px-2 py-0.5 text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+              {!cleanedView && <span className="rounded bg-slate-200/80 dark:bg-zinc-800 px-2 py-0.5 text-[11px] font-bold text-slate-700 dark:text-zinc-300">
                 {viewMode === "missing"
                   ? `${filteredRows.length} rows with missing values`
                   : viewMode === "format"
                   ? `${filteredRows.length} rows with format errors`
                   : viewMode === "duplicates"
-                  ? `${filteredRows.length} duplicate rows`
+                  ? `${duplicateRowsCount} removable duplicate rows`
                   : `Saved dataset (${filteredRows.length} rows)`}
-              </span>
+              </span>}
             </>
           )}
         </div>
 
+        {cleanedView && onDownload && (
+          <button type="button" onClick={onDownload} className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-bold text-slate-700 dark:border-zinc-700 dark:text-zinc-200">
+            Download Dataset
+          </button>
+        )}
         {/* Scroll to Top Action */}
         <button
           type="button"

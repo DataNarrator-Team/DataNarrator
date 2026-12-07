@@ -5,7 +5,10 @@ import { useRouter } from "next/navigation"
 import { projectsApi, type ProjectSnapshot } from "@/lib/projects"
 import {
   Sparkles,
+  ArrowDown,
   ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Download,
   Share2,
   RefreshCw,
@@ -473,7 +476,7 @@ export const COMPATIBLE_CHARTS_BY_ANALYSIS: Record<string, CompatibleChartOption
       title: "Histogram",
       icon: BarChart3,
       badge: "AI Pick",
-      ruleDescription: "Groups continuous numeric values into equal-interval bins to show spread and skewness.",
+      ruleDescription: "Groups numeric values into equal-width intervals to show their spread and shape.",
     },
     {
       id: "box",
@@ -748,11 +751,13 @@ function BarGraphic({
   isLollipop = false,
   bars,
   palette,
+  expanded = false,
 }: {
   isHorizontal: boolean
   isLollipop?: boolean
   bars?: BarItem[]
   palette?: ChartPalette
+  expanded?: boolean
 }) {
   if (!bars?.length) return <ChartDataUnavailable />
 
@@ -765,7 +770,7 @@ function BarGraphic({
 
   if (isHorizontal) {
     return (
-      <div className="w-full max-w-lg space-y-2 py-1">
+      <div className={"w-full max-w-lg space-y-2 py-1" + (!expanded && bars.length > 6 ? " max-h-48 overflow-y-auto" : "")}>
         {bars.map((bar) => {
           const end = position(bar.val)
           return (
@@ -785,11 +790,14 @@ function BarGraphic({
   }
 
   const baseline = 164 - zero * 130
-  const slot = 390 / bars.length
+  const plotWidth = Math.max(390, bars.length * 60)
+  const slot = plotWidth / bars.length
   const labelLimit = bars.length >= 5 ? 10 : 16
   return (
-    <svg viewBox="0 0 460 210" className="w-full h-44 sm:h-48 overflow-visible">
-      <line x1="35" y1={baseline} x2="425" y2={baseline} stroke="currentColor" className="text-slate-400 dark:text-zinc-500" />
+    <div className={"w-full" + (!expanded && bars.length > 6 ? " overflow-x-auto" : "")}>
+    <svg viewBox={`0 0 ${plotWidth + 70} 210`} className="w-full h-44 sm:h-48 overflow-visible"
+      style={bars.length > 6 ? { minWidth: plotWidth + 70 } : undefined}>
+      <line x1="35" y1={baseline} x2={35 + plotWidth} y2={baseline} stroke="currentColor" className="text-slate-400 dark:text-zinc-500" />
       <text x="29" y={baseline + 3} textAnchor="end" fontSize="9" fill="currentColor">0</text>
       {bars.map((bar, index) => {
         const x = 35 + (index + 0.5) * slot
@@ -814,6 +822,7 @@ function BarGraphic({
         )
       })}
     </svg>
+    </div>
   )
 }
 
@@ -821,10 +830,12 @@ function ProportionGraphic({
   chart,
   segments,
   palette,
+  zoom,
 }: {
   chart: string
   segments?: DonutSegment[]
   palette?: ChartPalette
+  zoom?: number
 }) {
   if (!segments?.length) return <ChartDataUnavailable />
 
@@ -834,6 +845,10 @@ function ProportionGraphic({
   const primaryShare = segments[0].share
   const formatShare = (share: number) =>
     share > 0 && share < 0.01 ? "<0.01%" : share.toLocaleString(undefined, { maximumFractionDigits: 2 }) + "%"
+  const segmentLabel = (segment: DonutSegment) =>
+    zoom && segment.count !== undefined
+      ? `${segment.name} (${segment.count.toLocaleString()} · ${formatShare(segment.share)})`
+      : `${segment.name} (${formatShare(segment.share)})`
   let offset = 0
 
   return (
@@ -845,7 +860,8 @@ function ProportionGraphic({
           ))}
         </div>
       ) : (
-        <svg viewBox="0 0 160 160" className="size-40 shrink-0">
+        <svg viewBox="0 0 160 160" className="size-40 shrink-0"
+          style={zoom ? { width: `min(${65 * zoom}vw, ${320 * zoom}px)`, height: "auto" } : undefined}>
           {segments.map((segment, index) => {
             const start = offset
             offset += segment.share
@@ -872,11 +888,11 @@ function ProportionGraphic({
           {donut && <text x="80" y="85" textAnchor="middle" fontSize="16" fontWeight="bold" className="fill-slate-800 dark:fill-zinc-100">{formatShare(primaryShare)}</text>}
         </svg>
       )}
-      <ul className="max-h-36 space-y-2 overflow-y-auto text-xs">
+      <ul className={"space-y-2 text-xs " + (zoom ? "min-w-0 wrap-anywhere" : "max-h-36 overflow-y-auto")}>
         {segments.map((segment, index) => (
           <li key={index} className="flex items-center gap-2 font-semibold text-slate-700 dark:text-zinc-200">
             <span className="size-3 shrink-0 rounded-full" style={{ backgroundColor: colors[index % colors.length] }} />
-            {segment.name} ({formatShare(segment.share)})
+            {segmentLabel(segment)}
           </li>
         ))}
       </ul>
@@ -1168,6 +1184,7 @@ const ChartCanvas = React.memo(function ChartCanvas({
   palette,
   view,
   onViewChange,
+  categoryZoom,
 }: {
   analysisTypeId: string
   activeChartId: string
@@ -1175,6 +1192,7 @@ const ChartCanvas = React.memo(function ChartCanvas({
   palette?: ChartPalette
   view?: ChartWindow
   onViewChange?: (view: ChartWindow) => void
+  categoryZoom?: number
 }) {
   return (
     <div className="flex flex-col items-center justify-center min-h-44 w-full">
@@ -1191,8 +1209,12 @@ const ChartCanvas = React.memo(function ChartCanvas({
         />
       )}
 
+      {analysisTypeId === "trend" && storyConfig.trendCoverageNote && (
+        <p className="mt-2 text-xs text-slate-600 dark:text-zinc-300">{storyConfig.trendCoverageNote}</p>
+      )}
+
       {(activeChartId === "stacked" || activeChartId === "pie" || activeChartId === "donut") && (
-        <ProportionGraphic chart={activeChartId} segments={storyConfig.donutData} palette={palette} />
+        <ProportionGraphic chart={activeChartId} segments={storyConfig.donutData} palette={palette} zoom={categoryZoom} />
       )}
 
       {((analysisTypeId === "comparison" && activeChartId !== "stacked") || activeChartId === "bar") && (
@@ -1201,6 +1223,7 @@ const ChartCanvas = React.memo(function ChartCanvas({
           isLollipop={activeChartId === "lollipop"}
           bars={storyConfig.barData}
           palette={palette}
+          expanded={categoryZoom !== undefined}
         />
       )}
 
@@ -1211,50 +1234,98 @@ const ChartCanvas = React.memo(function ChartCanvas({
       {analysisTypeId === "correlation" && (
         <ScatterGraphic isBubble={activeChartId === "bubble"} palette={palette} data={storyConfig.scatterData} view={view} />
       )}
-      {["vertical_bar", "horizontal_bar", "lollipop", "bar"].includes(activeChartId) &&
-        (storyConfig.barCategoryCount ?? 0) > (storyConfig.barData?.length ?? 0) && (
-          <p className="mt-2 text-xs text-slate-500 dark:text-zinc-400">
-            Showing {storyConfig.barData?.length} of {storyConfig.barCategoryCount} categories by highest value.
-          </p>
-        )}
     </div>
   )
 })
 
 function ExpandedChartView(props: React.ComponentProps<typeof ChartCanvas>) {
   const [view, setView] = useState(FULL_CHART_WINDOW)
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const [overflow, setOverflow] = useState({ horizontal: false, vertical: false })
   const { storyConfig, analysisTypeId, activeChartId } = props
   const trend = analysisTypeId === "trend" ? storyConfig.trendData : undefined
-  const scatter = activeChartId === "scatter" ? storyConfig.scatterData?.points : undefined
+  const points = storyConfig.scatterData?.points
+  const scatter = activeChartId === "scatter" || (activeChartId === "bubble" && (points?.length ?? 0) > 30)
+    ? points : undefined
   const count = trend?.length ?? scatter?.length ?? 0
   const canPan = count > 2 && (trend ? trend[0].x !== trend[count - 1].x : !!scatter?.some((point) => point.x !== scatter[0].x))
   const bars = ["vertical_bar", "horizontal_bar", "lollipop", "bar"].includes(activeChartId) ? storyConfig.barData : undefined
-  const minimumWidth = Math.max(1 / 2048, 2 / Math.max(count, 2))
+  const segments = ["pie", "donut", "stacked"].includes(activeChartId) ? storyConfig.donutData : undefined
+  const crowdedCategories = (bars?.length ?? 0) > 6 || (segments?.length ?? 0) > 5
+  const minimumWidth = crowdedCategories ? 0.25 : Math.max(1 / 2048, 2 / Math.max(count, 2))
   const controlStyle = "rounded-md border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 dark:border-zinc-600 dark:hover:bg-zinc-700"
+
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport || !viewport.firstElementChild) return
+    const updateOverflow = () => setOverflow({
+      horizontal: viewport.scrollWidth > viewport.clientWidth + 1,
+      vertical: viewport.scrollHeight > viewport.clientHeight + 1,
+    })
+    const observer = new ResizeObserver(updateOverflow)
+    observer.observe(viewport)
+    observer.observe(viewport.firstElementChild)
+    updateOverflow()
+    return () => observer.disconnect()
+  }, [crowdedCategories])
+
+  function panCategories(x: number, y: number) {
+    const viewport = viewportRef.current
+    if (viewport) viewport.scrollBy({ left: x * viewport.clientWidth / 2, top: y * viewport.clientHeight / 2 })
+  }
 
   return (
     <>
-      {canPan && (
+      {(canPan || crowdedCategories) && (
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <button type="button" className={controlStyle} disabled={view.width <= minimumWidth}
             onClick={() => setView((current) => zoomChartWindow(current, 0.5, minimumWidth))}>Zoom In</button>
           <button type="button" className={controlStyle} disabled={view.width === 1}
             onClick={() => setView((current) => zoomChartWindow(current, 2, minimumWidth))}>Zoom Out</button>
           <button type="button" className={controlStyle} disabled={view.width === 1}
-            onClick={() => setView(FULL_CHART_WINDOW)}>Reset Zoom</button>
-          {view.width < 1 && (
-            <label className="flex min-w-36 flex-1 items-center gap-2 text-xs text-slate-600 dark:text-zinc-300">
-              Pan horizontally
-              <input className="min-w-16 flex-1 accent-purple-600" type="range" min={0} max={1000}
-                value={Math.round(1000 * view.start / (1 - view.width))}
-                onChange={(event) => setView(moveChartWindow(view, event.target.valueAsNumber / 1000 * (1 - view.width)))} />
-            </label>
+            onClick={() => {
+              setView(FULL_CHART_WINDOW)
+              viewportRef.current?.scrollTo(0, 0)
+            }}>Reset Zoom</button>
+          {crowdedCategories && overflow.horizontal && (
+            <>
+              <button type="button" className={controlStyle} aria-label="Pan left" onClick={() => panCategories(-1, 0)}><ArrowLeft className="size-4" /></button>
+              <button type="button" className={controlStyle} aria-label="Pan right" onClick={() => panCategories(1, 0)}><ArrowRight className="size-4" /></button>
+            </>
+          )}
+          {crowdedCategories && overflow.vertical && (
+            <>
+              <button type="button" className={controlStyle} aria-label="Pan up" onClick={() => panCategories(0, -1)}><ArrowUp className="size-4" /></button>
+              <button type="button" className={controlStyle} aria-label="Pan down" onClick={() => panCategories(0, 1)}><ArrowDown className="size-4" /></button>
+            </>
+          )}
+          {canPan && view.width < 1 && (
+            <>
+              <button type="button" className={controlStyle} aria-label="Pan left" disabled={view.start === 0}
+                onClick={() => setView(moveChartWindow(view, view.start - view.width / 2))}><ArrowLeft className="size-4" /></button>
+              <button type="button" className={controlStyle} aria-label="Pan right" disabled={view.start >= 1 - view.width}
+                onClick={() => setView(moveChartWindow(view, view.start + view.width / 2))}><ArrowRight className="size-4" /></button>
+              <label className="flex min-w-36 flex-1 items-center gap-2 text-xs text-slate-600 dark:text-zinc-300">
+                Pan horizontally
+                <input className="min-w-16 flex-1 accent-purple-600" type="range" min={0} max={1000}
+                  value={Math.round(1000 * view.start / (1 - view.width))}
+                  onChange={(event) => setView(moveChartWindow(view, event.target.valueAsNumber / 1000 * (1 - view.width)))} />
+              </label>
+            </>
           )}
         </div>
       )}
-      <div className="[&_.max-w-lg]:max-w-none [&_svg]:h-auto! [&_svg]:max-h-[60vh] [&_svg.size-40]:w-[min(65vw,320px)]">
-        <ChartCanvas {...props} view={trend || scatter ? view : undefined} onViewChange={trend ? setView : undefined} />
-      </div>
+      {crowdedCategories ? (
+        <div ref={viewportRef} tabIndex={0} aria-label="Scrollable chart" role="region" className="max-h-[60vh] overflow-auto">
+          <div className="[&_.max-w-lg]:max-w-none [&_svg]:h-auto!" style={{ width: `${100 / view.width}%` }}>
+            <ChartCanvas {...props} categoryZoom={1 / view.width} />
+          </div>
+        </div>
+      ) : (
+        <div className="[&_.max-w-lg]:max-w-none [&_svg]:h-auto! [&_svg]:max-h-[60vh] [&_svg.size-40]:w-[min(65vw,320px)]">
+          <ChartCanvas {...props} view={trend || scatter ? view : undefined} onViewChange={trend ? setView : undefined} />
+        </div>
+      )}
       {!!bars?.length && (
         <details className="mt-3 border-t border-slate-200 pt-2 text-sm dark:border-zinc-700">
           <summary className="cursor-pointer font-medium">View category values</summary>
@@ -1817,7 +1888,7 @@ function InsightsBox({
               </span>
             ) : (
               <span className="rounded-full bg-blue-500/10 border border-blue-500/20 px-2 py-0.5 text-[10px] font-bold text-blue-700 dark:text-blue-300">
-                Plain English
+                {explanationSource === "Mixed" ? "Mixed" : "Plain English"}
               </span>
             )}
           </div>

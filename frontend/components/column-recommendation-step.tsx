@@ -194,6 +194,16 @@ function ColumnCard({
   return (
     <div
       onClick={onToggle}
+      // Keyboard support: the card works like a toggle button
+      role="button"
+      tabIndex={0}
+      aria-pressed={isSelected}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onToggle()
+        }
+      }}
       className={`flex items-start gap-2.5 rounded-xl p-2.5 border transition-all cursor-pointer select-none ${
         isSelected
           ? isAiPick
@@ -240,6 +250,12 @@ function ColumnCard({
 }
 
 /** 5. Available Columns Grid Section */
+function columnDisplayGroup(column: ColumnDefinition): number {
+  if ((column.missingPercentage ?? 0) > 20) return 3
+  if (column.isAiPick) return 0
+  return column.dataType === "identifier" ? 2 : 1
+}
+
 function AvailableColumnsSection({
   columns,
   selectedColumns,
@@ -249,6 +265,7 @@ function AvailableColumnsSection({
   selectedColumns: string[]
   onToggleColumn: (columnName: string) => void
 }) {
+  const displayColumns = [...columns].sort((a, b) => columnDisplayGroup(a) - columnDisplayGroup(b))
   return (
     <section className="flex flex-col sm:min-h-24">
       <div className="mb-2 flex shrink-0 items-center justify-between px-0.5">
@@ -261,7 +278,7 @@ function AvailableColumnsSection({
       </div>
 
       <div className="grid min-h-0 max-h-[300px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
-        {columns.map((col) => (
+        {displayColumns.map((col) => (
           <ColumnCard
             key={col.name}
             name={col.name}
@@ -391,6 +408,7 @@ export function ColumnRecommendationStep({
   )
   
   const [selectedGoals, setSelectedGoals] = useState<QuickGoalExample[]>(initialGoals || [])
+  const [showColumnError, setShowColumnError] = useState(false)
   const [columnSelection, setColumnSelection] = useState<string[] | null>(initialColumns?.length ? initialColumns : null)
   const [manualAdditions, setManualAdditions] = useState<string[]>(() => {
     const goalColumns = initialGoals?.flatMap((goal) => goal.columns) || []
@@ -401,6 +419,7 @@ export function ColumnRecommendationStep({
   const selectedColumns = columnSelection ?? recommendedColumns
 
   function handleToggleColumn(colName: string): void {
+    setShowColumnError(false)
     const nextColumns = toggleColumnInList(selectedColumns, colName)
     setColumnSelection(nextColumns)
     setManualAdditions((prev) => nextColumns.includes(colName)
@@ -422,6 +441,7 @@ export function ColumnRecommendationStep({
 
     const goalColumns = filterValidColumnsForGoal(goal.columns, activeColumns)
     if (!goalColumns.length || goalColumns.length !== goal.columns.length) return
+    setShowColumnError(false)
 
     // The first explicit goal replaces the automatic column picks.
     const nextColumns = [...(selectedGoals.length ? selectedColumns : manualAdditions), ...goalColumns]
@@ -430,6 +450,7 @@ export function ColumnRecommendationStep({
   }
 
   function handleResetToAi(): void {
+    setShowColumnError(false)
     setColumnSelection(null)
     setSelectedGoals([])
     setManualAdditions([])
@@ -437,13 +458,14 @@ export function ColumnRecommendationStep({
 
   function handleConfirm(): void {
     if (selectedColumns.length === 0) {
-      alert("Please pick at least one column.")
+      setShowColumnError(true)
       return
     }
     onNext(selectedColumns, selectedGoals)
   }
 
-  const isMatchingAi = selectedGoals.length === 0 && checkIsSelectionMatchingRecommended(selectedColumns, recommendedColumns)
+  const isMatchingAi = selectedColumns.length > 0 && selectedGoals.length === 0 &&
+    checkIsSelectionMatchingRecommended(selectedColumns, recommendedColumns)
 
   return (
     <div className="my-auto flex w-full max-w-2xl shrink-0 flex-col rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-zinc-700/80 dark:bg-[#22252c] sm:max-h-full sm:px-6">
@@ -474,6 +496,12 @@ export function ColumnRecommendationStep({
         selectedColumns={selectedColumns}
         onToggleColumn={handleToggleColumn}
       />
+
+      {showColumnError && selectedColumns.length === 0 && (
+        <p role="alert" className="mt-2 text-sm text-rose-700 dark:text-rose-300">
+          Select at least one column to continue.
+        </p>
+      )}
 
       <NavigationActionButtons
         isMatchingAi={isMatchingAi}

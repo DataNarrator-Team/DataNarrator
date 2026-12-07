@@ -73,6 +73,24 @@ class TestChartSwitching(unittest.TestCase):
             "visualization_type": chart_type,
         })
 
+    def test_chart_options_reuse_counts_within_each_goal_scope(self):
+        with patch.object(analysis_routes, "visualization_column_counts",
+                          wraps=analysis_routes.visualization_column_counts) as counts:
+            response = self.client.post("/analysis/execute", headers=self.headers, json={
+                "dataset_id": 1,
+                "analysis_type": "comparative",
+                "selected_columns": list(self.data.columns),
+                "selected_goals": [
+                    {"label": "Sales by category", "columns": ["Category", "Sales"]},
+                    {"label": "Profit over time", "columns": ["Order_Date", "Profit"]},
+                ],
+                "defer_insights": True,
+            })
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual([call.args[1] for call in counts.call_args_list],
+                         [["Category", "Sales"], ["Order_Date", "Profit"]])
+        self.assertEqual(response.get_json()["charts"], self.original["charts"])
+
     def test_comparison_switch_uses_goal_columns_and_can_return_to_original(self):
         response = self.switch_chart(1, "horizontal_bar_chart")
         self.assertEqual(response.status_code, 200, response.get_json())
@@ -494,7 +512,7 @@ class TestChartSwitching(unittest.TestCase):
         self.assertNotIn("Invented", gemini.call_args.args[0])
         self.assertNotIn("99999", response.get_json()["ai_explanation"])
         self.assertEqual([item["highlight_sub"] for item in response.get_json()["insights"]],
-                         ["Order_Date \u00b7 Profit", "Category \u00b7 Sales"])
+                         ["Order date \u00b7 Profit", "Category \u00b7 Sales"])
         gemini.assert_called_once()
 
     def test_failed_gemini_request_returns_calculated_fallback(self):
@@ -527,10 +545,10 @@ class TestComparativeChartAccuracy(unittest.TestCase):
 
     def test_mixed_dates_preserve_endpoints_high_and_low_when_switching(self):
         data = pd.DataFrame({
-            "Date": ["2024-01-10", "01/03/2024", "2024-01-01", "2024-01-04",
+            "Date": ["2024-01-10", "Jan 3, 2024", "2024-01-01", "2024-01-04",
                      "invalid", "2024-01-03", "2024-01-08", "2024-01-09", "2024-01-05",
-                     "2024-01-06", "2024-01-07"],
-            "Sales": [5, 90, 2, -30, 500, 10, 1, 0, 17, 15, 12],
+                     "2024-01-06", "2024-01-07", "01/03/2024"],
+            "Sales": [5, 90, 2, -30, 500, 10, 1, 0, 17, 15, 12, 900],
         })
         columns = ["Date", "Sales"]
         for chart in ("line_chart", "area_chart", "step_line_chart"):

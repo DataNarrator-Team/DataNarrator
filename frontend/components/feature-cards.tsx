@@ -14,7 +14,7 @@ const features = [
   },
   {
     icon: BarChart3,
-    title: "Visualize Insights",
+    title: "Column Selection & Visualize Insights",
     description: "Transform verified numbers into clear, interactive charts tailored to your metrics.",
     color: "text-[#1a3a5c]",
     bg: "bg-[#1a3a5c]/10",

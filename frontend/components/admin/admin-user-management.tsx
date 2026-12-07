@@ -30,14 +30,8 @@ import {
   Clock,
   RotateCcw,
 } from "lucide-react";
-import {
-  useAuth,
-  getAccountDeletionRequests,
-  approveAccountDeletionRequest,
-  rejectAccountDeletionRequest,
-  EVENT_DELETION_REQUESTS_CHANGED,
-} from "@/lib/auth";
-import { adminApi, BackendUser } from "@/lib/api";
+import { useAuth, EVENT_DELETION_REQUESTS_CHANGED } from "@/lib/auth";
+import { adminApi, ROLE_LABELS, type BackendUser, type UserRole } from "@/lib/api";
 
 const AVATAR_COLORS = ["bg-blue-600", "bg-purple-600", "bg-emerald-600", "bg-amber-600", "bg-teal-600", "bg-indigo-600"];
 
@@ -45,17 +39,17 @@ const AVATAR_COLORS = ["bg-blue-600", "bg-purple-600", "bg-emerald-600", "bg-amb
 function mapBackendUser(u: BackendUser, previous?: ManagedUser): ManagedUser {
   return {
     id: String(u.id),
-    name: previous?.name || u.username,
+    name: u.display_name,
     username: u.username,
     email: u.email,
-    role: u.role === "admin" ? "admin" : "user",
-    status: previous?.status || "active",
+    role: u.role,
+    status: u.status,
     joinedDate: previous?.joinedDate || "-",
     lastActive: previous?.lastActive || "-",
-    datasetsCount: previous?.datasetsCount || 0,
+    datasetsCount: u.datasets_count ?? previous?.datasetsCount ?? 0,
     avatarBg: previous?.avatarBg || AVATAR_COLORS[u.id % AVATAR_COLORS.length],
-    deletionReason: previous?.deletionReason,
-    deletionRequestedAt: previous?.deletionRequestedAt,
+    deletionRequestId: u.deletion_request_id,
+    deletionRequestedAt: u.deletion_requested_at,
   };
 }
 
@@ -64,20 +58,26 @@ export interface ManagedUser {
   name: string;
   username: string;
   email: string;
-  role: "admin" | "user";
-  status: "active" | "suspended" | "deletion_requested";
+  role: UserRole;
+  status: BackendUser["status"];
   joinedDate: string;
   lastActive: string;
   datasetsCount: number;
   avatarBg: string;
-  deletionReason?: string;
-  deletionRequestedAt?: string;
+  deletionRequestId?: string | null;
+  deletionRequestedAt?: string | null;
 }
 
 
 
+type NewUser = Parameters<typeof adminApi.addUser>[0];
+
 export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequests?: () => void } = {}) {
   const { profile } = useAuth();
+  const isSuperAdmin = profile.role === "super_admin";
+  const [busy, setBusy] = useState(false);
+  const canManage = (user: ManagedUser) =>
+    user.status === "active" && (user.role === "user" || (isSuperAdmin && user.role === "admin"));
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState<string>("all");
@@ -98,12 +98,6 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  // ==============================================================================
-  // 🟢 START DEMO / SIMULATION CODE [Will be replaced with backend API integration]
-  // Load from localStorage or use defaults, and overlay pending deletion requests
-  // In real backend, this will be an API fetch (e.g. GET /api/admin/users)
-  // ==============================================================================
-  // Backend: GET /admin/users
   const loadBackendUsers = () =>
     adminApi.listUsers().then(({ users: list }) => {
       setUsers((prev) => {
@@ -119,10 +113,6 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
   }, []);
 
 
-
-  const updateUsers = (newUsers: ManagedUser[]) => {
-    setUsers(newUsers);
-  };
 
   // Filtered users
   const filteredUsers = useMemo(() => {
@@ -143,140 +133,61 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
   const stats = useMemo(() => {
     const total = users.length;
     const active = users.filter((u) => u.status === "active").length;
-    const admins = users.filter((u) => u.role === "admin").length;
-    const suspended = users.filter((u) => u.status === "suspended").length;
+    const admins = users.filter((u) => u.role !== "user").length;
     const deletionRequests = users.filter((u) => u.status === "deletion_requested").length;
-    return { total, active, admins, suspended, deletionRequests };
+    return { total, active, admins, deletionRequests };
   }, [users]);
 
-  // Handle Deletion Requests Review
-  const handleApproveDeletionRequest = (user: ManagedUser) => {
-    approveAccountDeletionRequest(user.username);
-    // DELETE /admin/users/:id
-    adminApi.deleteUser(Number(user.id)).catch((err) => showToast(err?.message || "Delete failed.", "error"));
-    const updated = users.filter((u) => u.id !== user.id);
-    updateUsers(updated);
+  const runAction = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await action();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "The operation failed.", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resolveRequest = (user: ManagedUser, decision: "approve" | "reject") => runAction(async () => {
+    if (!user.deletionRequestId) return;
+    const { message } = await adminApi.resolveDeletionRequest(user.deletionRequestId, decision);
     setReviewingDeletionUser(null);
-    if (viewingUser && viewingUser.id === user.id) {
-      setViewingUser(null);
-    }
-    showToast(`Account deletion request for "${user.name}" approved. User and data removed.`, "success");
-  };
+    setViewingUser(null);
+    window.dispatchEvent(new Event(EVENT_DELETION_REQUESTS_CHANGED));
+    await loadBackendUsers();
+    showToast(message);
+  });
 
-  const handleRejectDeletionRequest = (user: ManagedUser) => {
-    rejectAccountDeletionRequest(user.username);
-    const updated = users.map((u) =>
-      u.id === user.id
-        ? { ...u, status: "active" as const, deletionReason: undefined, deletionRequestedAt: undefined }
-        : u
-    );
-    updateUsers(updated);
-    setReviewingDeletionUser(null);
-    if (viewingUser && viewingUser.id === user.id) {
-      setViewingUser({ ...viewingUser, status: "active", deletionReason: undefined, deletionRequestedAt: undefined });
-    }
-    showToast(`Deletion request for "${user.name}" declined. Account restored to active.`, "info");
-  };
-
-  // Handle Add User
-  const handleAddUser = (newUser: Omit<ManagedUser, "id" | "joinedDate" | "lastActive" | "datasetsCount" | "avatarBg"> & { password?: string }) => {
-    // POST /admin/users
-    adminApi
-      .addUser(newUser.username, newUser.email, newUser.password || "")
-      .then((res: any) => {
-        const created = mapBackendUser(res.user, {
-          ...(newUser as any),
-          joinedDate: new Date().toISOString().split("T")[0],
-          lastActive: "Just now",
-          datasetsCount: 0,
-          avatarBg: AVATAR_COLORS[Number(res.user?.id || 0) % AVATAR_COLORS.length],
-        });
-        setUsers((prev) => [created, ...prev.filter((u) => u.id !== created.id)]);
-        setIsAddModalOpen(false);
-        showToast(`User account "${created.name}" created successfully!`, "success");
-      })
-      .catch((err) => showToast(err?.message || "User could not be created.", "error"));
-  };
-
-  // Previous local-only implementation (kept for reference)
-  const handleAddUserLocal = (newUser: Omit<ManagedUser, "id" | "joinedDate" | "lastActive" | "datasetsCount" | "avatarBg">) => {
-    const exists = users.some(
-      (u) => u.username.toLowerCase() === newUser.username.toLowerCase() || u.email.toLowerCase() === newUser.email.toLowerCase()
-    );
-    if (exists) {
-      showToast("Username or email address is already registered!", "error");
-      return;
-    }
-
-    const colors = ["bg-blue-600", "bg-purple-600", "bg-emerald-600", "bg-amber-600", "bg-teal-600", "bg-indigo-600"];
-    const randomColor = colors[Math.floor(Math.random() * colors.length)];
-
-    const created: ManagedUser = {
-      ...newUser,
-      id: `usr-${String(users.length + 1).padStart(3, "0")}`,
-      joinedDate: new Date().toISOString().split("T")[0],
-      lastActive: "Just now",
-      datasetsCount: 0,
-      avatarBg: randomColor,
-    };
-
-    const updated = [created, ...users];
-    updateUsers(updated);
+  const handleAddUser = (data: NewUser) => runAction(async () => {
+    const { user } = await adminApi.addUser(data);
+    setUsers((previous) => [mapBackendUser(user), ...previous]);
     setIsAddModalOpen(false);
-    showToast(`User account "${created.name}" created successfully!`, "success");
-  };
+    showToast("Account created.");
+  });
 
-  // Handle Edit User
-  const handleSaveEdit = (edited: ManagedUser) => {
-    const updated = users.map((u) => (u.id === edited.id ? edited : u));
-    updateUsers(updated);
+  const handleSaveEdit = (edited: ManagedUser) => runAction(async () => {
+    if (!canManage(edited)) return;
+    const { user } = await adminApi.updateUser(Number(edited.id), {
+      display_name: edited.name, email: edited.email,
+      ...(isSuperAdmin ? { role: edited.role } : {}),
+    });
+    setUsers((previous) => previous.map((item) => item.id === edited.id ? mapBackendUser(user, item) : item));
     setEditingUser(null);
-    if (viewingUser && viewingUser.id === edited.id) {
-      setViewingUser(edited);
-    }
-    showToast(`User details for "${edited.name}" updated successfully!`, "success");
-  };
+    setViewingUser(null);
+    showToast("Account updated.");
+  });
 
-  // Handle Delete User
-  const handleConfirmDelete = () => {
-    if (!userToDelete) return;
-
-    if (userToDelete.username === "admin") {
-      showToast("Cannot delete the primary root system administrator!", "error");
-      setUserToDelete(null);
-      return;
-    }
-
-    // DELETE /admin/users/:id
-    const target = userToDelete;
+  const handleConfirmDelete = () => runAction(async () => {
+    if (!userToDelete || !canManage(userToDelete)) return;
+    const id = userToDelete.id;
+    await adminApi.deleteUser(Number(id));
+    setUsers((previous) => previous.filter((user) => user.id !== id));
     setUserToDelete(null);
-    adminApi
-      .deleteUser(Number(target.id))
-      .then(() => {
-        const updated = users.filter((u) => u.id !== target.id);
-        updateUsers(updated);
-        if (viewingUser && viewingUser.id === target.id) {
-          setViewingUser(null);
-        }
-        showToast(`User account "${target.name}" permanently deleted!`, "success");
-      })
-      .catch((err) => showToast(err?.message || "User could not be deleted.", "error"));
-  };
-
-  // Toggle user status quickly (active / suspended)
-  const handleToggleStatus = (user: ManagedUser) => {
-    if (user.username === "admin") {
-      showToast("Cannot suspend the root administrator account!", "error");
-      return;
-    }
-    const nextStatus = user.status === "active" ? "suspended" : "active";
-    const updated = users.map((u) => (u.id === user.id ? { ...u, status: nextStatus as ManagedUser["status"] } : u));
-    updateUsers(updated);
-    if (viewingUser && viewingUser.id === user.id) {
-      setViewingUser({ ...viewingUser, status: nextStatus as ManagedUser["status"] });
-    }
-    showToast(`User status for "${user.name}" changed to ${nextStatus}.`, "info");
-  };
+    setViewingUser(null);
+    showToast("Account and its associated data were permanently deleted.");
+  });
 
   // Export to CSV
   const handleExportCSV = () => {
@@ -389,8 +300,8 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
 
           <div className="rounded-2xl border border-slate-200/80 dark:border-zinc-700 bg-white/75 dark:bg-[#22252c]/90 p-5 shadow-sm backdrop-blur-md flex items-center justify-between">
             <div>
-              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">Suspended Accounts</p>
-              <h3 className="text-2xl font-black text-slate-900 dark:text-zinc-100 mt-1">{stats.suspended}</h3>
+              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">Deletion Requests</p>
+              <h3 className="text-2xl font-black text-slate-900 dark:text-zinc-100 mt-1">{stats.deletionRequests}</h3>
               <p className="text-[11px] text-slate-400 dark:text-zinc-500 mt-0.5">Platform access restricted</p>
             </div>
             <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-100 dark:border-rose-900/40">
@@ -412,7 +323,7 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
                   <span className="size-2 rounded-full bg-amber-500 animate-ping" />
                 </h4>
                 <p className="text-xs text-amber-800/90 dark:text-amber-300/90 mt-0.5">
-                  Users have submitted account deletion requests. Review their reason and approve or decline.
+                  Users have submitted account deletion requests. Approve or reject their requests.
                 </p>
               </div>
             </div>
@@ -461,8 +372,9 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
               className="px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-semibold text-slate-700 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-[#4a7ff7] cursor-pointer"
             >
               <option value="all">All Roles</option>
-              <option value="admin">Administrator (Admin)</option>
-              <option value="user">Standard User</option>
+              <option value="admin">Admin</option>
+              <option value="super_admin">Super Admin</option>
+              <option value="user">User</option>
             </select>
 
             <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-zinc-400 font-semibold ml-2">
@@ -475,7 +387,6 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
             >
               <option value="all">All Statuses</option>
               <option value="active">Active</option>
-              <option value="suspended">Suspended</option>
               <option value="deletion_requested">
                 Deletion Requested {stats.deletionRequests > 0 ? `(${stats.deletionRequests})` : ""}
               </option>
@@ -546,9 +457,9 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
                             <div className="flex flex-col">
                               <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                                 {user.name}
-                                {user.username === "admin" && (
+                                {user.role === "super_admin" && (
                                   <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
-                                    Root Admin
+                                    Super Admin
                                   </span>
                                 )}
                               </span>
@@ -563,15 +474,15 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
 
                         {/* Role Badge */}
                         <td className="py-4 px-6">
-                          {user.role === "admin" ? (
+                          {user.role !== "user" ? (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-600 dark:bg-amber-500/20 dark:text-amber-400 border border-amber-500/20">
                               <ShieldCheck className="w-3 h-3" />
-                              Administrator
+                              {ROLE_LABELS[user.role]}
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-[#4a7ff7]/10 text-[#4a7ff7] dark:bg-[#4a7ff7]/20 dark:text-[#6ba1ff] border border-[#4a7ff7]/20">
                               <Users className="w-3 h-3" />
-                              Standard User
+                              User
                             </span>
                           )}
                         </td>
@@ -583,15 +494,10 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
                               <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
                               Active
                             </span>
-                          ) : user.status === "deletion_requested" ? (
+                          ) : (
                             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300 dark:border-amber-700 shadow-2xs">
                               <span className="size-1.5 rounded-full bg-amber-500 animate-ping" />
                               Deletion Requested
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-400 border border-rose-200 dark:border-rose-900/60">
-                              <span className="size-1.5 rounded-full bg-rose-500" />
-                              Suspended
                             </span>
                           )}
                         </td>
@@ -638,30 +544,26 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
                               <Eye className="w-4 h-4" />
                             </button>
 
-                            {/* 2. Edit User */}
-                            <button
-                              type="button"
-                              onClick={() => setEditingUser(user)}
-                              title="Edit User Account"
-                              className="p-2 rounded-xl text-slate-600 hover:text-amber-600 hover:bg-amber-50 dark:text-zinc-400 dark:hover:text-amber-400 dark:hover:bg-amber-950/40 transition cursor-pointer"
-                            >
-                              <Edit3 className="w-4 h-4" />
-                            </button>
-
-                            {/* 3. Delete User Account */}
-                            <button
-                              type="button"
-                              onClick={() => setUserToDelete(user)}
-                              disabled={user.username === "admin"}
-                              title={user.username === "admin" ? "Root Administrator account cannot be deleted" : "Delete User Account"}
-                              className={`p-2 rounded-xl transition cursor-pointer ${
-                                user.username === "admin"
-                                  ? "text-slate-300 dark:text-zinc-700 cursor-not-allowed opacity-40"
-                                  : "text-rose-500 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
-                              }`}
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {canManage(user) && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingUser(user)}
+                                  title="Edit User Account"
+                                  className="p-2 rounded-xl text-slate-600 hover:text-amber-600 hover:bg-amber-50 dark:text-zinc-400 dark:hover:text-amber-400 dark:hover:bg-amber-950/40 transition cursor-pointer"
+                                >
+                                  <Edit3 className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setUserToDelete(user)}
+                                  title="Delete User Account"
+                                  className="p-2 rounded-xl transition cursor-pointer text-rose-500 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -715,9 +617,9 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
               <div className="flex flex-col">
                 <h3 className="text-xl font-black text-slate-900 dark:text-white flex items-center gap-2">
                   {viewingUser.name}
-                  {viewingUser.username === "admin" && (
+                  {viewingUser.role === "super_admin" && (
                     <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
-                      System Admin
+                      Super Admin
                     </span>
                   )}
                 </h3>
@@ -735,7 +637,7 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
 
               <div className="p-3.5 rounded-2xl bg-slate-50/80 dark:bg-zinc-800/60 border border-slate-200/80 dark:border-zinc-700/60">
                 <span className="text-[11px] font-semibold text-slate-400 dark:text-zinc-500">Assigned Role</span>
-                <p className="text-sm font-bold text-slate-800 dark:text-zinc-200 mt-1 uppercase">{viewingUser.role}</p>
+                <p className="text-sm font-bold text-slate-800 dark:text-zinc-200 mt-1 uppercase">{ROLE_LABELS[viewingUser.role]}</p>
               </div>
 
               <div className="p-3.5 rounded-2xl bg-slate-50/80 dark:bg-zinc-800/60 border border-slate-200/80 dark:border-zinc-700/60">
@@ -743,11 +645,11 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
                 <div className="mt-1">
                   {viewingUser.status === "active" ? (
                     <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Active & Verified
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Active
                     </span>
                   ) : (
                     <span className="text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                      <XCircle className="w-3.5 h-3.5" /> Suspended
+                      <XCircle className="w-3.5 h-3.5" /> Pending Deletion
                     </span>
                   )}
                 </div>
@@ -769,44 +671,19 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
               </div>
             </div>
 
-            {/* Quick Actions in View Modal */}
-            <div className="pt-2 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={() => handleToggleStatus(viewingUser)}
-                disabled={viewingUser.username === "admin"}
-                className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-bold transition disabled:opacity-40 cursor-pointer text-slate-700 dark:text-zinc-200"
-              >
-                {viewingUser.status === "active" ? "Suspend Account" : "Activate Account"}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const target = viewingUser;
-                  setViewingUser(null);
-                  setEditingUser(target);
-                }}
-                className="flex-1 py-2.5 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] text-white text-xs font-bold transition cursor-pointer"
-              >
-                Edit Account
-              </button>
-
-              {viewingUser.username !== "admin" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = viewingUser;
-                    setViewingUser(null);
-                    setUserToDelete(target);
-                  }}
+            {canManage(viewingUser) && (
+              <div className="pt-2 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-3">
+                <button type="button" onClick={() => { setEditingUser(viewingUser); setViewingUser(null); }}
+                  className="flex-1 py-2.5 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] text-white text-xs font-bold transition cursor-pointer">
+                  Edit Account
+                </button>
+                <button type="button" onClick={() => { setUserToDelete(viewingUser); setViewingUser(null); }}
                   className="p-2.5 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer"
-                  title="Delete Account"
-                >
+                  title="Delete Account">
                   <Trash2 className="w-4 h-4" />
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -819,6 +696,8 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
           isOpen={isAddModalOpen}
           onClose={() => setIsAddModalOpen(false)}
           onAdd={handleAddUser}
+          isSuperAdmin={isSuperAdmin}
+          busy={busy}
         />
       )}
 
@@ -831,7 +710,31 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
           isOpen={!!editingUser}
           onClose={() => setEditingUser(null)}
           onSave={handleSaveEdit}
+          isSuperAdmin={isSuperAdmin}
+          busy={busy}
         />
+      )}
+
+      {userToDelete && canManage(userToDelete) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <div role="alertdialog" aria-modal="true" aria-labelledby="admin-delete-title"
+            className="w-full max-w-md space-y-4 rounded-3xl border border-rose-200 bg-white p-6 shadow-xl dark:border-rose-900/60 dark:bg-[#1e2127]">
+            <h3 id="admin-delete-title" className="font-bold text-slate-900 dark:text-white">Permanently delete account?</h3>
+            <p className="text-sm text-slate-600 dark:text-zinc-300">
+              This will permanently delete {userToDelete.name}&apos;s account, uploaded files, datasets, saved projects, and reports.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" disabled={busy} onClick={() => setUserToDelete(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 dark:border-zinc-700 dark:text-zinc-200">
+                Cancel
+              </button>
+              <button type="button" disabled={busy} onClick={handleConfirmDelete}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50">
+                Permanently Delete
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* ========================================================================= */}
@@ -888,7 +791,7 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
               <div className="pt-2 border-t border-slate-200/60 dark:border-zinc-700/60">
                 <span className="text-slate-500 dark:text-zinc-400 font-medium block mb-1">Stated Reason:</span>
                 <div className="p-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-700/80 text-slate-800 dark:text-zinc-200 font-medium">
-                  {reviewingDeletionUser.deletionReason || "User requested account closure via Settings"}
+                  {"User requested account closure via Settings"}
                 </div>
               </div>
             </div>
@@ -911,14 +814,16 @@ export function AdminUserManagement({ onNavigateToRequests }: { onNavigateToRequ
               </button>
               <button
                 type="button"
-                onClick={() => handleRejectDeletionRequest(reviewingDeletionUser)}
+                disabled={busy}
+                onClick={() => resolveRequest(reviewingDeletionUser, "reject")}
                 className="px-4 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-xs font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/60 cursor-pointer transition"
               >
                 Decline &amp; Restore Active
               </button>
               <button
                 type="button"
-                onClick={() => handleApproveDeletionRequest(reviewingDeletionUser)}
+                disabled={busy}
+                onClick={() => resolveRequest(reviewingDeletionUser, "approve")}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-bold text-white cursor-pointer transition shadow-sm"
               >
                 <Trash2 className="size-3.5" />
@@ -939,17 +844,20 @@ function AddUserModal({
   isOpen,
   onClose,
   onAdd,
+  isSuperAdmin,
+  busy,
 }: {
   isOpen: boolean;
   onClose: () => void;
-  onAdd: (data: Omit<ManagedUser, "id" | "joinedDate" | "lastActive" | "datasetsCount" | "avatarBg"> & { password?: string }) => void;
+  onAdd: (data: NewUser) => void;
+  isSuperAdmin: boolean;
+  busy: boolean;
 }) {
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<ManagedUser["role"]>("user");
-  const [status, setStatus] = useState<ManagedUser["status"]>("active");
-  const [tempPassword, setTempPassword] = useState("Temp#Pass2026");
+  const [tempPassword, setTempPassword] = useState("");
   const [error, setError] = useState("");
 
   if (!isOpen) return null;
@@ -966,11 +874,10 @@ function AddUserModal({
     }
 
     onAdd({
-      name: name.trim(),
+      display_name: name.trim(),
       username: username.trim().toLowerCase().replace(/\s+/g, "_"),
       email: email.trim().toLowerCase(),
-      role,
-      status,
+      ...(isSuperAdmin ? { role } : {}),
       password: tempPassword,
     });
   };
@@ -1035,6 +942,7 @@ function AddUserModal({
               />
             </div>
 
+            {isSuperAdmin && (
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">
                 Role
@@ -1044,10 +952,11 @@ function AddUserModal({
                 onChange={(e) => setRole(e.target.value as ManagedUser["role"])}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#4a7ff7] text-slate-800 dark:text-zinc-100 cursor-pointer"
               >
-                <option value="user">Standard User</option>
-                <option value="admin">Administrator</option>
+                <option value="user">User</option>
+                <option value="admin">Admin</option>
               </select>
             </div>
+            )}
           </div>
 
           <div>
@@ -1065,26 +974,15 @@ function AddUserModal({
           </div>
 
           <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">
-                Account Status
-              </label>
-              <select
-                value={status}
-                onChange={(e) => setStatus(e.target.value as ManagedUser["status"])}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#4a7ff7] text-slate-800 dark:text-zinc-100 cursor-pointer"
-              >
-                <option value="active">Active</option>
-                <option value="suspended">Suspended</option>
-              </select>
-            </div>
 
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">
                 Temporary Password
               </label>
               <input
-                type="text"
+                type="password"
+                required
+                minLength={6}
                 value={tempPassword}
                 onChange={(e) => setTempPassword(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-xs font-mono focus:outline-none text-slate-800 dark:text-zinc-100"
@@ -1102,6 +1000,7 @@ function AddUserModal({
             </button>
             <button
               type="submit"
+              disabled={busy}
               className="px-6 py-2.5 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] active:scale-95 text-white text-xs font-bold shadow-md shadow-[#4a7ff7]/25 transition cursor-pointer"
             >
               Save & Create User
@@ -1121,15 +1020,18 @@ function EditUserModal({
   isOpen,
   onClose,
   onSave,
+  isSuperAdmin,
+  busy,
 }: {
   user: ManagedUser;
   isOpen: boolean;
   onClose: () => void;
   onSave: (updated: ManagedUser) => void;
+  isSuperAdmin: boolean;
+  busy: boolean;
 }) {
   const [name, setName] = useState(user.name);
   const [role, setRole] = useState<ManagedUser["role"]>(user.role);
-  const [status, setStatus] = useState<ManagedUser["status"]>(user.status);
   const [email, setEmail] = useState(user.email);
 
   if (!isOpen) return null;
@@ -1141,7 +1043,6 @@ function EditUserModal({
       name: name.trim(),
       email: email.trim(),
       role,
-      status,
     });
   };
 
@@ -1196,35 +1097,22 @@ function EditUserModal({
           </div>
 
           <div className="grid grid-cols-2 gap-3">
+            {isSuperAdmin && (
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">
                 Role
               </label>
               <select
                 value={role}
-                disabled={user.username === "admin"}
                 onChange={(e) => setRole(e.target.value as ManagedUser["role"])}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#4a7ff7] text-slate-800 dark:text-zinc-100 cursor-pointer disabled:opacity-50"
               >
-                <option value="user">Standard User</option>
-                <option value="admin">Administrator</option>
+                <option value="user">User</option>
+                <option value="admin">Admin</option>
               </select>
             </div>
+            )}
 
-            <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">
-                Account Status
-              </label>
-              <select
-                value={status}
-                disabled={user.username === "admin"}
-                onChange={(e) => setStatus(e.target.value as ManagedUser["status"])}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#4a7ff7] text-slate-800 dark:text-zinc-100 cursor-pointer disabled:opacity-50"
-              >
-                <option value="active">Active</option>
-                <option value="suspended">Suspended</option>
-              </select>
-            </div>
           </div>
 
           <div className="pt-3 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-end gap-2.5">
@@ -1237,6 +1125,7 @@ function EditUserModal({
             </button>
             <button
               type="submit"
+              disabled={busy}
               className="px-6 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 active:scale-95 text-white text-xs font-bold shadow-md shadow-amber-600/25 transition cursor-pointer"
             >
               Save Changes

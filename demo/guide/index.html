@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- Open this file in a browser. Screenshots are in ./shots -->
+</head><body>
+<title>DataNarrator Demo Guide</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE everyday: a presenter's run sheet for a graduation defence
+   IDEA a stage manager's cue sheet: each step = what to click, what to say, what you should see
+   PICTURE real screenshots of the app; the Storyboard large in a browser frame on a blue field
+   COLOUR white / deep ink, the app's royal blue #4a7ff7 leading, amber #e99842 for talking points
+   TYPE Plus Jakarta Sans 800 + Inter
+   LAYOUT laptop: title across, framed screenshot full width; steps as text left, gallery right. Phone: title, picture, then each step stacked */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#12141a);--ink:light-dark(#10131a,#e8ebf2);--mute:light-dark(#566072,#a3abbb);--line:light-dark(#e3e7ef,#2a2e39);--soft:light-dark(#f3f6fe,#1a1d26);--blue:light-dark(#3d6ff0,#6f97ff);--blue-deep:light-dark(#2453d6,#9db8ff);--field:light-dark(#4a7ff7,#2a4fb8);--amber:light-dark(#b8640f,#f0ad62);--amber-soft:light-dark(#fff4e6,#2c2216);--ok:light-dark(#0f7a52,#5fd3a2)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Plus Jakarta Sans",Inter,sans-serif;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(34px,5vw,54px);font-weight:800}
+h2{font-size:clamp(26px,3.2vw,36px);font-weight:800}
+h3{font-size:20px;font-weight:700}
+p{margin:0}
+a{color:var(--blue)}
+code{font:500 .9em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--soft);padding:1px 6px;border-radius:5px;overflow-wrap:anywhere}
+.band{padding-block:clamp(36px,5vw,72px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+nav{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);background:var(--bg);z-index:6}
+nav .wrap{display:flex;align-items:center;gap:20px;height:56px;overflow-x:auto;scrollbar-width:none}
+nav b,nav a{flex:0 0 auto}
+nav b{font-family:"Plus Jakarta Sans";font-weight:800;white-space:nowrap}
+nav b span{color:var(--amber)}
+nav a{color:var(--mute);text-decoration:none;font-size:14px;font-weight:500;white-space:nowrap}
+nav a:hover{color:var(--ink)}
+.hero{padding-bottom:40px}
+.hero-top{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:40px;align-items:end}
+.lede{font-size:18px;color:var(--mute);margin-top:16px;max-width:60ch}
+.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.facts div{background:var(--bg);padding:14px 16px}
+.facts strong{display:block;font:800 26px/1.1 "Plus Jakarta Sans";color:var(--blue-deep)}
+.facts span{font-size:13px;color:var(--mute)}
+.stage{background:var(--field);padding-top:clamp(20px,4vw,48px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.browser{max-width:1240px;margin:0 auto;border-radius:14px 14px 0 0;overflow:hidden;box-shadow:0 -1px 0 rgba(255,255,255,.25),0 24px 60px rgba(8,24,80,.28);background:#fff}
+.bar{display:flex;align-items:center;gap:7px;padding:10px 14px;background:#eef1f6;border-bottom:1px solid #dde2ea}
+.bar i{width:11px;height:11px;border-radius:50%;background:#d4d9e2}
+.bar i:first-child{background:#ff6159}.bar i:nth-child(2){background:#ffbd2e}.bar i:nth-child(3){background:#28c941}
+.bar span{margin-left:12px;flex:1;max-width:360px;background:#fff;border-radius:6px;font-size:12px;color:#5a6476;padding:3px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.shot{display:block;width:100%;height:auto;cursor:zoom-in}
+.caption{color:#e9efff;font-size:14px;max-width:1240px;margin:0 auto;padding:14px 0 18px}
+.prep{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin-top:24px}
+.prep div{border:1px solid var(--line);border-radius:14px;padding:20px}
+.prep h3{margin-bottom:6px}
+.prep p{color:var(--mute);font-size:15px}
+.num{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:50%;background:var(--blue);color:#fff;font:700 14px Inter;margin-bottom:12px}
+.data{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:40px;margin-top:24px;align-items:start}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--mute);font-size:13px}
+td:first-child code{white-space:nowrap}
+.issues{display:grid;gap:10px}
+.issue{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center}
+.issue b{font-weight:600}
+.issue em{font-style:normal;font:700 15px "Plus Jakarta Sans";white-space:nowrap}
+.meter{grid-column:1/-1;height:8px;border-radius:5px;background:var(--soft);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--blue);border-radius:5px;min-width:6px}
+.stories{margin:22px 0 0;padding:0;list-style:none;display:grid;gap:10px}
+.stories li{padding:12px 14px;border-radius:12px;background:var(--soft);font-size:15px}
+.stories strong{color:var(--blue-deep)}
+.step{display:grid;grid-template-columns:minmax(0,.85fr) minmax(0,1.3fr);gap:40px;padding-block:44px;border-top:1px solid var(--line)}
+.step:first-of-type{border-top:0}
+.time{display:inline-block;font-size:13px;font-weight:600;color:var(--blue-deep);background:var(--soft);border-radius:99px;padding:3px 12px;margin-bottom:12px}
+.step h3{font-size:26px;font-weight:800;margin-bottom:14px}
+.step ol{margin:0 0 18px;padding-left:20px;display:grid;gap:6px}
+.say{border-left:4px solid var(--amber);background:var(--amber-soft);padding:12px 16px;border-radius:0 12px 12px 0;font-size:15px;margin-bottom:16px}
+.say b{display:block;color:var(--amber);font-size:13px;margin-bottom:2px}
+.expect{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}
+.expect li{font-size:14px;border:1px solid var(--line);border-radius:99px;padding:4px 12px 4px 10px}
+.expect li::before{content:"✓";color:var(--ok);font-weight:700;margin-right:6px}
+.gallery{position:sticky;top:76px;align-self:start}
+.frame{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--soft)}
+.track{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}
+.track::-webkit-scrollbar{display:none}
+.track figure{flex:0 0 100%;margin:0;scroll-snap-align:start;display:grid;place-items:center;background:var(--soft)}
+.track img{width:100%;height:auto;display:block;cursor:zoom-in}
+.controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;flex:1}
+.tabs button,.arrow{font:500 13px Inter;border:1px solid var(--line);background:var(--bg);color:var(--mute);border-radius:99px;padding:6px 12px;cursor:pointer;min-height:36px}
+.tabs button[aria-current=true]{background:var(--blue);border-color:var(--blue);color:#fff}
+.arrow{width:38px;padding:0;font-size:16px;color:var(--ink)}
+button:focus-visible,a:focus-visible,img:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.extras{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:28px}
+.card{border:1px solid var(--line);border-radius:16px;overflow:hidden;display:flex;flex-direction:column}
+.card img{width:100%;height:auto;display:block;border-bottom:1px solid var(--line);cursor:zoom-in}
+.card div{padding:18px 20px;display:grid;gap:8px}
+.card .cols{font-size:14px;color:var(--mute)}
+.card .result{font-size:15px}
+.card .big{font:800 30px/1 "Plus Jakarta Sans";color:var(--blue-deep)}
+.tip{margin-top:24px;border:1px dashed var(--amber);border-radius:12px;padding:14px 16px;font-size:15px}
+.qa{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 40px;margin-top:24px}
+.qa h3{font-size:18px;margin-bottom:6px}
+.qa p{color:var(--mute)}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:14px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:12px 32px;justify-content:space-between}
+dialog{border:0;padding:0;background:transparent;max-width:min(96vw,1600px);max-height:94vh}
+dialog::backdrop{background:rgba(8,12,24,.82)}
+dialog img{display:block;max-width:100%;max-height:88vh;border-radius:10px}
+dialog p{color:#e8ecf5;font-size:14px;margin-top:8px;display:flex;justify-content:space-between;gap:12px}
+dialog button{font:500 14px Inter;background:#fff;color:#111;border:0;border-radius:99px;padding:6px 14px;cursor:pointer}
+@media(max-width:900px){.hero-top,.data,.step{grid-template-columns:minmax(0,1fr);gap:24px}.gallery{position:static}.step .text{order:0}}
+@media(max-width:720px){.prep,.extras,.qa{grid-template-columns:minmax(0,1fr)}.facts strong{font-size:22px}nav .wrap{gap:16px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.track{scroll-behavior:auto}}
+</style>
+
+<nav aria-label="Sections"><div class="wrap">
+  <b>Data<span>Narrator</span></b>
+  <a href="#prepare">Prepare</a><a href="#dataset">Dataset</a><a href="#run">Run sheet</a><a href="#extra">Extra analyses</a><a href="#questions">Questions</a>
+</div></nav>
+
+<header class="band hero"><div class="wrap">
+  <div class="hero-top">
+    <div>
+      <h1>DataNarrator demo guide</h1>
+      <p class="lede">A ten-minute walkthrough for the graduation project discussion. One dataset shows every cleaning feature and every analysis type. Each step says what to click, what to say and what the screen should show.</p>
+    </div>
+    <div class="facts" aria-label="At a glance">
+      <div><strong>10 min</strong><span>main walkthrough</span></div>
+      <div><strong>604 rows</strong><span>demo dataset, 10 columns</span></div>
+      <div><strong>5 problems</strong><span>planted for cleaning</span></div>
+      <div><strong>6 analyses</strong><span>each with a clear result</span></div>
+    </div>
+  </div>
+</div></header>
+<div class="stage">
+    <div class="browser">
+      <div class="bar"><i></i><i></i><i></i><span>localhost:3000/upload — Visual Storyboard</span></div>
+      <img class="shot" src="shots/11-storyboard-top.webp" width="2000" height="1250" alt="DataNarrator Storyboard: Riyadh has the highest average spend, 315.27; Makkah the lowest, 189.67" data-cap="The Storyboard you will finish on: key figures, chart and plain-English findings">
+    </div>
+    <p class="caption">Where the demo ends up: Riyadh customers spend the most (315.27 on average), Makkah the least (189.67). Every screenshot on this page is from the real app running this dataset.</p>
+</div>
+
+<section class="band" id="prepare"><div class="wrap">
+  <h2>Before you start</h2>
+  <div class="prep">
+    <div><span class="num">1</span><h3>Start the app</h3><p>Backend: <code>cd backend</code> then <code>python app.py</code>. Frontend: <code>cd frontend</code> then <code>npm run dev</code>. Open <code>localhost:3000</code>.</p></div>
+    <div><span class="num">2</span><h3>Sign in</h3><p>Use your account, or create one on the sign-up page. Keep <code>demo/najd_coffee_sales_2025.csv</code> ready on your desktop.</p></div>
+    <div><span class="num">3</span><h3>Gemini (optional)</h3><p>With <code>GEMINI_API_KEY</code> in <code>.env</code>, explanations show <b>AI Generated</b>. Without it they show <b>Statistical Fallback</b>. The numbers are identical either way.</p></div>
+  </div>
+</div></section>
+
+<section class="band" id="dataset" style="background:var(--soft)"><div class="wrap">
+  <h2>The dataset: Najd Coffee Co., 2025 orders</h2>
+  <p class="lede">A fictional coffee chain with four branches in Saudi Arabia. The data is synthetic and is generated by <code>demo/generate_demo_dataset.py</code> with a fixed seed, so it is identical every time.</p>
+  <div class="data">
+    <div class="scroll"><table>
+      <thead><tr><th>Column</th><th>Meaning</th><th>Detected as</th></tr></thead>
+      <tbody id="cols"></tbody>
+    </table></div>
+    <div>
+      <h3>Problems planted on purpose</h3>
+      <div class="issues" id="issues" style="margin-top:14px"></div>
+      <ul class="stories" id="stories"></ul>
+    </div>
+  </div>
+</div></section>
+
+<section class="band" id="run"><div class="wrap">
+  <h2>Run sheet</h2>
+  <p class="lede">Follow the steps in order. Click any screenshot to enlarge it.</p>
+  <div id="steps"></div>
+</div></section>
+
+<section class="band" id="extra" style="background:var(--soft)"><div class="wrap">
+  <h2>Extra analyses, if there is time</h2>
+  <p class="lede">Start again from the cleaned file: in Step 2 pick the columns yourself, then choose the approach in Step 3.</p>
+  <div class="extras" id="extras"></div>
+  <p class="tip"><b>Tip for the trend:</b> the default grouping is Weekly, which compares the first and last week, and the last week of 2025 has only three days. Switch <b>Group by</b> to <b>Monthly</b> for the clearest story.</p>
+</div></section>
+
+<section class="band" id="questions"><div class="wrap">
+  <h2>Questions the committee may ask</h2>
+  <div class="qa">
+    <div><h3>Where do the numbers come from?</h3><p>All statistics are calculated in Python with Pandas and NumPy. Gemini only explains results that were already calculated; it never produces the numbers.</p></div>
+    <div><h3>What if Gemini is unavailable?</h3><p>The app writes rule-based explanations and labels them “Statistical Fallback”, so fallback text is never presented as AI output.</p></div>
+    <div><h3>Why was mean blocked on total_spend?</h3><p>You cannot average text such as “SAR 125.50”. The currency is removed only when every value uses the same one; mixed currencies are never converted silently.</p></div>
+    <div><h3>Do duplicates change the averages?</h3><p>No. The selected duplicate rows are removed first, before missing values are filled, so they cannot affect the mean.</p></div>
+    <div><h3>Is the saved project re-analysed when reopened?</h3><p>No. It reopens from the saved snapshot: same numbers, charts and explanations, with no new analysis or Gemini request.</p></div>
+    <div><h3>Can it handle bigger files?</h3><p>Yes. On a 12,040-row file, upload to report took 0.84 s, cleaning 1.39 s and the Storyboard 1.34 s in our tests.</p></div>
+  </div>
+</div></section>
+
+<footer class="band"><div class="wrap">
+  <p>Regenerate the data: <code>python demo/generate_demo_dataset.py</code></p>
+  <p>Text versions: <code>demo/DEMO_GUIDE_EN.md</code> and <code>demo/DEMO_GUIDE_AR.md</code></p>
+  <p>All figures were checked in the app and independently with pandas.</p>
+</div></footer>
+
+<dialog id="zoom" aria-label="Enlarged screenshot"><img alt=""><p><span id="zoomcap"></span><button type="button" id="zoomclose">Close</button></p></dialog>
+
+<script>
+{
+const cols = [
+  ["order_id","Order number (ORD-0001…)","Identifier"],
+  ["order_date","Date of the order","Date"],
+  ["branch","Riyadh, Jeddah, Dammam, Makkah","Category"],
+  ["product_category","Beans, equipment, pastries, cold drinks","Category"],
+  ["quantity","Items in the order","Numeric"],
+  ["unit_price","Price of one item (SAR)","Numeric"],
+  ["discount_pct","Discount given, 0–20 %","Numeric"],
+  ["total_spend","Order value, written “SAR 125.50”","Numeric with currency"],
+  ["customer_rating","3 to 5 stars","Numeric"],
+  ["delivery_days","Days until delivery","Numeric"]
+];
+const issues = [
+  ["Currency label on total_spend","589 rows",589],
+  ["Missing values (branch 12, total_spend 15, rating 17)","44 cells",44],
+  ["Exact duplicate rows","4 rows",4],
+  ["Numbers written as words in quantity","4 rows",4],
+  ["Dates written DD/MM/YYYY","2 rows",2]
+];
+const stories = [
+  ["Comparison","Riyadh customers spend the most, Makkah the least."],
+  ["Trend","sales peak in March (Ramadan) and December."],
+  ["Relationship","bigger discounts come with bigger orders."],
+  ["Outliers","four corporate bulk orders stand far apart."]
+];
+const steps = [
+  {time:"Step 1 · about 2 min",title:"Upload and quality check",
+   todo:["Open <b>New project</b> and drop in <code>najd_coffee_sales_2025.csv</code>.","The Data Quality Report opens by itself. Click through its three tabs."],
+   say:"Non-technical users don't need Pandas. DataNarrator finds missing values, wrong formats and duplicate rows automatically.",
+   expect:["604 rows, 10 columns","Missing: 44 cells in 3 columns","Formats: 595 rows in 3 columns","Duplicates: 4 rows"],
+   shots:[["01-upload","Upload","The upload screen"],["02-report-missing","Missing","Report: missing values"],["03-report-format","Formats","Report: wrong format errors"],["04-report-duplicates","Duplicates","Report: duplicate rows"]]},
+  {time:"Step 2 · about 3 min",title:"Clean the data",
+   todo:["Click <b>Clean Data</b>.","Missing Values: keep <b>mode</b> for branch, choose <b>NaN</b> for customer_rating, click <b>mean</b> for total_spend. A red message appears and Apply is disabled.","Wrong Format Errors: <b>YYYY-MM-DD</b> for order_date; <b>Convert Words to Numbers</b> and <b>Standard Integer</b> for quantity; <b>Clean Currency &amp; Separators</b> for total_spend. The red message disappears.","Duplicate Rows: keep the 4 copies selected, then <b>Apply Cleaning &amp; Continue</b>."],
+   say:"The app protects the user: you can't average “SAR 125.50” until the currency is removed. And we don't invent customer ratings, so those stay empty.",
+   expect:["600 rows after cleaning","0 format issues, 0 duplicates","17 ratings kept empty on purpose","Missing spend filled with 272.96"],
+   shots:[["05-studio-missing-blocked","Mean blocked","Mean is blocked until the currency is cleaned"],["06-studio-formats","Formats","Format choices for date, quantity and spend"],["07-studio-duplicates","Duplicates","Four duplicate copies selected for deletion"],["08-cleaned","Result","Cleaning applied: 600 rows, 0 format issues"]]},
+  {time:"Step 3 · about 1 min",title:"Choose a goal",
+   todo:["Click <b>Continue to Column Selection</b>.","Pick the quick example <b>Average total_spend by branch</b> and continue.","Step 3 recommends <b>Comparison Analysis</b> with a plain-English reason. Click <b>Generate Storyboard</b>."],
+   say:"Users start from a question, not from a chart type. The app checks which analyses fit the columns and greys out the rest.",
+   expect:["Three meaningful quick examples","Comparison recommended","Incompatible types listed below, greyed out"],
+   shots:[["09-step2-goals","Goals","Step 2: quick examples and columns"],["10-step3-analysis","Approach","Step 3: compatible analysis types first"]]},
+  {time:"Step 4 · about 2 min",title:"Read the Storyboard",
+   todo:["Point at the key figures, then the chart.","Switch the chart: <b>Vertical Bar</b> → <b>Lollipop</b>. The values stay the same.","Scroll to <b>What Your Data Reveals</b>.","Open <b>Export</b> and show the PDF and PNG options."],
+   say:"All numbers come from Python. The text explains them in simple words, and it is labelled so you always know where it came from.",
+   expect:["Riyadh 315.27 (highest)","Makkah 189.67 (lowest)","Gap 125.6, which is 66.2 %","Riyadh brings 32.92 % of spend"],
+   shots:[["11-storyboard-top","Overview","Key figures and chart"],["12-storyboard-insights","Findings","Plain-English findings and next step"],["13-chart-switch","Chart switch","Same values as a lollipop chart"],["14-export-menu","Export","Export as PDF report or PNG image"]]},
+  {time:"Step 5 · about 1 min",title:"Save and reopen",
+   todo:["Click <b>Save Project</b>.","Open <b>My Projects</b> from the sidebar and open the project.","Optionally rename it."],
+   say:"A saved project reopens instantly from its snapshot. Nothing is recalculated and no AI request is made.",
+   expect:["Project listed in My Projects","Reopens with the same numbers","Rename and delete available"],
+   shots:[["15-projects","My Projects","Saved projects with Open, Rename and Delete"]]}
+];
+const extras = [
+  ["16-trend-monthly","Trend","order_date + total_spend","Temporal / Trend, grouped Monthly","+40.5 %","January 16,643.75 to December 23,392.44. Peaks in March (Ramadan) and December; lowest in July."],
+  ["17-relationship","Relationship","discount_pct + quantity","Relationship / Correlation","r = 0.546","A moderate positive link: bigger discounts, bigger orders. The card notes that correlation is not causation."],
+  ["18-outliers","Outliers","quantity","Distribution & Spread","4 outliers","43, 47, 47 and 58 items: the corporate bulk orders ORD-0058, ORD-0212, ORD-0389 and ORD-0513."],
+  ["19-share","Share","product_category","Frequency & Share","28.67 %","Brewing Equipment is the most common category, shown as a donut, pie or bar."],
+  ["20-dark-storyboard","Dark mode","branch + total_spend","Comparison, dark theme","Same result","The whole app has a matching dark theme. Switch it with the moon icon in the sidebar."]
+];
+const max = Math.max(...issues.map(i => i[2]));
+document.getElementById("cols").innerHTML = cols.map(c => `<tr><td><code>${c[0]}</code></td><td>${c[1]}</td><td>${c[2]}</td></tr>`).join("");
+document.getElementById("issues").innerHTML = issues.map(i => `<div class="issue"><b>${i[0]}</b><em>${i[1]}</em><div class="meter"><i style="width:${Math.max(2, i[2] / max * 100)}%"></i></div></div>`).join("");
+document.getElementById("stories").innerHTML = stories.map(s => `<li><strong>${s[0]}:</strong> ${s[1]}</li>`).join("");
+document.getElementById("steps").innerHTML = steps.map((s, n) => `
+  <article class="step" id="step-${n + 1}">
+    <div class="text">
+      <span class="time">${s.time}</span>
+      <h3>${s.title}</h3>
+      <ol>${s.todo.map(t => `<li>${t}</li>`).join("")}</ol>
+      <div class="say"><b>Say</b>${s.say}</div>
+      <ul class="expect" aria-label="What you should see">${s.expect.map(e => `<li>${e}</li>`).join("")}</ul>
+    </div>
+    <div class="gallery" data-step="${n}">
+      <div class="frame"><div class="track" tabindex="0" aria-label="${s.title} screenshots">${s.shots.map(sh => `<figure><img src="shots/${sh[0]}.webp" alt="${sh[2]}" data-cap="${sh[2]}" loading="lazy" width="2000" height="1250"></figure>`).join("")}</div></div>
+      ${s.shots.length > 1 ? `<div class="controls"><button class="arrow" type="button" data-dir="-1" aria-label="Previous screenshot">‹</button><div class="tabs">${s.shots.map((sh, i) => `<button type="button" data-i="${i}" aria-current="${i === 0}">${sh[1]}</button>`).join("")}</div><button class="arrow" type="button" data-dir="1" aria-label="Next screenshot">›</button></div>` : ""}
+    </div>
+  </article>`).join("");
+document.getElementById("extras").innerHTML = extras.map(e => `
+  <article class="card"><img src="shots/${e[0]}.webp" alt="${e[1]} analysis screenshot" data-cap="${e[1]}: ${e[3]}" loading="lazy" width="2000" height="1250">
+  <div><h3>${e[1]}</h3><p class="cols">Columns: <b>${e[2]}</b> · Approach: <b>${e[3]}</b></p><span class="big">${e[4]}</span><p class="result">${e[5]}</p></div></article>`).join("");
+
+// Galleries: a native snap scroller with tab and arrow controls
+document.querySelectorAll(".gallery").forEach(g => {
+  const track = g.querySelector(".track");
+  const tabs = [...g.querySelectorAll(".tabs button")];
+  if (!tabs.length) return;
+  const current = () => Math.round(track.scrollLeft / track.clientWidth);
+  const go = i => { const n = Math.max(0, Math.min(tabs.length - 1, i)); track.scrollTo({ left: n * track.clientWidth, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); };
+  const mark = () => { const c = current(); tabs.forEach((t, i) => t.setAttribute("aria-current", String(i === c))); };
+  tabs.forEach(t => t.addEventListener("click", () => go(Number(t.dataset.i))));
+  g.querySelectorAll(".arrow").forEach(a => a.addEventListener("click", () => go(current() + Number(a.dataset.dir))));
+  track.addEventListener("keydown", e => { if (e.key === "ArrowRight") { e.preventDefault(); go(current() + 1); } if (e.key === "ArrowLeft") { e.preventDefault(); go(current() - 1); } });
+  let timer; track.addEventListener("scroll", () => { clearTimeout(timer); timer = setTimeout(mark, 60); });
+});
+
+// Click any screenshot to see it large
+const zoom = document.getElementById("zoom");
+const zoomImg = zoom.querySelector("img");
+document.addEventListener("click", e => {
+  const img = e.target.closest("img[data-cap]");
+  if (!img || zoom.contains(img)) return;
+  zoomImg.src = img.src; zoomImg.alt = img.alt;
+  document.getElementById("zoomcap").textContent = img.dataset.cap;
+  if (zoom.showModal) zoom.showModal();
+});
+document.getElementById("zoomclose").addEventListener("click", () => zoom.close());
+zoom.addEventListener("click", e => { if (e.target === zoom) zoom.close(); });
+}
+</script>
+</body></html>

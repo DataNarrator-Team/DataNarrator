@@ -4,6 +4,7 @@ The edge-case tests assert the intended behavior. Failures document the
 current implementation and should pass once the corresponding fixes are made.
 """
 
+import math
 import os
 import sys
 import unittest
@@ -19,16 +20,116 @@ from services.analysis_service import (
     execute_outlier_analysis,
     execute_relationship_analysis,
 )
+from services.visualization_service import execute_visualization
 
 
 class TestStatisticalAccuracy(unittest.TestCase):
+    def test_trend_uses_explicit_goal_and_manual_measure_defaults(self):
+        for measure, goal, method in (
+            ("Sales", "Total sales over time", "sum"),
+            ("Quantity", "Total quantity sold over time", "sum"),
+            ("Customer Rating", None, "mean"),
+            ("Body Weight", "Average body weight over time", "mean"),
+            ("Body Weight", None, "mean"),
+            ("Delivery Time", None, "mean"),
+            ("Temperature", None, "mean"),
+            ("Unit Price", None, "mean"),
+            ("Measure", None, "sum"),
+            ("Measure", "Average measure over time", "mean"),
+            ("Total Spent", "Average total spent over time", "mean"),
+            ("Quantity", "Mean quantity over time", "mean"),
+        ):
+            with self.subTest(measure=measure, goal=goal):
+                frame = pd.DataFrame({"Date": pd.to_datetime(["2025-01-01", "2025-01-01", "2025-01-02"]),
+                                      measure: [10, 14, 16]})
+                result = execute_comparative_analysis(frame, list(frame), {}, goal)
+                self.assertEqual(result["aggregation_method"], method)
+                self.assertEqual(result["temporal_trend"]["start_val"], 12 if method == "mean" else 24)
+
+    def test_trend_coverage_counts_days_not_rows_and_preserves_totals(self):
+        dates = pd.date_range("2025-01-05", periods=8)
+        frame = pd.DataFrame({"Date": dates, "Sales": [10] * 8})
+        request = {'["Date","Sales"]': "weekly"}
+        result = execute_comparative_analysis(frame, list(frame), request)
+        self.assertEqual(list(result["observed_days"].values()), [1, 7])
+        self.assertEqual(result["temporal_trend"]["pct_change"], 600)
+        self.assertIn("1 recorded day and the last has 7", result["coverage_note"])
+        doubled = pd.concat([frame, frame], ignore_index=True)
+        result = execute_comparative_analysis(doubled, list(frame), request)
+        self.assertEqual(list(result["observed_days"].values()), [1, 7])
+        self.assertEqual([row["count"] for row in result["comparison"]], [2, 14])
+
+    def test_trend_coverage_handles_calendar_granularity_and_gaps(self):
+        for interval, start, end, days in (
+            ("weekly", "2025-01-06", "2025-01-19", [7, 7]),
+            ("weekly", "2025-01-06", "2025-01-13", [7, 1]),
+            ("monthly", "2024-01-01", "2024-02-29", [31, 29]),
+            ("yearly", "2024-01-01", "2025-12-31", [366, 365]),
+        ):
+            with self.subTest(interval=interval, days=days):
+                dates = pd.date_range(start, end)
+                frame = pd.DataFrame({"Date": dates, "Sales": range(1, len(dates) + 1)})
+                result = execute_comparative_analysis(frame, list(frame), {'["Date","Sales"]': interval})
+                self.assertEqual(list(result["observed_days"].values()), days)
+                self.assertEqual("coverage_note" in result, days == [7, 1])
+        frame = pd.DataFrame({"Date": pd.to_datetime(["2025-01-01", "2025-01-03"]), "Sales": [10, 8]})
+        result = execute_comparative_analysis(frame, list(frame), {})
+        self.assertEqual(list(result["observed_days"].values()), [1, 1])
+        self.assertEqual(result["temporal_trend"]["pct_change"], -20)
+        self.assertIn("no recorded values", result["coverage_note"])
+
+    def test_tiny_measurements_survive_statistics_and_chart_data(self):
+        values = [.0001, .0002, .0003, .0004, .003]
+        frame = pd.DataFrame({"Measure": values})
+        descriptive = execute_descriptive_analysis(frame, ["Measure"])["numerical_summary"]["Measure"]
+        distribution = execute_distribution_analysis(frame, ["Measure"])["metrics"]["Measure"]
+        for stats in (descriptive, distribution):
+            self.assertAlmostEqual(stats["mean"], .0008)
+            self.assertEqual((stats["minimum"], stats["maximum"]), (.0001, .003))
+        outlier = execute_outlier_analysis(frame, ["Measure"])["outliers"]["Measure"]
+        box, error = execute_visualization(frame, ["Measure"], "box_plot")
+        self.assertIsNone(error)
+        self.assertEqual(outlier["outliers"], box["boxes"][0]["outliers"])
+        self.assertEqual(outlier["outliers"], [.003])
+
+    def test_small_changes_use_unrounded_values_for_percentages_and_charts(self):
+        for values, percent in (([.002, .004], 100), ([-.004, -.002], 50),
+                                ([0, .004], None), ([1e-20, 2e-20], 100)):
+            with self.subTest(values=values):
+                dates = pd.to_datetime(["2025-01-01", "2025-01-02"])
+                frame = pd.DataFrame({"Date": dates, "Quantity": values})
+                trend = execute_comparative_analysis(frame, list(frame))["temporal_trend"]
+                chart, error = execute_visualization(frame, list(frame), "line_chart")
+                self.assertIsNone(error)
+                self.assertEqual([point["value"] for point in chart["data"]], values)
+                self.assertEqual(trend["pct_change"], percent)
+                self.assertEqual(trend["net_change"], values[1] - values[0])
+        frame = pd.DataFrame({"Group": ["A", "B"], "Measure": [.002, .004]})
+        comparison = execute_comparative_analysis(frame, list(frame))
+        self.assertEqual(comparison["gap_percent"], 100)
+        self.assertEqual(comparison["group_means"], {"A": .002, "B": .004})
+        frame["Measure"] = [100.001, 100.002]
+        self.assertAlmostEqual(execute_comparative_analysis(frame, list(frame))["gap_value"], .001)
+
+    def test_shape_distinguishes_observed_patterns_and_inconclusive_samples(self):
+        asymmetric = [0, 0, 0, 2, 2, 2, 3, 3, 8]
+        for values, expected in (
+            (asymmetric, "right-skewed"), ([-x for x in asymmetric], "left-skewed"),
+            ([-2, -1, 0, 0, 1, 2], "symmetric"), (list(range(8)), "uniform"),
+            ([7, 7, 7], "constant"), ([1, 2, 3], None), ([1, 1, 1, 2, 100], "right-skewed"),
+        ):
+            with self.subTest(values=values):
+                frame = pd.DataFrame({"Measure": values})
+                distribution = execute_distribution_analysis(frame, ["Measure"])
+                self.assertEqual(distribution["metrics"]["Measure"]["skew_direction"], expected)
+
     def test_d01_descriptive_numeric_summary(self):
         df = pd.DataFrame({"Value": [1, 2, 3, 4, 5, None]})
         summary = execute_descriptive_analysis(df, ["Value"])["numerical_summary"]["Value"]
 
         # Sum of squared deviations is 10, so sample standard deviation is sqrt(10 / 4).
         actual = {key: summary[key] for key in ("count", "sum", "mean", "median", "std", "minimum", "maximum")}
-        expected = {"count": 5, "sum": 15, "mean": 3, "median": 3, "std": 1.58, "minimum": 1, "maximum": 5}
+        expected = {"count": 5, "sum": 15, "mean": 3, "median": 3, "std": math.sqrt(10 / 4), "minimum": 1, "maximum": 5}
         self.assertEqual(actual, expected)
 
     def test_d02_descriptive_category_shares(self):
@@ -118,6 +219,14 @@ class TestStatisticalAccuracy(unittest.TestCase):
 
         # The five complete pairs lie on Y = 13 - 2X.
         self.assertEqual((result["sample_size"], result["correlation"], result["r_squared"]), (5, -1.0, 1.0))
+        self.assertEqual((result["x_mean"], result["y_mean"]), (3.0, 7.0))
+
+    def test_relationship_means_are_undefined_without_complete_pairs(self):
+        df = pd.DataFrame({"X": [10, float("nan")], "Y": [float("nan"), 20]})
+        result = execute_relationship_analysis(df, ["X", "Y"])
+        self.assertEqual((result["sample_size"], result["x_mean"], result["y_mean"]), (0, None, None))
+        self.assertIsNone(result["correlation"])
+        self.assertEqual(result["data"], [])
 
     def test_r02_relationship_constant_variable_is_undefined(self):
         for x_values, y_values in (([2, 2, 2], [1, 2, 3]), ([1, 2, 3], [2, 2, 2])):

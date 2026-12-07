@@ -13,7 +13,7 @@ import type {
 } from "@/lib/dataset-models"
 import type { ValidationReport, CleaningDecisions, FormatOption } from "@/components/data-validation-modal"
 import { cleanColumnKey } from "@/lib/api"
-import { buildDynamicKpis, buildUnifiedGoalKpis } from "@/lib/analysis-kpis"
+import { buildDynamicKpis, buildUnifiedGoalKpis, displayDecimalPlaces, formatNumber } from "@/lib/analysis-kpis"
 
 // ------------------------------------------------------------------------------
 // Upload / validation
@@ -43,13 +43,15 @@ export function buildDatasetMetaFromBackend(
   datasetId: number
 ): DatasetMeta {
   const names: string[] = inspect?.column_names || []
-  const blocked = new Set<string>(inspect?.analysis_blocked_columns || [])
+  const blocked = new Set<string>([...(inspect?.analysis_blocked_columns || []), ...(inspect?.excluded_columns || [])])
   const columns: ColumnDefinition[] = names.flatMap((name, index) => {
     if (blocked.has(name)) return []
     const dataType = categoryOf(inspect, name)
+    const key = `${name} (column ${index + 1})`
     return [{
       name, dataType, isAiPick: false, reason: REASONS[dataType],
-      originalIssuePercentage: inspect?.issue_percentages?.[`${name} (column ${index + 1})`],
+      missingPercentage: inspect?.rows > 0 ? ((inspect.missing_values_by_column?.[key] ?? 0) / inspect.rows) * 100 : undefined,
+      originalIssuePercentage: inspect?.issue_percentages?.[key],
       qualityWarningThreshold: inspect?.missing_percentage?.threshold,
     }]
   })
@@ -537,16 +539,16 @@ export function buildColumnDetectedFormats(
       })
       options.push({
         id: "integer",
-        label: "Standard Integer",
+        label: "Standard Integer (Rounds Fractions)",
         example: intSample,
-        frequency: "Integer rounded",
+        frequency: "Rounds every numeric value in this column to a whole number",
       })
     } else {
       options.push({
         id: "integer",
-        label: "Standard Integer",
+        label: "Standard Integer (Rounds Fractions)",
         example: intSample,
-        frequency: "Majority format",
+        frequency: "Rounds every numeric value in this column to a whole number",
       })
       options.push({
         id: "decimal",
@@ -600,12 +602,22 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       backendKey: key, // e.g. "Revenue (column 4)" as expected by /clean-missing
       count: Number(count),
       dataType,
-      defaultFill: isId
+      defaultFill: inspect?.date_missing_rows?.[key]?.length
+        ? "leave_missing"
+        : isId
         ? ""
         : recByColumn[columnName]?.recommended_strategy === "leave_missing"
         ? "leave_missing"
         : recByColumn[columnName]?.recommended_strategy || (dataType === "numeric" ? "mean" : "mode"),
       percentage,
+      isBoolean: booleans.has(columnName),
+      meanRequiresConversion: Boolean(recByColumn[columnName]?.mean_requires_conversion),
+      modeAvailable: recByColumn[columnName]?.mode_available,
+      modeNumericConversions: recByColumn[columnName]?.mode_numeric_conversions,
+      // Values still contain currency symbols or units (the backend blocks Mean for these)
+      hasCurrencyOrUnits: Boolean(inspect?.analysis_blocked_columns?.includes(columnName)),
+      // The backend confirmed one consistent currency that can be removed safely
+      canConvertCurrency: Boolean(inspect?.safe_currency_columns?.includes(columnName)),
       isExceededLimit: percentage !== undefined ? percentage > threshold : false,
       limitThreshold: threshold,
     }
@@ -623,11 +635,23 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
     const columnValues = previewRows.map((r) => r?.[columnName]).filter((v) => v !== null && v !== undefined && v !== "")
     const sampleVal = findColumnSample(columnName, previewRows)
     let detectedFormats = buildColumnDetectedFormats(columnName, isDate, isNumeric, sampleVal, isBool, columnValues, isId)
-    const sourceIssues: string[] = Object.values(inspect?.invalid_formats?.issue_rows?.[key] || {})
-    const dateIssueSummary = ["inconsistent", "ambiguous", "invalid"].flatMap((issue) => {
-      const count = sourceIssues.filter((value) => value === issue).length
-      return count ? [`${count} ${issue}`] : []
-    }).join(", ")
+    if (isDate) {
+      const allowed: string[] = inspect?.date_output_formats?.[key] ?? ["iso"]
+      detectedFormats = detectedFormats.filter((format) => allowed.includes(format.id))
+    }
+    // The backend checks every row for numbers written as words (the preview may not include them)
+    const wordSample = inspect?.word_number_columns?.[columnName]
+    if (isNumeric && wordSample && !detectedFormats.some((format) => format.id === "convert_words")) {
+      detectedFormats = [
+        {
+          id: "convert_words",
+          label: "Convert Words to Numbers",
+          example: `${wordSample.original} → ${wordSample.number}`,
+          frequency: "Smart numeric conversion",
+        },
+        ...detectedFormats,
+      ]
+    }
     if (inspect?.analysis_blocked_columns?.includes(columnName)) {
       detectedFormats = inspect?.safe_currency_columns?.includes(columnName)
         ? [{ id: "clean_currency", label: "Clean Currency & Separators", example: "1250.50" }]
@@ -639,14 +663,16 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       backendKey: key,
       count: Number(count),
       columnType: isId ? "Identifier" : isDate ? "Date" : isNumeric ? "Numeric" : isBool ? "Boolean" : "Text",
-      preserveFormat: isBool || (!isDate && !isId && !isNumeric) ||
+      preserveFormat: (isDate && !detectedFormats.length) || (!isDate && !isId && !isNumeric && !isBool) ||
         (inspect?.analysis_blocked_columns?.includes(columnName) && !detectedFormats.length),
       detail: inspect?.analysis_blocked_columns?.includes(columnName)
-        ? "Contains currencies or units. This column is unavailable for analysis while those labels remain."
+        ? detectedFormats.length
+          ? "All amounts use the same currency label. Choose Clean Currency & Separators to use this column in analysis."
+          : "Mixed currencies, units, or amounts without a currency label cannot be safely combined. You can still clean other columns."
         : isId
         ? "Corrupted identifier values, invalid characters, or formatting errors detected"
         : isDate
-        ? dateIssueSummary
+        ? "Choose your preferred date format."
         : isNumeric
         ? "Non-numeric values, currency symbols, or inconsistent numeric formats detected"
         : isBool
@@ -687,6 +713,7 @@ export function buildValidationReportFromBackend(inspect: any, preview?: any): V
       Object.entries(inspect?.issue_percentages || {}).map(([key, value]) => [cleanColumnKey(key), Number(value)])
     ),
     formatIssueRows: inspect?.invalid_formats?.issue_rows,
+    dateMissingRows: inspect?.date_missing_rows,
 
     previewRows,
     previewColumns,
@@ -712,6 +739,9 @@ export function mapCleaningToStrategies(decisions: CleaningDecisions, report?: V
       strategies[key] = "leave_missing"
     } else if (decisions.customFillColumns?.includes(m.columnName)) {
       strategies[key] = "constant"
+      custom_values[key] = choice
+    } else if (["NaN", "null", "None", "N/A", "NaT"].includes(choice)) {
+      strategies[key] = "normalize"
       custom_values[key] = choice
     } else if (m.dataType === "identifier") {
       strategies[key] = "leave_missing"
@@ -806,6 +836,7 @@ function toTrend(viz: any): TrendPoint[] {
     if (row.value < low.value) low = row
   }
   const y = (value: number) => max === min ? 170 : 170 - (value - min) / (max - min) * 135
+  const places = displayDecimalPlaces(rows.map((row) => row.value))
   return rows.map((row) => ({
     x: last === first ? 250 : 50 + (400 * (row.time - first)) / (last - first),
     y: y(row.value),
@@ -813,7 +844,7 @@ function toTrend(viz: any): TrendPoint[] {
     time: row.time,
     label: row.date.replace(/T00:00:00$/, "").replace("T", " "),
     val: row.value,
-    displayVal: row.value.toLocaleString(undefined, { maximumFractionDigits: 2 }),
+    displayVal: formatNumber(row.value, places),
     isPeak: row === peak,
     isLow: row === low,
   }))
@@ -821,10 +852,11 @@ function toTrend(viz: any): TrendPoint[] {
 
 function toBars(viz: any): BarItem[] {
   const data: Array<{ category: string; value?: number; count?: number }> = viz.data ?? viz.charts?.[0]?.data ?? []
+  const places = displayDecimalPlaces(data.map((row) => row.value ?? row.count))
   return data.flatMap((row) => {
     const value = row.value ?? row.count
     if (typeof value !== "number" || !Number.isFinite(value)) return []
-    return [{ name: String(row.category), val: value, displayVal: value.toLocaleString(undefined, { maximumFractionDigits: 2 }) }]
+    return [{ name: String(row.category), val: value, displayVal: formatNumber(value, places) }]
   }).sort((a, b) => b.val - a.val)
 }
 
@@ -836,6 +868,7 @@ function toDonut(viz: any): DonutSegment[] {
   const totalCount = data.reduce((sum, row) => sum + (row.count ?? 0), 0)
   const rows = data.map((row) => ({
     name: String(row.category),
+    count: row.count,
     share: row.percentage ?? (totalCount > 0 ? (row.count ?? 0) / totalCount * 100 : NaN),
   }))
   if (rows.some((row) => !Number.isFinite(row.share) || row.share < 0)) return []
@@ -858,16 +891,16 @@ export function mergeVisualization(story: StoryBoardConfig, viz: any): StoryBoar
   if (["line_chart", "area_chart", "step_line_chart"].includes(t)) {
     next.trendData = toTrend(viz)
     next.trendInterval = viz.time_interval
+    next.trendCoverageNote = viz.coverage_note
     const measure = viz.y_column
     const aggregation = viz.aggregation_label
-    next.trendMeasureLabel = measure && aggregation && !measure.toLowerCase().startsWith(aggregation.toLowerCase() + " ")
+    next.trendMeasureLabel = measure && aggregation && !measure.replaceAll("_", " ").toLowerCase().startsWith(aggregation.toLowerCase() + " ")
       ? aggregation + " " + measure
       : measure
   }
   if (["vertical_bar_chart", "horizontal_bar_chart", "lollipop_chart", "frequency_bar_chart"].includes(t)) {
     const bars = toBars(viz)
-    next.barCategoryCount = bars.length
-    next.barData = bars.slice(0, 6).map((bar, index) => ({ ...bar, isWarm: index === 0 }))
+    next.barData = bars.map((bar, index) => ({ ...bar, isWarm: index === 0 }))
   }
   if (["pie_chart", "donut_chart", "stacked_proportional_bar"].includes(t)) next.donutData = toDonut(viz)
   if (t === "box_plot") next.boxPlots = viz.boxes

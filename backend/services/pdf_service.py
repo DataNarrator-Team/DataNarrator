@@ -7,6 +7,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from services.explanation_validation import display_decimal_places, format_display_number
 
 
 INK = colors.HexColor("#393D38")
@@ -149,10 +150,13 @@ def chart_heading(chart, number, styles):
     if not detail:
         detail = kind.replace("_chart", "").replace("_", " ").title()
     columns = ", ".join(column.replace("_", " ") for column in chart["selected_columns"])
-    return [
+    heading = [
         report_text(f'{number:02d}  {chart.get("purpose") or "Visualization"}', styles["subhead"]),
         report_text(f"{detail}  /  {columns}", styles["small"]),
     ]
+    if visualization.get("coverage_note"):
+        heading.append(report_text(visualization["coverage_note"], styles["small"]))
+    return heading
 
 
 def chart_image(buffer, width, height, centered=False):
@@ -179,8 +183,9 @@ def category_values(chart, styles):
         return []
     if not rows:
         return []
+    places = display_decimal_places(value for _, value in rows)
     table = ReportTable(
-        [["Category", value_label]] + [[report_text(name, styles["small"]), report_text(value, styles["small"])]
+        [["Category", value_label]] + [[report_text(name, styles["small"]), report_text(format_display_number(value, places), styles["small"])]
                                       for name, value in rows],
         colWidths=[WIDTH * 0.76, WIDTH * 0.24], repeatRows=1,
     )
@@ -361,7 +366,8 @@ def report_story(dataset_name, created_at, metrics, charts, narrative, record_co
     if narrative.get("summary"):
         story.append(report_text("Executive Summary", styles["section"]))
         summary = [report_text(narrative["summary"], styles["summary"])]
-        source = {"AI": "AI Generated", "Rule-Based Fallback": "Statistical Fallback"}.get(str(narrative.get("source")))
+        source = {"AI": "AI Generated", "Rule-Based Fallback": "Statistical Fallback",
+                  "Mixed": "AI Insights / Statistical Fallback"}.get(str(narrative.get("source")))
         if source:
             summary.append(report_text(source, styles["small"]))
         story.append(report_panel(summary, WIDTH, AQUA, padding=6 + 4 * room, accent=TURQUOISE))

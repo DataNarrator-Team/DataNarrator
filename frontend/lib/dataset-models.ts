@@ -3,6 +3,7 @@
 // ==========================================
 
 export interface ColumnDefinition {
+  missingPercentage?: number
   originalIssuePercentage?: number
   qualityWarningThreshold?: number
   name: string
@@ -46,6 +47,7 @@ export interface BarItem {
 
 export interface DonutSegment {
   name: string
+  count?: number
   share: number // e.g. 52
   color: string
   isPrimary?: boolean
@@ -109,9 +111,9 @@ export interface StoryBoardConfig {
   insights: (string | StructuredInsight | any)[]
   trendData?: TrendPoint[]
   trendInterval?: string
+  trendCoverageNote?: string
   trendMeasureLabel?: string
   barData?: BarItem[]
-  barCategoryCount?: number
   donutData?: DonutSegment[]
   boxPlots?: BoxPlotData[]
   scatterData?: ScatterChartData

@@ -1,6 +1,16 @@
-from flask import Blueprint, request
+import os
+import smtplib
+import ssl
+from email.message import EmailMessage
+from threading import Lock
+from time import monotonic
+
+from flask import Blueprint, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
-from sqlalchemy.exc import IntegrityError
+from itsdangerous import BadData, URLSafeTimedSerializer
+from sqlalchemy import func, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from werkzeug.security import generate_password_hash
 from database.database import db
 from models.user import User
 
@@ -14,6 +24,99 @@ from services.auth_service import (
 
 
 auth_bp = Blueprint("auth", __name__)
+reset_email_requests = {}
+reset_email_lock = Lock()
+
+
+def allow_reset_email(user_id):
+    now = monotonic()
+    with reset_email_lock:
+        for expired in [key for key, expiry in reset_email_requests.items() if expiry <= now]:
+            del reset_email_requests[expired]
+        if user_id in reset_email_requests or len(reset_email_requests) >= 30:
+            return False
+        reset_email_requests[user_id] = now + 60
+        return True
+
+
+def password_reset_signer(password_hash, session_key=""):
+    return URLSafeTimedSerializer(
+        current_app.config["JWT_SECRET_KEY"], salt=f"password-reset:{password_hash}:{session_key}"
+    )
+
+
+@auth_bp.post("/forgot-password")
+def request_password_reset():
+    data = request.get_json(silent=True)
+    email = data.get("email") if isinstance(data, dict) else None
+    if not isinstance(email, str) or len(email) > 150 or email.count("@") != 1 or any(
+        char.isspace() for char in email
+    ) or not all(email.split("@")):
+        return {"message": "Enter the email address registered to your account."}, 400
+
+    host = os.getenv("RESET_SMTP_HOST")
+    sender = os.getenv("RESET_SMTP_EMAIL")
+    password = os.getenv("RESET_SMTP_PASSWORD")
+    site = os.getenv("RESET_SITE_URL", "").rstrip("/")
+    if not all((host, sender, password, site)):
+        return {"message": "Password reset email is unavailable. Please try again later."}, 503
+
+    message = "If the email is registered, a password reset link will be sent."
+    users = User.query.filter(func.lower(User.email) == email.lower()).limit(2).all()
+    if len(users) == 1 and users[0].is_active and allow_reset_email(users[0].id):
+        user = users[0]
+        token = password_reset_signer(user.password, user.session_key).dumps(user.id)
+        mail = EmailMessage()
+        mail["From"] = sender
+        mail["To"] = user.email
+        mail["Subject"] = "Reset your DataNarrator password"
+        mail.set_content(f"Open this link within 30 minutes to reset your password:\n\n"
+                         f"{site}/reset-password#{user.id}.{token}\n\n"
+                         "If you did not request this, you can ignore this message.")
+        try:
+            with smtplib.SMTP_SSL(host, 465, timeout=8, context=ssl.create_default_context()) as smtp:
+                smtp.login(sender, password)
+                smtp.send_message(mail)
+        except (OSError, smtplib.SMTPException):
+            current_app.logger.warning("Password reset email delivery failed")
+    return {"message": message}
+
+
+@auth_bp.post("/reset-password")
+def reset_password():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return {"message": "A valid reset link and new password are required."}, 400
+    token, password = data.get("token"), data.get("password")
+    if not isinstance(password, str) or not 6 <= len(password) <= 128 or not password.strip():
+        return {"message": "Use a password of 6–128 characters."}, 400
+    invalid = {"message": "This reset link is invalid or expired. Request a new link."}
+    if not isinstance(token, str) or len(token) > 512:
+        return invalid, 400
+    user_id, _, signature = token.partition(".")
+    if not user_id.isascii() or not user_id.isdecimal() or len(user_id) > 10 or int(user_id) > 2147483647:
+        return invalid, 400
+    user = db.session.get(User, int(user_id))
+    if user is None or not user.is_active:
+        return invalid, 400
+    try:
+        if password_reset_signer(user.password, user.session_key).loads(signature, max_age=1800) != user.id:
+            return invalid, 400
+    except BadData:
+        return invalid, 400
+    try:
+        changed = db.session.execute(
+            update(User).where(User.id == user.id, User.password == user.password,
+                               User.is_active.is_(True), User.session_key == user.session_key)
+            .values(password=generate_password_hash(password))
+        ).rowcount
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        return {"message": "Password could not be updated. Please try again."}, 503
+    if not changed:
+        return invalid, 400
+    return {"message": "Password updated. You can now log in."}
 
 
 # تسجيل مستخدم جديد
@@ -84,11 +187,16 @@ def login_user():
     if not isinstance(login, str) or not login.strip() or not isinstance(password, str) or not password:
         return {"message": "Login and password are required."}, 400
 
-    user = find_user_by_username_or_email(login.strip())
+    login_value = login.strip()
+    user = find_user_by_username_or_email(login_value)
 
     if user is None:
+        if "@" in login_value:
+            return {
+                "message": "No account found with this email address."
+            }, 401
         return {
-            "message": "Invalid login or password."
+            "message": "No account found with this username."
         }, 401
 
     password_is_correct = verify_user_password(
@@ -102,9 +210,9 @@ def login_user():
         }, 401
 
     # إنشاء رمز دخول للمستخدم
-    access_token = create_access_token_for_user(
-        user.id
-    )
+    if not user.is_active:
+        return {"message": "Your account is deactivated while your deletion request is under review."}, 401
+    access_token = create_access_token_for_user(user)
 
     return {
     "message": "Login successful",

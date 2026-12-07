@@ -16,9 +16,9 @@ import {
 } from "lucide-react";
 import {
   useAuth,
-  getAccountDeletionRequests,
   EVENT_DELETION_REQUESTS_CHANGED,
 } from "@/lib/auth";
+import { adminApi, ROLE_LABELS } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
 
 interface AdminSidebarProps {
@@ -35,8 +35,9 @@ export function AdminSidebar({ activeTab, setActiveTab }: AdminSidebarProps) {
 
   useEffect(() => {
     const syncCount = () => {
-      const reqs = getAccountDeletionRequests();
-      setPendingRequestsCount(reqs.filter((r) => r.status === "pending").length);
+      adminApi.listDeletionRequests().then(({ requests }) => {
+        setPendingRequestsCount(requests.filter((r) => r.status === "pending").length);
+      }).catch(() => {});
     };
     syncCount();
     window.addEventListener(EVENT_DELETION_REQUESTS_CHANGED, syncCount);
@@ -158,15 +159,15 @@ export function AdminSidebar({ activeTab, setActiveTab }: AdminSidebarProps) {
           }`}
         >
           <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-[#4a7ff7]/10 text-[#4a7ff7] dark:bg-[#4a7ff7]/20 dark:text-[#6ba1ff] font-bold text-xs uppercase group-hover:scale-105 transition shadow-2xs">
-            {((profile?.displayName || "System Administrator").trim().charAt(0) || "S").toUpperCase()}
+            {((profile?.displayName || ROLE_LABELS[profile.role]).trim().charAt(0) || "S").toUpperCase()}
           </div>
           {open && (
             <div className="overflow-hidden min-w-0 flex-1 text-left">
               <p className="text-xs font-bold text-slate-800 dark:text-zinc-100 truncate group-hover:text-[#4a7ff7] transition">
-                {profile?.displayName || "System Administrator"}
+                {profile?.displayName || ROLE_LABELS[profile.role]}
               </p>
               <p className="text-[10px] font-mono text-slate-400 dark:text-zinc-400 truncate">
-                @{profile?.username || "admin"}
+                @{profile.username} ? {ROLE_LABELS[profile.role]}
               </p>
             </div>
           )}

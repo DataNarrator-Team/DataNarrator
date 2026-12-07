@@ -11,6 +11,7 @@ interface NumericSummary {
 }
 
 interface CategorySummary {
+  value_counts?: Record<string, number>
   top_category?: string | null
   top_count?: number | null
   top_share?: number | null
@@ -42,6 +43,8 @@ interface GoalResult {
 interface Statistics {
   error?: string
   top_contributor?: { category: string; percentage: number }
+  data?: { category: string; percentage: number }[]
+  comparison?: Record<string, string | number>[]
   value_column?: string
   numerical_summary?: Record<string, NumericSummary>
   categorical_summary?: Record<string, CategorySummary>
@@ -75,8 +78,22 @@ function isCalculated(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value)
 }
 
-function formatNumber(value: number): string {
-  return value.toLocaleString("en-US", { maximumFractionDigits: 3 })
+export function displayDecimalPlaces(values: (number | null | undefined)[]): number {
+  const sorted = [...new Set(values.filter(isCalculated))].sort((a, b) => a - b)
+  let places = 2
+  for (let i = 1; i < sorted.length; i++) {
+    const gap = sorted[i] - sorted[i - 1]
+    places = Math.max(places, -Math.floor(Math.log10(gap) + 1e-10))
+  }
+  return Math.min(places, 20)
+}
+
+export function formatNumber(value: number, minimumPrecision = 2): string {
+  if (value === 0) return "0"
+  const magnitude = Math.abs(value)
+  if (magnitude > 0 && magnitude < 1e-18) return value.toExponential(1)
+  const places = magnitude > 0 && magnitude < 0.01 ? 1 - Math.floor(Math.log10(magnitude)) : 2
+  return value.toLocaleString("en-US", { maximumFractionDigits: Math.max(places, minimumPrecision) })
 }
 
 function addNumberCard(
@@ -84,16 +101,18 @@ function addNumberCard(
   label: string,
   value: number | null | undefined,
   badge: string,
-  isWarm = false
+  isWarm = false,
+  precision = 2
 ): void {
-  if (isCalculated(value)) cards.push({ label, value: formatNumber(value), badge, isWarm })
+  if (isCalculated(value)) cards.push({ label, value: formatNumber(value, precision), badge, isWarm })
 }
 
 function numericCards(columns: Record<string, NumericSummary>, includeDistribution: boolean): MetricCard[] {
   const cards: MetricCard[] = []
   for (const [column, stats] of Object.entries(columns)) {
-    addNumberCard(cards, column + " mean", stats.mean, "Average")
-    addNumberCard(cards, column + " median", stats.median, "Middle value")
+    const places = displayDecimalPlaces([stats.mean, stats.median])
+    addNumberCard(cards, column + " mean", stats.mean, "Average", false, places)
+    addNumberCard(cards, column + " median", stats.median, "Middle value", false, places)
     // A single observation has no sample standard deviation.
     if (isCalculated(stats.count) && stats.count > 1) {
       addNumberCard(cards, column + " standard deviation", stats.std, "Spread")
@@ -112,7 +131,14 @@ function categoryCards(columns: Record<string, CategorySummary>): MetricCard[] {
     if (typeof stats.top_category !== "string" || !isCalculated(stats.top_count) || stats.top_count <= 0) continue
     const count = formatNumber(stats.top_count) + (stats.top_count === 1 ? " row" : " rows")
     const share = isCalculated(stats.top_share) ? " \u00b7 " + formatNumber(stats.top_share) + "%" : ""
-    cards.push({ label: "Most frequent " + column, value: stats.top_category, badge: count + share })
+    const counts = Object.values(stats.value_counts ?? {})
+    const leaders = counts.filter((value) => value === stats.top_count).length
+    if (leaders > 1) {
+      cards.push({ label: column + " frequency", value: leaders === counts.length ? "All tied" : leaders + " tied for most",
+        badge: count + share + " each" })
+    } else {
+      cards.push({ label: "Most frequent " + column, value: stats.top_category, badge: count + share })
+    }
   }
   return cards
 }
@@ -130,12 +156,20 @@ function comparisonCards(stats: Statistics): MetricCard[] {
   const bottomValue = stats.bottom_group?.[aggregation]
   const topName = stats.top_group?.name
   const bottomName = stats.bottom_group?.name
+  const places = displayDecimalPlaces([topValue, bottomValue])
+  const groups = stats.comparison ?? []
+  const highest = groups.filter((row) => row[aggregation] === topValue).length
+  const lowest = groups.filter((row) => row[aggregation] === bottomValue).length
+  if (topValue === bottomValue && isCalculated(topValue) && topName !== bottomName) {
+    return [{ label: "Equal " + aggregationLabel.toLowerCase() + " by " + groupName,
+      value: formatNumber(topValue, places), badge: badge + " · all groups" }]
+  }
 
   if (typeof topName === "string" && isCalculated(topValue)) {
-    cards.push({ label: "Highest " + groupName, value: topName + " (" + formatNumber(topValue) + ")", badge, isWarm: true })
+    cards.push({ label: "Highest " + groupName, value: (highest > 1 ? highest + " tied" : topName) + " (" + formatNumber(topValue, places) + ")", badge, isWarm: true })
   }
   if (typeof bottomName === "string" && bottomName !== topName && isCalculated(bottomValue)) {
-    cards.push({ label: "Lowest " + groupName, value: bottomName + " (" + formatNumber(bottomValue) + ")", badge })
+    cards.push({ label: "Lowest " + groupName, value: (lowest > 1 ? lowest + " tied" : bottomName) + " (" + formatNumber(bottomValue, places) + ")", badge })
     if (isCalculated(topValue)) {
       const percent = isCalculated(stats.gap_percent) ? formatNumber(stats.gap_percent) + "%" : "Top to bottom"
       addNumberCard(cards, measure + " difference by " + groupName, stats.gap_value, percent)
@@ -147,7 +181,10 @@ function comparisonCards(stats: Statistics): MetricCard[] {
 function trendCards(stats: Statistics): MetricCard[] {
   const cards: MetricCard[] = []
   const trend = stats.temporal_trend
-  const measure = stats.measure_column
+  const column = stats.measure_column
+  const aggregation = stats.aggregation_label
+  const measure = column && aggregation && !column.replaceAll("_", " ").toLowerCase().startsWith(aggregation.toLowerCase() + " ")
+    ? aggregation + " " + column : column
   if (!measure) return cards
   const interval = stats.time_interval ? stats.time_interval[0].toUpperCase() + stats.time_interval.slice(1) + " " : ""
 
@@ -159,12 +196,13 @@ function trendCards(stats: Statistics): MetricCard[] {
   }
 
   const change = isCalculated(trend.pct_change) ? formatNumber(trend.pct_change) + "%" : "Start to finish"
-  addNumberCard(cards, interval + measure + " overall change", trend.net_change, change)
+  const places = displayDecimalPlaces([trend.peak_val, trend.min_val])
+  addNumberCard(cards, interval + measure + " first-to-last change", trend.net_change, change)
   if (trend.peak_period) {
-    addNumberCard(cards, "Peak " + interval.toLowerCase() + measure, trend.peak_val, trend.peak_period.replace(/ 00:00:00$/, ""), true)
+    addNumberCard(cards, "Peak " + interval.toLowerCase() + measure, trend.peak_val, trend.peak_period.replace(/ 00:00:00$/, ""), true, places)
   }
   if (trend.min_period && trend.min_period !== trend.peak_period) {
-    addNumberCard(cards, "Lowest " + interval.toLowerCase() + measure, trend.min_val, trend.min_period.replace(/ 00:00:00$/, ""))
+    addNumberCard(cards, "Lowest " + interval.toLowerCase() + measure, trend.min_val, trend.min_period.replace(/ 00:00:00$/, ""), false, places)
   }
   return cards
 }
@@ -205,9 +243,14 @@ export function buildDynamicKpis(response: AnalysisResponse): MetricCard[] {
     case "proportion": {
       const largest = stats.top_contributor
       if (!largest || !isCalculated(largest.percentage)) return []
+      const ties = stats.data?.filter((row) => row.percentage === largest.percentage).length ?? 0
+      if (ties > 1) {
+        return [{ label: "Share of " + (stats.value_column ?? "total"), value: formatNumber(largest.percentage) + "% each",
+          badge: ties === stats.data?.length ? "All tied" : ties + " tied for largest" }]
+      }
       return [{
         label: `Largest share of ${stats.value_column ?? "total"}`,
-        value: `${largest.percentage.toLocaleString("en-US", { maximumFractionDigits: 2 })}%`,
+        value: `${formatNumber(largest.percentage)}%`,
         badge: largest.category,
         isWarm: true,
       }]

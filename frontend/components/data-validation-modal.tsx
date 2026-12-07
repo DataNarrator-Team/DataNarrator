@@ -39,11 +39,18 @@ import {
 // ==========================================
 
 export interface MissingValueItem {
+  backendKey?: string
   columnName: string
   count: number
   dataType?: "text" | "numeric" | "date" | "identifier"
   defaultFill?: string
   percentage?: number
+  hasCurrencyOrUnits?: boolean
+  canConvertCurrency?: boolean
+  isBoolean?: boolean
+  meanRequiresConversion?: boolean
+  modeAvailable?: boolean
+  modeNumericConversions?: string[]
   isExceededLimit?: boolean
   limitThreshold?: number
 }
@@ -89,6 +96,7 @@ export interface ValidationReport {
   datasetRevision?: string
   originalIssuePercentages?: Record<string, number>
   formatIssueRows?: Record<string, Record<number, "invalid" | "ambiguous" | "inconsistent">>
+  dateMissingRows?: Record<string, number[]>
   previewRows?: any[]
   previewColumns?: string[]
   booleanColumns?: string[]
@@ -176,7 +184,7 @@ export const PRESETS_BY_TYPE: Record<"text" | "numeric" | "date" | "identifier",
   ],
   numeric: [
     { value: "mean", label: "mean", tooltip: "Impute missing values with Mean (Average of numeric values in this column)" },
-    { value: "median", label: "median", tooltip: "Fill missing values with the median of this column" },
+    { value: "mode", label: "mode", tooltip: "Fill missing values with the most frequent valid number" },
     { value: "NaN", label: "NaN", tooltip: "Not a Number (standard numeric missing value)" },
     { value: "null", label: "null", tooltip: "Standard null internal marker" },
     { value: "None", label: "None", tooltip: "General None marker" },
@@ -205,20 +213,134 @@ export function getDefaultFillForType(
   return PRESETS_BY_TYPE.date.find((preset) => preset.value.toLowerCase() === recommended)?.value ?? "mode"
 }
 
-export function getMissingStats(item: MissingValueItem, totalRows: number = 350, threshold: number = 20) {
+/** Returns the default choice for one column. Mean is never the default while currencies or units remain. */
+export function getDefaultFillForColumn(item: MissingValueItem): string {
+  const type = getColumnType(item)
+  if (type === "numeric" && (item.hasCurrencyOrUnits || item.meanRequiresConversion)) return "NaN"
+  const fill = getDefaultFillForType(type, item.defaultFill)
+  return fill === "mode" && item.modeAvailable === false ? "" : fill
+}
+
+function canUseMode(item: MissingValueItem, formats: string[]): boolean {
+  return item.modeAvailable !== false ||
+    formats.some((format) => item.modeNumericConversions?.includes(format))
+}
+
+/** Returns the preset buttons for one column. Mean is hidden when the values cannot be converted safely. */
+export function getPresetsForColumn(item: MissingValueItem): PresetOption[] {
+  const presets = PRESETS_BY_TYPE[getColumnType(item)]
+  if (item.hasCurrencyOrUnits && !item.canConvertCurrency) {
+    return presets.filter((preset) => preset.value !== "mean")
+  }
+  return presets
+}
+
+function meanNeedsFormat(item: MissingValueItem, formats: string[]): boolean {
+  if (item.hasCurrencyOrUnits) return !item.canConvertCurrency || !formats.includes("clean_currency")
+  return Boolean(item.meanRequiresConversion && !formats.some(isConversionOption))
+}
+
+const PLAIN_NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/
+
+function customFillProblem(item: MissingValueItem, value: string, wholeNumber: boolean): string | undefined {
+  if (!value) return
+  const type = getColumnType(item)
+  const lower = value.toLowerCase()
+  if (/^(?:null|none|na|n\/a|nan|nat|-|--|unknown|error|leave_missing)$/.test(lower)) {
+    return "choose a missing-value preset to keep the cell missing."
+  }
+  if (type === "numeric" && (!PLAIN_NUMBER.test(value) || !Number.isFinite(Number(value)))) {
+    return "enter a finite number, such as 25 or 12.5."
+  }
+  if (type === "numeric" && wholeNumber && !Number.isInteger(Number(value))) {
+    return "enter a whole number."
+  }
+  if (type === "date") {
+    const parsed = new Date(value + "T00:00:00Z")
+    const year = Number(value.slice(0, 4))
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || year < 1900 || year > 2100 || !Number.isFinite(parsed.getTime()) ||
+        parsed.toISOString().slice(0, 10) !== value) return "enter a valid date from 1900 to 2100 in YYYY-MM-DD format."
+  }
+  if (item.isBoolean && !/^(?:true|false|yes|no|0|1)$/.test(lower)) {
+    return "enter True or False."
+  }
+  if (/^(?:#value!|#ref!|#num!|#n\/a|\?\?\??|null!|#div\/0!|#name\?)$/.test(lower)) {
+    return "enter a value without an error marker."
+  }
+  if (type === "identifier") {
+    const phone = /phone|mobile|telephone|tel|cell_phone|contact_no|contact_number|fax/.test(
+      item.columnName.toLowerCase().replace(/[\s-]+/g, "_")
+    )
+    if (!/[\p{L}\p{N}]/u.test(value) || /[\r\n]/.test(value) || value.length > 120 ||
+        value.split(/\s+/).length > 5 || (phone && (/[a-z\u0600-\u06ff]/i.test(value) || value.replace(/\D/g, "").length < 3))) {
+      return "enter a valid identifier."
+    }
+  }
+}
+
+/**
+ * Lists the selections that the server would reject, so the user can fix them
+ * before pressing Apply. Messages only mention options that are visible on screen.
+ */
+export function findCleaningSelectionProblems(
+  missingValues: MissingValueItem[],
+  missingFillValues: Record<string, string>,
+  customModeCols: Record<string, boolean>,
+  selectedFormats: Record<string, string[]>,
+  formatErrors: FormatErrorItem[] = [],
+): string[] {
+  const problems: string[] = []
+  for (const [column, formats] of Object.entries(selectedFormats)) {
+    const item = formatErrors.find((error) => error.columnName === column)
+    if (formats.length && (!item || formats.some((id) => !resolveFormatOptionsForColumn(item).some((option) => option.id === id)))) {
+      problems.push(`${column}: deselect the unavailable format or reopen the Cleaning Studio.`)
+    }
+  }
+  missingValues.forEach((item) => {
+    const column = item.columnName
+    const value = (missingFillValues[column] ?? getDefaultFillForColumn(item)).trim()
+    if (value === "__EXCLUDE__") return
+
+    // A custom value for a numeric column must be a plain number
+    if (customModeCols[column]) {
+      const wholeNumber = Boolean(selectedFormats[column]?.includes("integer"))
+      const problem = customFillProblem(item, value, wholeNumber)
+      if (problem) problems.push(`${column}: ${problem}`)
+      return
+    }
+
+    // Mean needs the currency to be removed first
+    const formats = selectedFormats[column] || []
+    if (value === "mode" && !canUseMode(item, formats)) {
+      problems.push(`${column}: Mode needs at least one valid value. Deselect it to skip replacement.`)
+    }
+    if (value === "mean" && meanNeedsFormat(item, formats)) {
+      problems.push(
+        item.canConvertCurrency
+          ? `${column}: mean needs "Clean Currency & Separators" in the Wrong Format Errors tab. Select it, or choose NaN to keep these cells missing.`
+          : item.hasCurrencyOrUnits
+            ? `${column}: currencies or units cannot be safely combined. Choose NaN to keep these cells missing.`
+            : `${column}: select a numeric conversion or choose NaN to keep these cells missing.`,
+      )
+    }
+  })
+  return problems
+}
+
+export function getMissingStats(item: MissingValueItem, totalRows: number = 350, threshold: number = 20, originalIssuePercentage?: number) {
   const percentage =
     item.percentage !== undefined
       ? item.percentage
       : totalRows > 0
       ? Math.round((item.count / totalRows) * 100)
       : 0
-  const isExceeded = totalRows > 0
-    ? item.count * 100 > totalRows * threshold
-    : percentage > threshold
+  const issuePercentage = originalIssuePercentage ?? (totalRows > 0 ? item.count * 100 / totalRows : percentage)
+  const isExceeded = issuePercentage > threshold
 
   return {
     threshold,
     percentage,
+    issuePercentage,
     isExceeded,
   }
 }
@@ -577,7 +699,7 @@ export function DataValidationModal({
                     {/* Columns List */}
                     <div className="space-y-1.5">
                       {report?.missingValues?.map((m) => {
-                        const stats = getMissingStats(m, rowCount, missingThreshold)
+                        const stats = getMissingStats(m, rowCount, missingThreshold, report.originalIssuePercentages?.[m.columnName])
 
                         return (
                           <div
@@ -590,7 +712,7 @@ export function DataValidationModal({
                               {stats.isExceeded && (
                                 <span className="inline-flex items-center gap-1 rounded bg-rose-100 dark:bg-rose-950/80 px-1.5 py-0.5 text-[9px] font-bold text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-800">
                                   <AlertTriangle className="size-2.5 text-rose-600" />
-                                  Exceeds {missingThreshold}% Limit ({stats.percentage}%)
+                                  Exceeds {missingThreshold}% Limit ({Number(stats.issuePercentage.toFixed(4))}%)
                                 </span>
                               )}
                             </div>
@@ -640,6 +762,9 @@ export function DataValidationModal({
                           <div className="flex items-center gap-2">
                             <span className="size-2 rounded-full bg-[#4a7ff7]" />
                             <span className="min-w-0 wrap-anywhere font-mono font-bold text-slate-900 dark:text-zinc-100">{f.columnName}</span>
+                            {(report.originalIssuePercentages?.[f.columnName] ?? 0) > missingThreshold && (
+                              <span className="font-bold text-rose-700 dark:text-rose-300">Exceeds {missingThreshold}% threshold</span>
+                            )}
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="text-[11px] font-bold text-blue-700 dark:text-sky-400">
@@ -843,7 +968,7 @@ export function DataValidationModal({
 // 3. Data Cleaning Studio Modal
 // ==========================================
 
-const cleaningTabs = ["missing", "format", "duplicates"] as const
+const cleaningTabs = ["duplicates", "format", "missing"] as const
 type CleaningTab = (typeof cleaningTabs)[number]
 
 export function DataCleaningModal({
@@ -871,7 +996,7 @@ export function DataCleaningModal({
   const [duplicateRowsAction, setDuplicateRowsAction] = useState<"remove_duplicates" | "keep_all">("remove_duplicates")
   const [missingThreshold, setMissingThreshold] = useState<number>(20)
   const [customModeCols, setCustomModeCols] = useState<Record<string, boolean>>({})
-  const [activeTab, setActiveTab] = useState<CleaningTab>("missing")
+  const [activeTab, setActiveTab] = useState<CleaningTab>("duplicates")
   const [reviewedTabs, setReviewedTabs] = useState<CleaningTab[]>([])
   const initialized = useRef(false)
 
@@ -913,7 +1038,7 @@ export function DataCleaningModal({
     report.missingValues?.forEach((item) => {
       initialFills[item.columnName] = report.cleaningSummary?.excludedColumns?.includes(item.columnName)
         ? "__EXCLUDE__"
-        : getDefaultFillForType(getColumnType(item), item.defaultFill)
+        : getDefaultFillForColumn(item)
     })
     setMissingFillValues(initialFills)
     setCustomModeCols({})
@@ -929,7 +1054,16 @@ export function DataCleaningModal({
       }
     })
     // Preserve explicit deselections when the studio is reopened for this dataset.
-    setSelectedFormats((previous) => ({ ...initialFormats, ...previous }))
+    setSelectedFormats((previous) => {
+      const selections = { ...initialFormats }
+      for (const item of report.formatErrors || []) {
+        const prior = previous[item.columnName]
+        if (!prior) continue
+        const options = resolveFormatOptionsForColumn(item)
+        selections[item.columnName] = prior.filter((id) => options.some((option) => option.id === id))
+      }
+      return selections
+    })
 
     const defaultRemovals = report.cleaningSummary ? [] : report.duplicateRows?.map((row) => row.rowIndex) ?? []
     setRemovedDuplicateRowIndices(defaultRemovals)
@@ -958,7 +1092,7 @@ export function DataCleaningModal({
   )
 
   const missingConfiguredCount = (report?.missingValues || []).filter((item) => {
-    const currentVal = missingFillValues[item.columnName] ?? getDefaultFillForType(getColumnType(item), item.defaultFill)
+    const currentVal = missingFillValues[item.columnName] ?? getDefaultFillForColumn(item)
     return currentVal !== undefined && currentVal !== ""
   }).length
 
@@ -969,27 +1103,10 @@ export function DataCleaningModal({
 
   const duplicatesToRemoveCount = removedDuplicateRowIndices.length
 
-  const handleApplyAllFills = (fillVal: string) => {
-    const updated = { ...missingFillValues }
-    report?.missingValues?.forEach((item) => {
-      const type = getColumnType(item)
-      if (fillVal === "__SMART_AUTO__") {
-        updated[item.columnName] = getDefaultFillForType(type)
-      } else {
-        if (type === "text" && (fillVal === "NaN" || fillVal === "NaT")) {
-          updated[item.columnName] = "null"
-        } else if (type === "numeric" && fillVal === "NaT") {
-          updated[item.columnName] = "NaN"
-        } else if (type === "date" && fillVal === "NaN") {
-          updated[item.columnName] = "NaT"
-        } else {
-          updated[item.columnName] = fillVal
-        }
-      }
-    })
-    setMissingFillValues(updated)
-    setCustomModeCols({})
-  }
+  // Selections the server would reject; Apply stays disabled until they are fixed
+  const selectionProblems = findCleaningSelectionProblems(
+    report?.missingValues || [], missingFillValues, customModeCols, selectedFormats, report?.formatErrors || [],
+  )
 
   const handleToggleFormat = (columnName: string, formatId: string) => {
     setSelectedFormats((prev) => {
@@ -1005,7 +1122,7 @@ export function DataCleaningModal({
   }
 
   const handleApplyClean = () => {
-    if (!canApply || isApplying) return
+    if (!canApply || isApplying || selectionProblems.length > 0) return
     const normalizedFills: Record<string, string> = {}
     const excludedCols: string[] = []
     Object.entries(missingFillValues).forEach(([col, val]) => {
@@ -1013,8 +1130,7 @@ export function DataCleaningModal({
         excludedCols.push(col)
       } else {
         const value = val.trim()
-        const missingPreset = !customModeCols[col] && ["null", "none", "n/a", "nan", "nat"].includes(value.toLowerCase())
-        normalizedFills[col] = missingPreset || !value ? "leave_missing" : value
+        normalizedFills[col] = value || "leave_missing"
       }
     })
     const decisions: CleaningDecisions = {
@@ -1069,7 +1185,7 @@ export function DataCleaningModal({
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                  Review proposed normalization, format conversions, and duplicate resolution before applying.
+                  Review duplicate rows, fix formats, then choose how to handle missing values.
                 </p>
               </div>
             </div>
@@ -1116,26 +1232,26 @@ export function DataCleaningModal({
             <div className="flex items-center gap-2 sm:gap-4 overflow-x-auto -mb-px">
               <button
                 type="button"
-                onClick={() => reviewTab("missing")}
+                onClick={() => reviewTab("duplicates")}
                 className={`inline-flex items-center gap-2 py-3 px-1 border-b-2 font-medium text-xs sm:text-sm cursor-pointer transition-colors whitespace-nowrap ${
-                  activeTab === "missing"
+                  activeTab === "duplicates"
                     ? "border-[#4a7ff7] text-[#4a7ff7] dark:text-[#60a5fa] font-bold"
                     : "border-transparent text-slate-500 hover:text-slate-700 dark:text-zinc-400 dark:hover:text-zinc-200"
                 }`}
               >
-                <FileSpreadsheet className={`size-4 ${activeTab === "missing" ? "text-[#4a7ff7]" : "text-slate-400"}`} />
-                <span>Missing Values</span>
-                {reviewedTabs.includes("missing") && <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-label="Reviewed" />}
+                <Copy className={`size-4 ${activeTab === "duplicates" ? "text-[#4a7ff7]" : "text-slate-400"}`} />
+                <span>Duplicate Rows</span>
+                {reviewedTabs.includes("duplicates") && <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-label="Reviewed" />}
                 <span
                   className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
-                    activeTab === "missing"
+                    activeTab === "duplicates"
                       ? "bg-blue-100 text-[#1d4ed8] dark:bg-blue-900/50 dark:text-blue-300"
-                      : missingCount > 0
-                      ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                      : duplicateCount > 0
+                      ? "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
                       : "bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400"
                   }`}
                 >
-                  {missingCount}
+                  {duplicateCount}
                 </span>
               </button>
 
@@ -1166,26 +1282,26 @@ export function DataCleaningModal({
 
               <button
                 type="button"
-                onClick={() => reviewTab("duplicates")}
+                onClick={() => reviewTab("missing")}
                 className={`inline-flex items-center gap-2 py-3 px-1 border-b-2 font-medium text-xs sm:text-sm cursor-pointer transition-colors whitespace-nowrap ${
-                  activeTab === "duplicates"
+                  activeTab === "missing"
                     ? "border-[#4a7ff7] text-[#4a7ff7] dark:text-[#60a5fa] font-bold"
                     : "border-transparent text-slate-500 hover:text-slate-700 dark:text-zinc-400 dark:hover:text-zinc-200"
                 }`}
               >
-                <Copy className={`size-4 ${activeTab === "duplicates" ? "text-[#4a7ff7]" : "text-slate-400"}`} />
-                <span>Duplicate Rows</span>
-                {reviewedTabs.includes("duplicates") && <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-label="Reviewed" />}
+                <FileSpreadsheet className={`size-4 ${activeTab === "missing" ? "text-[#4a7ff7]" : "text-slate-400"}`} />
+                <span>Missing Values</span>
+                {reviewedTabs.includes("missing") && <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-label="Reviewed" />}
                 <span
                   className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
-                    activeTab === "duplicates"
+                    activeTab === "missing"
                       ? "bg-blue-100 text-[#1d4ed8] dark:bg-blue-900/50 dark:text-blue-300"
-                      : duplicateCount > 0
-                      ? "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
+                      : missingCount > 0
+                      ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
                       : "bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400"
                   }`}
                 >
-                  {duplicateCount}
+                  {missingCount}
                 </span>
               </button>
             </div>
@@ -1215,9 +1331,9 @@ export function DataCleaningModal({
                     <div className="space-y-2.5">
                       {report?.missingValues?.map((item) => {
                         const colType = getColumnType(item)
-                        const presets = PRESETS_BY_TYPE[colType]
-                        const stats = getMissingStats(item, rowCount, missingThreshold)
-                        const defaultFill = getDefaultFillForType(colType, item.defaultFill)
+                        const presets = getPresetsForColumn(item)
+                        const stats = getMissingStats(item, rowCount, missingThreshold, report.originalIssuePercentages?.[item.columnName])
+                        const defaultFill = getDefaultFillForColumn(item)
                         const currentVal = missingFillValues[item.columnName] ?? defaultFill
                         const isExcluded = currentVal === "__EXCLUDE__"
 
@@ -1276,17 +1392,24 @@ export function DataCleaningModal({
                             <div className="flex flex-wrap items-center gap-1.5 pt-1">
                               <span className="text-[10px] uppercase font-bold text-slate-500 dark:text-zinc-400 mr-1">Normalize To:</span>
                               {presets.map((preset) => {
+                                const needsCurrencyCorrection = preset.value === "mean" &&
+                                  meanNeedsFormat(item, selectedFormats[item.columnName] || [])
+                                const modeUnavailable = preset.value === "mode" &&
+                                  !canUseMode(item, selectedFormats[item.columnName] || [])
                                 const isPresetMatch = preset.value.toLowerCase() === (currentVal || "").toLowerCase()
                                 const isSelected = !isExcluded && !customModeCols[item.columnName] && isPresetMatch
                                 return (
                                   <button
                                     key={preset.value}
                                     type="button"
+                                    disabled={needsCurrencyCorrection || (modeUnavailable && !isSelected)}
+                                    aria-pressed={isSelected}
+                                    title={modeUnavailable ? "No valid values are available for Mode" : preset.tooltip}
                                     onClick={() => {
                                       setCustomModeCols((prev) => ({ ...prev, [item.columnName]: false }))
-                                      setMissingFillValues((prev) => ({ ...prev, [item.columnName]: preset.value }))
+                                      setMissingFillValues((prev) => ({ ...prev, [item.columnName]: isSelected ? "" : preset.value }))
                                     }}
-                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-mono text-xs font-semibold cursor-pointer transition-all ${
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-mono text-xs font-semibold cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                                       isSelected
                                         ? "bg-[#4a7ff7] text-white shadow-xs"
                                         : "border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-700"
@@ -1386,6 +1509,20 @@ export function DataCleaningModal({
                                 })()
                               )}
                             </div>
+
+                            {/* Explain why Mean is limited for columns that still contain currencies or units */}
+                            {item.hasCurrencyOrUnits && colType === "numeric" && !isExcluded && (
+                              <p className="mt-2 text-[11px] leading-relaxed text-slate-600 dark:text-zinc-300">
+                                {item.canConvertCurrency
+                                  ? "These values include a currency label. To use mean, also select “Clean Currency & Separators” in the Wrong Format Errors tab. Otherwise choose NaN to keep these cells missing."
+                                  : "These values contain currencies or units that cannot be safely combined. Mean is unavailable. Choose NaN, null or None to keep these cells missing."}
+                              </p>
+                            )}
+                            {item.meanRequiresConversion && !item.hasCurrencyOrUnits && !isExcluded && (
+                              <p className="mt-2 text-[11px] text-slate-600 dark:text-zinc-300">
+                                Mean needs usable numbers. Select an available numeric conversion or keep the cells missing.
+                              </p>
+                            )}
                           </div>
                         )
                       })}
@@ -1419,9 +1556,6 @@ export function DataCleaningModal({
                           <h4 className="text-xs font-bold uppercase tracking-wider text-blue-900 dark:text-sky-300">
                             Format Standardization &amp; Conversion Preview
                           </h4>
-                          <p className="text-[11px] text-blue-800 dark:text-zinc-300 font-medium">
-                            Choose desired target format. Review conversion previews before confirming.
-                          </p>
                         </div>
                       </div>
                     </div>
@@ -1440,6 +1574,9 @@ export function DataCleaningModal({
                               <div className="flex items-center gap-2">
                                 <span className="size-2 rounded-full bg-[#4a7ff7]" />
                                 <span className="min-w-0 wrap-anywhere font-mono font-bold text-slate-900 dark:text-zinc-100">{item.columnName}</span>
+                                {(report.originalIssuePercentages?.[item.columnName] ?? 0) > missingThreshold && (
+                                  <span className="font-bold text-rose-700 dark:text-rose-300">Exceeds {missingThreshold}% threshold</span>
+                                )}
                               </div>
 
                               <button
@@ -1534,7 +1671,7 @@ export function DataCleaningModal({
                                 )
                               })}
                             </div>
-                            {activeSelections.length === 0 && (
+                            {item.columnType !== "Date" && activeSelections.length === 0 && (
                               <p role="status" className="text-[11px] text-amber-800 dark:text-amber-300">
                                 No format selected. Original values will remain unchanged.
                               </p>
@@ -1726,6 +1863,18 @@ export function DataCleaningModal({
               </span>
             </div>
 
+            {/* Selections that must be changed before Apply */}
+            {selectionProblems.length > 0 && (
+              <ul className="space-y-1 rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-[11px] text-rose-800 dark:text-rose-300">
+                {selectionProblems.map((problem) => (
+                  <li key={problem} className="flex items-start gap-1.5">
+                    <AlertCircle className="size-3.5 shrink-0 mt-px" />
+                    <span>{problem}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
             {/* Existing Action Buttons */}
             <div className="flex items-center justify-between pt-1">
               <button
@@ -1740,7 +1889,7 @@ export function DataCleaningModal({
 
               {(nextTab || isLastTab) && <button
                 type="button"
-                disabled={isApplying || (!nextTab && !canApply)}
+                disabled={isApplying || (!nextTab && (!canApply || selectionProblems.length > 0))}
                 onClick={nextTab ? () => reviewTab(nextTab) : handleApplyClean}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#4a7ff7] hover:bg-[#3870ec] px-5 py-2 text-xs font-semibold text-white shadow-sm cursor-pointer transition-all active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
               >

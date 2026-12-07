@@ -11,10 +11,14 @@ from flask_jwt_extended import JWTManager, create_access_token
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from routes import dataset_routes
+from services.analysis_service import execute_distribution_analysis, prepare_analysis_data, validate_analysis_type
+from services.explanation_validation import _interpretation_supported
+from services.visualization_service import execute_box_plot
 from services.ai_service import (
     determine_compatible_analysis_options,
     generate_ai_quick_examples,
     generate_fallback_quick_examples,
+    get_analysis_context,
     validate_ai_quick_examples,
     validate_selected_goals,
     build_analysis_recommendation_prompt,
@@ -27,6 +31,49 @@ from services.ai_service import (
 
 
 class TestAiRecommendation(unittest.TestCase):
+    def test_distribution_uses_numeric_roles_and_matching_box_plot_outliers(self):
+        frame = pd.DataFrame({
+            "Price": [0.25, 9.5, 9.75, 10.25, 10.5, 18.75],
+            "Quantity": [0, 1, 0, 1, 0, 1],
+            "Number of Orders": [0, 8, 9, 10, 11, 30],
+            "Number of Items": ["0", "1", "0", "1", "0", "1"],
+            "Order ID": [101, 102, 103, 104, 105, 106],
+            "Phone Number": list(range(5550101000, 5550101006)),
+            "Is Active": [0, 1, 0, 1, 0, 1],
+            "Is Paid": [True, False, True, False, True, False],
+        })
+        numeric = ["Price", "Quantity", "Number of Orders", "Number of Items"]
+        roles = get_analysis_context("", list(frame), dataframe=frame)["column_types"]
+        for column in frame:
+            with self.subTest(column=column):
+                expected = column in numeric
+                self.assertEqual(roles[column] == "numeric", expected)
+                self.assertEqual("desc_numeric" in determine_compatible_analysis_options(frame, [column])["compatible_ids"], expected)
+                self.assertEqual(validate_analysis_type(frame, [column], "distribution")["is_valid"], expected)
+                if expected:
+                    goals = generate_fallback_quick_examples(dataframe=frame[[column]])
+                    self.assertTrue(goals)
+                    self.assertEqual(goals[0]["columns"], [column])
+
+        for column, outliers in (("Price", [0.25, 18.75]), ("Number of Orders", [0, 30])):
+            with self.subTest(box_plot=column):
+                result = execute_distribution_analysis(frame, [column])
+                chart, error = execute_box_plot(prepare_analysis_data(frame, [column]), [column])
+                self.assertIsNone(error)
+                self.assertEqual(chart["boxes"][0]["outliers"], outliers)
+                self.assertEqual(result["metrics"][column]["outlier_count"], len(outliers))
+
+    def test_correlation_interpretation_allows_association_and_rejects_causes(self):
+        facts = [{"kind": "correlation", "direction": "positive", "strength": "strong",
+                  "metrics": {"correlation": 0.9}}]
+        self.assertTrue(_interpretation_supported(
+            "Price and Weight have a strong positive relationship. Higher values tend to occur together.", facts
+        ))
+        for claim in ("Higher Price causes Weight to rise.", "Higher Price results in higher Weight.",
+                      "Higher Price makes Weight increase.", "Price directly influences Weight."):
+            with self.subTest(claim=claim):
+                self.assertFalse(_interpretation_supported(claim, facts))
+
     def setUp(self):
         self.df = pd.DataFrame({
             "Order_Date": pd.to_datetime(["2024-01-01", "2024-02-01", "2024-03-01", "2024-04-01"]),

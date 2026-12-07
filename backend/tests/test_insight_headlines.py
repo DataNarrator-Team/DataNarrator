@@ -103,7 +103,7 @@ def run_tests():
     for i in det_trend["insights"]:
         print(f"[{i['stage_label']}] {i['title']}")
         assert "?" not in i["title"]
-    assert det_trend["insights"][0]["stage_label"] == "INCREASING TREND"
+    assert det_trend["insights"][0]["stage_label"] == "NET CHANGE"
 
     print("\n=== 5. Testing Relationship Analysis ===")
     res_rel = {

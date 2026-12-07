@@ -1,4 +1,4 @@
-from flask import Blueprint, current_app, request, jsonify
+from flask import Blueprint, current_app, request, jsonify, send_file
 from flask_jwt_extended import jwt_required, get_jwt_identity
 import os
 import sys
@@ -7,6 +7,8 @@ import time
 from hashlib import sha256
 from collections import OrderedDict
 from threading import Lock
+from datetime import date
+from pathlib import Path
 
 from models.dataset import Dataset
 from models.project import Project
@@ -32,6 +34,10 @@ from services.dataset_service import (
     detect_invalid_dates,
     apply_date_corrections,
     standardize_date_formats,
+    allowed_date_output_formats,
+    DATE_OUTPUT_PATTERNS,
+    standardize_boolean_formats,
+    column_missing_mask,
     standardize_numeric_formats,
     CleaningValidationError,
     standardize_identifier_formats,
@@ -42,9 +48,11 @@ from services.dataset_service import (
     apply_missing_value_strategies,
     has_labelled_measurements,
     can_remove_currency,
+    find_word_number_samples,
     save_uploaded_file,
     get_dataset_for_user,
     read_saved_dataset,
+    remove_dataset_file,
     save_cleaned_dataset,
     validate_selected_columns
 )
@@ -95,6 +103,7 @@ def remove_replaced_dataset(file_path):
     saved_reference = db.exists().where(Project.dataset_path == file_path)
     if db.session.query(saved_reference).scalar() is not True:
         os.remove(file_path)
+        Path(f"{file_path}.exclusions.json").unlink(missing_ok=True)
 
 
 def inspection_analysis_roles(report):
@@ -116,6 +125,7 @@ def validate_columns_from_inspection(report, selected_columns):
         column for column in selected_columns
         if not isinstance(column, str)
         or column not in report["column_names"] or column in report["analysis_blocked_columns"]
+        or column in report.get("excluded_columns", ())
     ]
     return {"is_valid": not invalid, "invalid_columns": invalid}
 
@@ -171,12 +181,30 @@ def inspect_dataset_dataframe(dataframe, timing_details=None):
 
     column_names = get_column_names(dataframe)
 
-    missing_values_result = detect_missing_values(dataframe)
+    inferred_types = infer_dataset_column_types(dataframe)
+    missing_values_result = detect_missing_values(dataframe, inferred_types)
     missing_values = missing_values_result["total"]
     missing_values_by_column = missing_values_result["columns"]
     missing_percentage_result = calculate_missing_percentage(dataframe, missing_values_result)
-    inferred_types = infer_dataset_column_types(dataframe)
     invalid_formats = detect_invalid_column_formats(dataframe, inferred_types=inferred_types)
+    date_options = {}
+    date_missing_rows = {}
+    issue_percentages = {}
+    for position, column in enumerate(dataframe.columns):
+        key = f"{column} (column {position + 1})"
+        format_rows = invalid_formats["issue_rows"].get(key, {})
+        affected = missing_values_by_column.get(key, 0) + len(format_rows)
+        # Format detection skips missing markers. Invalid dates can also be counted as missing.
+        if inferred_types[key] == "datetime":
+            values = dataframe.iloc[:, position]
+            if key in missing_values_by_column:
+                values = values.reset_index(drop=True)
+                invalid_dates = column_missing_mask(values, "datetime") & ~values.map(is_missing_value)
+                date_missing_rows[key] = [int(row) + 1 for row in values.index[invalid_dates]]
+                affected -= sum(row in format_rows for row in date_missing_rows[key])
+            if format_rows:
+                date_options[key] = allowed_date_output_formats(values, dataframe.attrs.get("excel_dates", False))
+        issue_percentages[key] = affected * 100 / len(dataframe)
 
     if missing_values > 0:
         validation_issues["missing_values"] = {
@@ -221,18 +249,19 @@ def inspect_dataset_dataframe(dataframe, timing_details=None):
         "missing_values": missing_values,
         "missing_values_by_column": missing_values_by_column,
         "missing_percentage": missing_percentage_result,
-        "issue_percentages": {
-            key: (missing_values_by_column.get(key, 0) + invalid_formats["columns"].get(key, 0)) * 100 / len(dataframe)
-            for key in inferred_types
-        },
+        "issue_percentages": issue_percentages,
         "invalid_formats": invalid_formats,
+        "date_output_formats": date_options,
+        "date_missing_rows": date_missing_rows,
         "validation_issues": validation_issues,
         "has_issues": bool(validation_issues or duplicate_rows_result["total"]),
         "analysis_blocked_columns": blocked_columns,
+        "excluded_columns": dataframe.attrs.get("excluded_columns", []),
         "safe_currency_columns": [
             column for position, column in enumerate(dataframe.columns)
             if column in blocked_columns and can_remove_currency(dataframe.iloc[:, position])
         ],
+        "word_number_columns": find_word_number_samples(dataframe, inferred_types),
         "duplicate_analysis": duplicate_analysis,
         "duplicate_rows": duplicate_rows_result,
         "data_types": data_types,
@@ -880,6 +909,17 @@ def get_dataset_columns(dataset_id):
     }, 200
 
 # عرض بيانات Dataset المحفوظة للمراجعة
+@dataset_bp.post("/dataset/<int:dataset_id>/download")
+@jwt_required()
+def download_saved_dataset(dataset_id):
+    dataset = get_dataset_for_user(dataset_id, int(get_jwt_identity()))
+    if not dataset or not os.path.isfile(dataset.file_path):
+        return {"error": "Saved dataset not found."}, 404
+    name = os.path.splitext(os.path.basename(dataset.file_name))[0]
+    extension = os.path.splitext(dataset.file_path)[1]
+    return send_file(dataset.file_path, as_attachment=True, download_name=f"{name}-cleaned{extension}")
+
+
 @dataset_bp.route(
     "/dataset/<int:dataset_id>/preview",
     methods=["GET"]
@@ -933,6 +973,11 @@ def preview_dataset(dataset_id):
     # تحويل القيم المفقودة إلى None لتكون صالحة في JSON
     t_dict_start = time.perf_counter()
     dataframe = dataframe.astype(object)
+    for position, target in dataframe.attrs.get("date_display_formats", {}).items():
+        dataframe.isetitem(position - 1, dataframe.iloc[:, position - 1].map(
+            lambda value: value.strftime(DATE_OUTPUT_PATTERNS[target])
+            if isinstance(value, date) and not is_missing_value(value) else value
+        ))
     dataframe = dataframe.mask(dataframe == float("inf"), "inf").mask(dataframe == -float("inf"), "-inf")
     dataframe = dataframe.where(
         dataframe.notna(),
@@ -1003,11 +1048,17 @@ def recommend_dataset_columns(dataset_id):
         context
     )
 
-    # Get and validate AI recommendation
-    recommendation = get_validated_ai_column_recommendation(
-        prompt,
-        context["columns"]
-    )
+    # Get and validate AI recommendation (return a clear error instead of a crash)
+    try:
+        recommendation = get_validated_ai_column_recommendation(
+            prompt,
+            context["columns"]
+        )
+    except Exception as error:
+        print(f"[AI Column Recommendation] Gemini request failed: {error}")
+        return {
+            "error": "AI column recommendation is unavailable right now. Please select columns manually."
+        }, 503
 
     t_ai = time.perf_counter() - t_ai_start
     print(f"[CONCURRENT TIMING] Background AI Column Recommendation: {t_ai:.4f}s ({t_ai*1000:.1f}ms)", flush=True)
@@ -1203,8 +1254,9 @@ def cleaning_counts(original, cleaned, removed_rows):
         after = cleaned.iloc[:, position]
         if before.equals(after):
             continue
-        before_missing = before.map(is_missing_value)
-        after_missing = after.map(is_missing_value)
+        expected = infer_dataset_column_types(original.iloc[:, [position]])[f"{column} (column 1)"]
+        before_missing = column_missing_mask(before, expected)
+        after_missing = column_missing_mask(after, expected)
         changed = before.astype(str) != after.astype(str)
         counts[f"{column} (column {position + 1})"] = {
             "filled": int((before_missing & ~after_missing).sum()),
@@ -1227,10 +1279,11 @@ def clean_dataset_request(dataset_id, data):
     date_columns = formats_cfg.get("date_columns") or []
     numeric_columns = formats_cfg.get("numeric_columns") or []
     identifier_columns = formats_cfg.get("identifier_columns") or []
+    boolean_columns = formats_cfg.get("boolean_columns") or []
     format_decisions = formats_cfg.get("format_decisions") or {}
     if not isinstance(format_decisions, dict) or any(
         not isinstance(columns, list) or any(not isinstance(column, str) for column in columns)
-        for columns in (date_columns, numeric_columns, identifier_columns)
+        for columns in (date_columns, numeric_columns, identifier_columns, boolean_columns)
     ):
         return {"error": "Format decisions must be an object and format columns must be lists of column names."}, 400
 
@@ -1240,6 +1293,18 @@ def clean_dataset_request(dataset_id, data):
     custom_values = missing_cfg.get("custom_values", {})
     if not isinstance(strategies, dict) or not isinstance(custom_values, dict):
         return {"error": "Cleaning strategies and custom values must be objects."}, 400
+    excluded_columns = data.get("excluded_columns")
+    column_keys = [f"{column} (column {position + 1})" for position, column in enumerate(dataframe.columns)]
+    if excluded_columns is None:
+        excluded_names = dataframe.attrs.get("excluded_columns", [])
+    else:
+        if not isinstance(excluded_columns, list) or any(
+            not isinstance(key, str) or key not in column_keys for key in excluded_columns
+        ):
+            return {"error": "Select valid columns to exclude."}, 400
+        excluded_names = list(dict.fromkeys(
+            column for column, key in zip(dataframe.columns, column_keys) if key in excluded_columns
+        ))
 
     # استخراج إعدادات الصفوف المكررة
     duplicates_cfg = data.get("duplicates") if isinstance(data.get("duplicates"), dict) else data
@@ -1258,7 +1323,8 @@ def clean_dataset_request(dataset_id, data):
         cleaned_data = retained
 
         if date_columns:
-            cleaned_data = standardize_date_formats(cleaned_data, date_columns, format_decisions)
+            cleaned_data = standardize_date_formats(cleaned_data, date_columns, format_decisions,
+                                                    excel_dates=dataframe.attrs.get("excel_dates", False))
 
         if numeric_columns:
             cleaned_data = standardize_numeric_formats(
@@ -1267,6 +1333,8 @@ def clean_dataset_request(dataset_id, data):
 
         if identifier_columns:
             cleaned_data = standardize_identifier_formats(cleaned_data, identifier_columns, format_decisions)
+        if boolean_columns:
+            cleaned_data = standardize_boolean_formats(cleaned_data, boolean_columns, format_decisions)
         if strategies and isinstance(strategies, dict):
             cleaned_data = apply_missing_value_strategies(
                 cleaned_data,
@@ -1276,6 +1344,8 @@ def clean_dataset_request(dataset_id, data):
                 format_decisions=format_decisions,
                 original_data=retained,
             )
+            if date_columns and not dataframe.attrs.get("excel_dates"):
+                cleaned_data = standardize_date_formats(cleaned_data, date_columns, format_decisions)
         file_extension = os.path.splitext(old_file_path)[1]
         if file_extension.lower() == ".xls":
             file_extension = ".xlsx"
@@ -1284,6 +1354,7 @@ def clean_dataset_request(dataset_id, data):
             f"{uuid.uuid4()}{file_extension}"
         )
 
+        cleaned_data.attrs["excluded_columns"] = excluded_names
         save_cleaned_dataset(cleaned_data, new_file_path, numeric_columns, format_decisions)
         saved_data = read_saved_dataset(new_file_path)
         if saved_data is None:
@@ -1297,29 +1368,20 @@ def clean_dataset_request(dataset_id, data):
             copy["newly_created"] = bool(original_copies.get(row) != original)
         quality_report["dataset_revision"] = dataset_revision(new_file_path)
         quality_report["cleaning_counts"] = cleaning_counts(retained, cleaned_data, len(dataframe) - len(retained))
-
-        dataset.file_path = new_file_path
-        db.session.commit()
-        file_committed = True
-        remember_inspection(new_file_path, quality_report)
-
-        # إزالة الملف القديم بعد نجاح الحفظ والـ commit فقط
-        try:
-            remove_replaced_dataset(old_file_path)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            current_app.logger.warning("Could not delete previous dataset file %s", old_file_path, exc_info=True)
-        return jsonify({
+        response = jsonify({
             **quality_report,
             "dataset_id": dataset_id,
             "message": "Cleaning applied.",
             "quality_report": quality_report,
         })
+        dataset.file_path = new_file_path
+        db.session.commit()
+        file_committed = True
 
     except CleaningValidationError as error:
-        if new_file_path and os.path.isfile(new_file_path):
-            os.remove(new_file_path)
+        db.session.rollback()
+        if new_file_path:
+            remove_dataset_file(new_file_path)
         return {"error": str(error)}, 400
     except Exception as error:
         if not file_committed:
@@ -1327,10 +1389,20 @@ def clean_dataset_request(dataset_id, data):
             if new_file_path:
                 dataset.file_path = old_file_path
                 try:
-                    os.remove(new_file_path)
+                    remove_dataset_file(new_file_path)
                 except FileNotFoundError:
                     pass
                 except OSError:
                     current_app.logger.warning("Could not delete failed dataset file %s", new_file_path, exc_info=True)
 
         return {"error": str(error)}, 500
+
+    # Cache and old-file housekeeping must not report failure after the dataset is committed.
+    try:
+        remember_inspection(new_file_path, quality_report)
+        remove_replaced_dataset(old_file_path)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        current_app.logger.warning("Post-cleaning housekeeping failed for dataset %s", dataset_id, exc_info=True)
+    return response

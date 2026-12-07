@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -38,6 +38,7 @@ import { DecorativeBackground } from "@/components/decorative-background";
 import { AppFooter } from "@/components/app-footer";
 import { setLoggedIn, saveStoredUserProfile, useAuth, loginWithBackend, registerWithBackend } from "@/lib/auth";
 import { useTheme, toggleTheme } from "@/lib/theme";
+import { apiRequest } from "@/lib/api";
 
 const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 const ENGLISH_CHARS_REGEX = /^[a-zA-Z0-9 _.-]+$/;
@@ -273,7 +274,6 @@ function WorkflowSteps() {
           <div>
             <div className="flex items-center justify-between mb-4">
               <span className="text-xs font-bold uppercase tracking-wider text-[#4a7ff7]">
-                Step 01
               </span>
               <span className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 flex items-center justify-center text-[#4a7ff7]">
                 <FileCheck className="w-4 h-4" />
@@ -319,15 +319,14 @@ function WorkflowSteps() {
           <div>
             <div className="flex items-center justify-between mb-4">
               <span className="text-xs font-bold uppercase tracking-wider text-[#4a7ff7]">
-                Step 02
+                
               </span>
               <span className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 flex items-center justify-center text-[#4a7ff7]">
                 <BarChart3 className="w-4 h-4" />
               </span>
             </div>
             <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-              Visualize Insights
-            </h3>
+Column Selection & Visualize Insights            </h3>
             <p className="text-sm text-slate-600 dark:text-zinc-400 mt-1 mb-5">
               AI selects optimal charts, discovers key correlations, and visualizes trends automatically.
             </p>
@@ -371,7 +370,7 @@ function WorkflowSteps() {
           <div>
             <div className="flex items-center justify-between mb-4">
               <span className="text-xs font-bold uppercase tracking-wider text-[#4a7ff7]">
-                Step 03
+                
               </span>
               <span className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 flex items-center justify-center text-[#4a7ff7]">
                 <Quote className="w-4 h-4" />
@@ -784,37 +783,16 @@ function PrivacyModal({ isOpen, onClose }: { isOpen: boolean; onClose: () => voi
   );
 }
 
-// 9. Interactive Product Demo Modal
+// 9. Product Demo Video
 function DemoVideoModal({
-  isOpen,
   onClose,
   onTryDemo,
 }: {
-  isOpen: boolean;
   onClose: () => void;
   onTryDemo: () => void;
 }) {
-  const [activeStep, setActiveStep] = useState(0);
-
-  if (!isOpen) return null;
-
-  const steps = [
-    {
-      title: "01. Smart Data Cleaning",
-      desc: "Interactive 3-pillar cleaning: unify missing values (null, 0), choose target formats from detected options, and resolve duplicate columns by smart rename or merging.",
-      badge: "3-Pillar Data Cleaning",
-    },
-    {
-      title: "02. AI Visual Discovery",
-      desc: "Our analytical engine identifies key trends and correlations, generating optimal charts automatically.",
-      badge: "Auto Visualizations",
-    },
-    {
-      title: "03. Executive Narrative",
-      desc: "Transforms complex datasets into human-readable executive summaries with clear insights ready to share or export.",
-      badge: "Narrative Synthesis",
-    },
-  ];
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-md animate-in fade-in duration-200 select-none">
@@ -842,165 +820,35 @@ function DemoVideoModal({
           </button>
         </div>
 
-        {/* Step Navigation Tabs */}
-        <div className="grid grid-cols-3 border-b border-slate-100 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-800/40 text-xs">
-          {steps.map((s, idx) => (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => setActiveStep(idx)}
-              className={`py-3 px-2 sm:px-4 text-center font-semibold transition-all border-b-2 cursor-pointer ${
-                activeStep === idx
-                  ? "border-[#4a7ff7] text-[#4a7ff7] bg-white dark:bg-zinc-900"
-                  : "border-transparent text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200"
-              }`}
+        <div className="bg-slate-950 p-5 sm:p-6">
+          <div className="relative">
+            <video
+              ref={videoRef}
+              className="block h-auto w-full rounded-xl bg-black object-contain"
+              width={1600}
+              height={916}
+              controls
+              playsInline
+              preload="metadata"
+              poster="/datanarrator-demo-poster.webp"
+              aria-label="DataNarrator product walkthrough"
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onEnded={() => setIsPlaying(false)}
             >
-              <span className="block truncate">{s.title}</span>
-            </button>
-          ))}
-        </div>
-
-        {/* Video Simulation Canvas */}
-        <div className="p-5 sm:p-6 bg-slate-950 text-white min-h-[260px] sm:min-h-[300px] flex flex-col justify-between relative overflow-hidden">
-          {/* Simulated Browser Chrome */}
-          <div className="flex items-center justify-between pb-4 border-b border-zinc-800/80 text-[11px] text-zinc-400">
-            <div className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500/80" />
-              <span className="w-2.5 h-2.5 rounded-full bg-amber-500/80" />
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80" />
-              <span className="ml-2 font-mono text-[10px] text-zinc-500">app.datanarrator.com/demo/cleaning</span>
-            </div>
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#4a7ff7]/20 text-[#4a7ff7]">
-              {steps[activeStep].badge}
-            </span>
-          </div>
-
-          {/* Interactive Screen Content based on step */}
-          <div className="py-4 flex-1 flex flex-col items-center justify-center">
-            {activeStep === 0 && (
-              <div className="w-full max-w-lg p-4 rounded-xl border border-zinc-800 bg-zinc-900/90 shadow-lg text-left space-y-2.5 animate-in fade-in zoom-in-95">
-                <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="size-4 text-[#e99842]" />
-                    <span className="text-xs font-bold text-zinc-200">Interactive Data Cleaning Studio</span>
-                  </div>
-                  <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/20 px-2 py-0.5 rounded-full">
-                    3 Pillars Configured
-                  </span>
-                </div>
-
-                {/* 1. Missing Values Simulation */}
-                <div className="p-2 rounded-lg bg-zinc-800/60 border border-zinc-700/60 flex items-center justify-between text-[11px]">
-                  <div>
-                    <span className="text-amber-400 font-bold">• Missing Values: </span>
-                    <span className="font-mono text-zinc-300">Discount_Rate (18 empty)</span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <span className="px-2 py-0.5 rounded bg-[#4a7ff7] text-white font-mono font-bold text-[10px]">null ✓</span>
-                    <span className="px-1.5 py-0.5 rounded bg-zinc-700 text-zinc-400 font-mono text-[10px]">0</span>
-                  </div>
-                </div>
-
-                {/* 2. Format Error Simulation */}
-                <div className="p-2 rounded-lg bg-zinc-800/60 border border-zinc-700/60 flex items-center justify-between text-[11px]">
-                  <div>
-                    <span className="text-blue-400 font-bold">• Wrong Format: </span>
-                    <span className="font-mono text-zinc-300">Order_Date</span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <span className="px-2 py-0.5 rounded bg-[#4a7ff7] text-white font-mono font-bold text-[10px]">YYYY-MM-DD ✓</span>
-                    <span className="px-1.5 py-0.5 rounded bg-zinc-700 text-zinc-400 font-mono text-[10px]">DD/MM</span>
-                  </div>
-                </div>
-
-                {/* 3. Duplicate Columns Simulation */}
-                <div className="p-2 rounded-lg bg-zinc-800/60 border border-zinc-700/60 flex items-center justify-between text-[11px]">
-                  <div>
-                    <span className="text-rose-400 font-bold">• Duplicate Columns: </span>
-                    <span className="font-mono text-zinc-300">Postal_Code_Copy</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] text-zinc-400">Rename:</span>
-                    <span className="px-1.5 py-0.5 rounded bg-zinc-700 font-mono text-zinc-200 text-[10px]">Shipping_Zone</span>
-                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-bold text-[10px]">OK</span>
-                    <span className="px-2 py-0.5 rounded bg-[#4a7ff7] text-white font-bold text-[10px]">Merge ✓</span>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {activeStep === 1 && (
-              <div className="w-full max-w-md p-5 rounded-xl border border-zinc-800 bg-zinc-900/90 shadow-lg space-y-3 animate-in fade-in zoom-in-95">
-                <div className="flex items-center justify-between text-xs text-zinc-300">
-                  <span className="font-semibold">Revenue Growth Trend</span>
-                  <span className="text-[#4a7ff7] font-bold">+28.4% YoY</span>
-                </div>
-                <div className="h-24 flex items-end gap-2.5 pt-2 px-1">
-                  {[
-                    { label: "May", px: 28 },
-                    { label: "Jun", px: 44 },
-                    { label: "Jul", px: 38 },
-                    { label: "Aug", px: 58 },
-                    { label: "Sep", px: 70 },
-                    { label: "Oct", px: 85 },
-                  ].map((item, i) => (
-                    <div key={i} className="flex-1 flex flex-col justify-end items-center h-full">
-                      <div
-                        style={{ height: `${item.px}px` }}
-                        className={`w-full rounded-t-md transition-all ${
-                          i === 5 ? "bg-[#e99842]" : "bg-[#4a7ff7]"
-                        }`}
-                      />
-                      <span className="text-[10px] text-zinc-400 mt-1.5">{item.label}</span>
-                    </div>
-                  ))}
-                </div>
-                <p className="text-[11px] text-zinc-400 text-center">
-                  AI engine automatically generates optimal chart types and flags anomalies.
-                </p>
-              </div>
-            )}
-
-            {activeStep === 2 && (
-              <div className="w-full max-w-md p-5 rounded-xl border border-zinc-800 bg-zinc-900/90 shadow-lg space-y-3 animate-in fade-in zoom-in-95 text-left">
-                <div className="flex items-center gap-2 text-xs text-[#4a7ff7] font-bold">
-                  <Sparkles className="w-4 h-4" />
-                  <span>Executive Narrative Analysis</span>
-                </div>
-                <p className="text-xs text-zinc-300 leading-relaxed italic border-l-2 border-[#4a7ff7] pl-3 py-1">
-                  &ldquo;Overall revenue reached $1.84M in Q3, outperforming initial projections by 14.2% with a strong customer retention rate.&rdquo;
-                </p>
-                <div className="flex justify-between items-center text-[11px] text-zinc-400 pt-2 border-t border-zinc-800">
-                  <span>Export: PDF, Web, Presentation</span>
-                  <span className="text-emerald-400 font-semibold">98% Accuracy</span>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Description & Step Controls */}
-          <div className="pt-3 border-t border-zinc-800/80 flex items-center justify-between text-xs">
-            <p className="text-zinc-400 max-w-md text-[11px] sm:text-xs">
-              {steps[activeStep].desc}
-            </p>
-            <div className="flex items-center gap-2">
+              <source src="/DataNarrator_Synced_Demo.mp4" type="video/mp4" />
+              Your browser does not support video playback.
+            </video>
+            {!isPlaying && (
               <button
                 type="button"
-                disabled={activeStep === 0}
-                onClick={() => setActiveStep((prev: number) => Math.max(0, prev - 1))}
-                className="px-2.5 py-1 rounded-lg border border-zinc-700 bg-zinc-800 text-zinc-300 disabled:opacity-40 cursor-pointer text-xs"
+                aria-label="Play demo video"
+                onClick={() => void videoRef.current?.play().catch(() => setIsPlaying(false))}
+                className="absolute left-1/2 top-1/2 grid size-14 -translate-x-1/2 -translate-y-1/2 cursor-pointer place-items-center rounded-full bg-[#4a7ff7] text-white shadow-lg transition-colors hover:bg-[#3870ec] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white sm:size-16"
               >
-                Prev
+                <Play aria-hidden="true" className="size-6 fill-current" />
               </button>
-              <button
-                type="button"
-                disabled={activeStep === steps.length - 1}
-                onClick={() => setActiveStep((prev: number) => Math.min(steps.length - 1, prev + 1))}
-                className="px-2.5 py-1 rounded-lg bg-[#4a7ff7] text-white disabled:opacity-40 cursor-pointer text-xs font-semibold"
-              >
-                Next
-              </button>
-            </div>
+            )}
           </div>
         </div>
 
@@ -1226,7 +1074,7 @@ function PasswordInput({
 }
 
 // 11. Main AuthView Component
-export function AuthView({ onSuccess, openLogin = false }: { onSuccess?: (role?: "admin" | "user") => void; openLogin?: boolean }) {
+export function AuthView({ onSuccess, openLogin = false }: { onSuccess?: (role?: import("@/lib/api").UserRole) => void; openLogin?: boolean }) {
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(openLogin);
   const [isSignUp, setIsSignUp] = useState(false);
   const [displayName, setDisplayName] = useState("");
@@ -1236,9 +1084,32 @@ export function AuthView({ onSuccess, openLogin = false }: { onSuccess?: (role?:
   const [confirmPassword, setConfirmPassword] = useState("");
   const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState("");
+  const [resetNotice, setResetNotice] = useState("");
+  const [requestingReset, setRequestingReset] = useState(false);
   const [loading, setLoading] = useState(false);
   const [activeModal, setActiveModal] = useState<"contact" | "terms" | "privacy" | "faq" | null>(null);
   const [isDemoOpen, setIsDemoOpen] = useState(false);
+
+  async function requestReset() {
+    setResetNotice("");
+    setError("");
+    const address = identifier.trim();
+    if (!EMAIL_REGEX.test(address)) {
+      setError("Enter your registered email address, then click Forgot password again.");
+      return;
+    }
+    setRequestingReset(true);
+    try {
+      const result = await apiRequest<{ message: string }>("/forgot-password", {
+        method: "POST", auth: false, body: { email: address },
+      });
+      setResetNotice(result.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not request a password reset.");
+    } finally {
+      setRequestingReset(false);
+    }
+  }
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1282,7 +1153,7 @@ export function AuthView({ onSuccess, openLogin = false }: { onSuccess?: (role?:
         setLoading(false);
         setIsLoginModalOpen(false);
         if (onSuccess) {
-          onSuccess(profile.role === "admin" ? "admin" : "user");
+          onSuccess(profile.role);
         }
       })
       .catch((err: any) => {
@@ -1379,8 +1250,8 @@ export function AuthView({ onSuccess, openLogin = false }: { onSuccess?: (role?:
       {/* Unified App Footer */}
       <AppFooter />
 
-      {/* Interactive Demo Video Modal */}
-      <DemoVideoModal isOpen={isDemoOpen} onClose={() => setIsDemoOpen(false)} onTryDemo={handleTryDemoFromVideo} />
+      {/* Demo Video Modal */}
+      {isDemoOpen && <DemoVideoModal onClose={() => setIsDemoOpen(false)} onTryDemo={handleTryDemoFromVideo} />}
 
       {/* Interactive Log In / Sign Up Window Modal */}
       {isLoginModalOpen && (
@@ -1421,10 +1292,13 @@ export function AuthView({ onSuccess, openLogin = false }: { onSuccess?: (role?:
 
             {/* Error Alert */}
             {error && (
-              <div className="mb-4 flex items-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200/80 dark:border-rose-900/60 p-3 text-xs text-rose-600 dark:text-rose-400">
+              <div role="alert" className="mb-4 flex items-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200/80 dark:border-rose-900/60 p-3 text-xs text-rose-600 dark:text-rose-400">
                 <AlertCircle className="size-4 shrink-0" />
                 <span>{error}</span>
               </div>
+            )}
+            {!isSignUp && resetNotice && (
+              <p role="status" className="mb-4 text-sm text-slate-700 dark:text-zinc-300">{resetNotice}</p>
             )}
 
             {/* Form */}
@@ -1493,10 +1367,11 @@ export function AuthView({ onSuccess, openLogin = false }: { onSuccess?: (role?:
                   </label>
                   <button
                     type="button"
-                    onClick={() => alert("Password reset link has been sent to your email.")}
+                    onClick={requestReset}
+                    disabled={requestingReset || loading}
                     className="text-[#4a7ff7] hover:underline font-medium cursor-pointer"
                   >
-                    Forgot password?
+                    {requestingReset ? "Requesting…" : "Forgot password?"}
                   </button>
                 </div>
               )}

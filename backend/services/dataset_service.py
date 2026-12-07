@@ -11,6 +11,8 @@ import numpy as np
 import uuid
 import re
 import csv
+import json
+from pathlib import Path
 from datetime import date, datetime
 from collections import Counter
 from decimal import Decimal, InvalidOperation
@@ -53,6 +55,28 @@ def read_excel_dataset(source):
             dataframe[column] = dataframe[column].map(
                 lambda value: None if pd.isna(value) else value.strip()
             )
+        dataframe.attrs["excel_dates"] = True
+        if workbook.engine == "openpyxl":
+            dates = {
+                position for position in range(len(raw.columns))
+                if any(isinstance(value, (date, datetime)) and not pd.isna(value) for value in raw.iloc[:, position])
+            }
+            formats = {}
+            for row in workbook.book.worksheets[0].iter_rows(min_row=2) if dates else ():
+                for position in tuple(dates):
+                    cell = row[position]
+                    if isinstance(cell.value, (date, datetime)):
+                        target = next((key for key, pattern in EXCEL_DATE_PATTERNS.items()
+                                       if pattern == cell.number_format.lower()), None)
+                        if target:
+                            formats[position + 1] = target
+                        dates.remove(position)
+                if not dates:
+                    break
+            dataframe.attrs["date_display_formats"] = formats
+            for position in formats:
+                # Mixed date and text cells must keep their stored types for the next save.
+                dataframe.isetitem(position - 1, raw.iloc[:, position - 1])
         return dataframe
 
 # قراءة ملفات CSV وExcel مع الاحتفاظ بأسماء الأعمدة المكررة والحفاظ على الأصفار في البداية
@@ -95,6 +119,19 @@ def read_dataset(file_path):
     return None
 
 # قراءة Dataset المحفوظ مع الاحتفاظ بأسماء الأعمدة المكررة وتخزين المعرفات كنصوص
+def read_analysis_exclusions(file_path):
+    try:
+        with open(f"{file_path}.exclusions.json", encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return []
+
+
+def remove_dataset_file(file_path):
+    Path(file_path).unlink(missing_ok=True)
+    Path(f"{file_path}.exclusions.json").unlink(missing_ok=True)
+
+
 def read_saved_dataset(file_path):
 
     if file_path.lower().endswith(".csv"):
@@ -123,12 +160,12 @@ def read_saved_dataset(file_path):
                     lambda v: None if (pd.isna(v) or v is None) else str(v).strip()
                 )
 
-        return dataframe
-
     elif file_path.lower().endswith((".xlsx", ".xls")):
-        return read_excel_dataset(file_path)
-
-    return None
+        dataframe = read_excel_dataset(file_path)
+    else:
+        return None
+    dataframe.attrs["excluded_columns"] = read_analysis_exclusions(file_path)
+    return dataframe
 
 
 # التحقق من صيغة الملف - راح يكون 3 صيغ 
@@ -290,6 +327,7 @@ MISSING_VALUES = {
     "na",
     "n/a",
     "nan",
+    "nat",
     "-",
     "--",
     "unknown",
@@ -309,7 +347,7 @@ def is_missing_value(value):
     return False
 
 # حساب القيم المفقودة في كل عمود بشكل مستقل
-def get_missing_values_by_column(dataframe):
+def get_missing_values_by_column(dataframe, inferred_types=None):
     """
     حساب القيم المفقودة في كل عمود بشكل مستقل مع دعم الأعمدة المكررة والتحقق من MISSING_VALUES.
     """
@@ -318,7 +356,9 @@ def get_missing_values_by_column(dataframe):
     # فحص الأعمدة حسب مواقعها لدعم الأسماء المكررة
     for position, column in enumerate(dataframe.columns):
         column_data = dataframe.iloc[:, position]
-        missing_count = sum(1 for val in column_data if is_missing_value(val))
+        column_key = f"{column} (column {position + 1})"
+        expected = inferred_types.get(column_key) if inferred_types is not None else infer_column_data_type(column_data, column)
+        missing_count = column_missing_mask(column_data, expected).sum()
 
         # الاحتفاظ بالأعمدة التي تحتوي على قيم مفقودة
         if missing_count > 0:
@@ -367,11 +407,11 @@ def normalize_missing_values(dataframe):
     return cleaned_dataframe
 
 # اكتشاف القيم المفقودة، بما في ذلك الأعمدة التي تتكرر أسماؤها
-def detect_missing_values(dataframe):
+def detect_missing_values(dataframe, inferred_types=None):
     """
     اكتشاف القيم المفقودة، بما في ذلك الأعمدة التي تتكرر أسماؤها وجميع مؤشرات MISSING_VALUES.
     """
-    missing_by_column = get_missing_values_by_column(dataframe)
+    missing_by_column = get_missing_values_by_column(dataframe, inferred_types)
     total_missing = sum(missing_by_column.values())
 
     return {
@@ -580,7 +620,10 @@ def clean_numeric_str(val_str, remove_currency=False):
     if s.startswith("(") and s.endswith(")"):
         s = "-" + s[1:-1].strip()
     if remove_currency:
+        labelled = bool(currency_markers(s))
         s = CURRENCY_AT_EDGE.sub(lambda match: match.group(1) or "", s).strip()
+        if labelled and re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", s):
+            s = s.replace(",", "")
     if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+\.\d+", s) or re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3}){2,}", s):
         s = s.replace(",", "")
     elif re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+,\d+", s):
@@ -591,12 +634,39 @@ def clean_numeric_str(val_str, remove_currency=False):
 
 
 def can_remove_currency(values):
-    amounts = [value for value in values if not is_missing_value(value)]
-    markers = [currency_markers(value) for value in amounts]
-    return bool(markers and len(markers[0]) == 1 and all(
-        marker == markers[0] and is_clean_numeric_format(clean_numeric_str(value, remove_currency=True))
-        for marker, value in zip(markers, amounts)
-    ))
+    currency = None
+    for value in values:
+        if is_missing_value(value):
+            continue
+        markers = currency_markers(value)
+        if len(markers) != 1 or (currency is not None and markers[0] != currency):
+            return False
+        currency = markers[0]
+        if not is_clean_numeric_format(clean_numeric_str(value, remove_currency=True)):
+            return False
+    return currency is not None
+
+
+def find_word_number_samples(dataframe, inferred_types):
+    """Return one example for each numeric column that has numbers written as words.
+
+    Example result: {"quantity": {"original": "twelve", "number": 12}}
+    The Cleaning Studio uses it to offer "Convert Words to Numbers".
+    """
+    samples = {}
+    for position, column in enumerate(dataframe.columns):
+        column_data = dataframe.iloc[:, position]
+        if inferred_types.get(f"{column} (column {position + 1})") != "numeric":
+            continue
+        if pd.api.types.is_numeric_dtype(column_data):
+            continue
+        for value in column_data:
+            if isinstance(value, str) and not is_clean_numeric_format(value):
+                number = word_to_number(value)
+                if number is not None:
+                    samples[str(column)] = {"original": value.strip(), "number": number}
+                    break
+    return samples
 
 
 def is_numeric_candidate_value(val):
@@ -699,6 +769,14 @@ def parse_date_column(values):
     return values.map(lambda value: parse_strict_date(value, order))
 
 
+def column_missing_mask(values, expected_type):
+    missing = values.map(is_missing_value)
+    if expected_type == "datetime":
+        order = established_date_order(values)
+        missing |= values.map(lambda value: date_parts(value, order)[2] == "invalid")
+    return missing
+
+
 def is_date_candidate_value(value):
     if is_missing_value(value):
         return False
@@ -714,9 +792,9 @@ def date_format_issues(values):
     dominant = ranked[0][0] if ranked and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]) else None
     issues = {}
     for row, (_, pattern, issue) in parsed:
-        if issue:
+        if issue == "ambiguous":
             issues[row] = issue
-        elif len(patterns) > 1 and pattern != dominant:
+        elif issue is None and len(patterns) > 1 and pattern != dominant:
             issues[row] = "inconsistent"
     return issues
 
@@ -1009,6 +1087,10 @@ def infer_column_data_type(column_data, column_name=None):
             return "identifier"
         if pd.api.types.is_numeric_dtype(column_data) and not pd.api.types.is_bool_dtype(column_data):
             return "numeric"
+        if len(non_missing_values) == 1:
+            value = non_missing_values.iloc[0]
+            if not isinstance(value, (bool, np.bool_)) and is_clean_numeric_format(value):
+                return "numeric"
         return "text"
 
     total = len(non_missing_values)
@@ -1250,7 +1332,53 @@ def apply_date_corrections(dataframe, date_columns, corrections):
     return cleaned_data
 
 # توحيد تنسيق التواريخ في الأعمدة المحددة
-def standardize_date_formats(dataframe, date_columns, format_decisions=None):
+DATE_OUTPUT_PATTERNS = {"iso": "%Y-%m-%d", "eu": "%d/%m/%Y", "us": "%m/%d/%Y"}
+EXCEL_DATE_PATTERNS = {"iso": "yyyy-mm-dd", "eu": "dd/mm/yyyy", "us": "mm/dd/yyyy"}
+
+
+def format_date_values(values, target, column, excel_dates=False):
+    source_order = established_date_order(values)
+    parsed = [date_parts(value, source_order) if not is_missing_value(value) else (None, None, None)
+              for value in values]
+    if excel_dates:
+        return [timestamp.date() if timestamp is not None else value
+                for value, (timestamp, _, _) in zip(values, parsed)]
+    if target != "iso" and any(issue == "ambiguous" for _, _, issue in parsed):
+        raise CleaningValidationError(f"{column}: choose YYYY-MM-DD to leave ambiguous source dates untouched.")
+
+    formatted = [
+        timestamp.strftime(DATE_OUTPUT_PATTERNS[target]) if timestamp is not None else value
+        for value, (timestamp, _, _) in zip(values, parsed)
+    ]
+    if target != "iso":
+        saved_order = established_date_order(formatted)
+        for value, (timestamp, _, _) in zip(formatted, parsed):
+            if timestamp is None:
+                continue
+            saved_date = parse_strict_date(value, saved_order)
+            if saved_date is None or saved_date.date() != timestamp.date():
+                raise CleaningValidationError(f"{column}: choose YYYY-MM-DD so the saved dates remain unambiguous.")
+    return formatted
+
+
+def allowed_date_output_formats(values, excel_dates=False):
+    order = established_date_order(values)
+    if not values.map(lambda value: parse_strict_date(value, order)).notna().any():
+        return []
+    if excel_dates:
+        return list(DATE_OUTPUT_PATTERNS)
+    values = values.tolist()
+    allowed = ["iso"]
+    for target in ("eu", "us"):
+        try:
+            format_date_values(values, target, "Date")
+        except CleaningValidationError:
+            continue
+        allowed.append(target)
+    return allowed
+
+
+def standardize_date_formats(dataframe, date_columns, format_decisions=None, excel_dates=False):
 
     standardized_data = dataframe.copy()
 
@@ -1279,40 +1407,15 @@ def standardize_date_formats(dataframe, date_columns, format_decisions=None):
         if isinstance(target_fmt, (list, tuple)) and len(target_fmt) > 0:
             target_fmt = target_fmt[0]
 
-        if target_fmt not in ("iso", "eu", "us"):
+        if not isinstance(target_fmt, str) or target_fmt not in DATE_OUTPUT_PATTERNS:
             continue
-        date_pattern = "%Y-%m-%d"
-        if target_fmt == "eu":
-            date_pattern = "%d/%m/%Y"
-        elif target_fmt == "us":
-            date_pattern = "%m/%d/%Y"
-
         col_vals = standardized_data.iloc[:, position].tolist()
-        order = established_date_order(col_vals)
-        if target_fmt in ("eu", "us") and any(date_parts(value, order)[2] == "ambiguous" for value in col_vals):
-            raise CleaningValidationError(f"{raw_name}: choose YYYY-MM-DD to leave ambiguous source dates untouched.")
-        new_vals = []
-        changed = False
-
-        for val in col_vals:
-            if val is None or pd.isna(val) or str(val).strip() == "" or is_missing_value(val):
-                new_vals.append(val)
-                continue
-
-            parsed_date = parse_strict_date(val, order)
-            if parsed_date is not None:
-                formatted = parsed_date.strftime(date_pattern)
-                new_vals.append(formatted)
-                if formatted != val:
-                    changed = True
-            else:
-                new_vals.append(val)
-
-        if changed and target_fmt in ("eu", "us") and established_date_order(new_vals) is None:
-            if any(date_parts(value)[2] == "ambiguous" for value in new_vals):
-                raise CleaningValidationError(f"{raw_name}: choose YYYY-MM-DD so the saved dates remain unambiguous.")
-        if changed:
-            standardized_data.isetitem(position, new_vals)
+        new_vals = format_date_values(col_vals, target_fmt, raw_name, excel_dates)
+        standardized_data.isetitem(position, pd.Series(new_vals, index=standardized_data.index, dtype=object))
+        if excel_dates:
+            standardized_data.attrs["date_display_formats"] = {
+                **standardized_data.attrs.get("date_display_formats", {}), position + 1: target_fmt,
+            }
 
     return standardized_data
 
@@ -1368,9 +1471,9 @@ def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=Non
             should_convert_words = True
 
         col_vals = cleaned.iloc[:, pos].tolist()
-        if should_clean_currency and any(currency_markers(value) for value in col_vals) and not can_remove_currency(col_vals):
+        if should_clean_currency and has_labelled_measurements(col_vals) and not can_remove_currency(col_vals):
             raise CleaningValidationError(
-                f"{raw_name}: currency removal requires one consistent currency and no unlabelled values."
+                f"{raw_name}: currency removal requires the same currency label on every amount."
             )
         new_vals = []
         changed = False
@@ -1391,6 +1494,10 @@ def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=Non
                 cleaned_str = clean_numeric_str(cur_val, remove_currency=True)
                 if cleaned_str is not None:
                     cur_val = cleaned_str
+
+            if not (target_integer or target_decimal) and cur_val == val:
+                new_vals.append(val)
+                continue
 
             # الخطوة 2: Standardization (التوحيد ثانياً)
             try:
@@ -1425,6 +1532,25 @@ def standardize_numeric_formats(dataframe, numeric_columns, format_decisions=Non
     return cleaned
 
 # توحيد تنسيق الأعمدة المعرفة (Identifiers مثل أرقام الهواتف أو الهويات)
+def standardize_boolean_formats(dataframe, boolean_columns, format_decisions):
+    cleaned = dataframe.copy()
+    for position, name in enumerate(dataframe.columns):
+        key = f"{name} (column {position + 1})"
+        if key not in boolean_columns and name not in boolean_columns:
+            continue
+        choices = get_numeric_format_choices(format_decisions, key, name)
+        target = choices[0] if choices else None
+        if target not in ("titlecase", "lowercase", "uppercase"):
+            continue
+        labels = {"titlecase": ("True", "False"), "lowercase": ("true", "false"),
+                  "uppercase": ("TRUE", "FALSE")}[target]
+        cleaned.isetitem(position, dataframe.iloc[:, position].map(
+            lambda value: labels[0 if str(value).strip().lower() in {"true", "yes", "1", "1.0"} else 1]
+            if is_valid_boolean_value(value) else value
+        ))
+    return cleaned
+
+
 def standardize_identifier_formats(dataframe, identifier_columns, format_decisions=None):
     """
     توحيد تنسيق الأعمدة المعرفة (Identifiers مثل أرقام الهواتف أو الهويات):
@@ -1548,6 +1674,34 @@ def requires_custom_imputation(column_name, is_identifier):
     )
 
 
+def first_mode_value(values, column_type):
+    source_order = established_date_order(values) if column_type == "datetime" else None
+    counts = Counter()
+    first_values = {}
+    for value in values:
+        if is_missing_value(value):
+            continue
+        key = value
+        if column_type == "datetime":
+            parsed = parse_strict_date(value, source_order)
+            if parsed is None or pd.isna(parsed):
+                continue
+            key = parsed.date()
+        elif column_type == "boolean":
+            if not is_valid_boolean_value(value):
+                continue
+            key = str(value).strip().lower() in {"true", "yes", "1", "1.0"}
+        elif column_type == "numeric":
+            if not is_clean_numeric_format(value) or isinstance(value, (bool, np.bool_)):
+                continue
+            key = Decimal(str(value).strip())
+        elif is_corrupted_token(value):
+            continue
+        counts[key] += 1
+        first_values.setdefault(key, value)
+    return first_values[max(counts, key=counts.get)] if counts else None
+
+
 def recommend_missing_value_strategy(dataframe, column_categories=None, inferred_types=None, missing_values=None):
 
     if column_categories is not None:
@@ -1600,6 +1754,22 @@ def recommend_missing_value_strategy(dataframe, column_categories=None, inferred
             "recommended_strategy": strategy,
             "available_options": options
         }
+        if "mode" in options:
+            position = int(column.rsplit("(column ", 1)[1][:-1]) - 1
+            values = dataframe.iloc[:, position]
+            column_type = infer_column_data_type(values, dataframe.columns[position])
+            available = first_mode_value(values, column_type) is not None
+            recommendations[column]["mode_available"] = available
+            if column_type == "numeric" and not available:
+                recommendations[column]["mode_numeric_conversions"] = [
+                    choice for choice in ("convert_words", "clean_currency")
+                    if (choice != "clean_currency" or not has_labelled_measurements(values) or can_remove_currency(values))
+                    and first_mode_value(standardize_numeric_formats(dataframe.iloc[:, [position]], [dataframe.columns[position]],
+                                         {dataframe.columns[position]: choice}).iloc[:, 0], column_type) is not None
+                ]
+        if strategy == "mean":
+            numbers = pd.to_numeric(values, errors="coerce")
+            recommendations[column]["mean_requires_conversion"] = not bool(np.isfinite(numbers).any())
 
     return recommendations
 
@@ -1639,9 +1809,9 @@ def apply_missing_value_strategies(
         if strategy == "leave_missing":
             continue
 
-        missing = column_data.map(is_missing_value)
-        observations = column_data[~missing]
         column_type = infer_column_data_type(column_data, column_name=raw_name)
+        missing = column_missing_mask(column_data, column_type)
+        observations = column_data[~missing]
         format_key = column if column in numeric_columns else raw_name
         format_choices = get_numeric_format_choices(
             format_decisions or {}, format_key, raw_name
@@ -1657,9 +1827,17 @@ def apply_missing_value_strategies(
             if strategy in ("mean", "median", "mode"):
                 raise CleaningValidationError(f"{column} only supports leaving values missing or entering a custom value.")
 
-        if strategy in ("mean", "median"):
+        if strategy == "normalize":
+            if custom_value not in ("NaN", "null", "None", "N/A", "NaT"):
+                raise CleaningValidationError(f"Invalid missing value representation for {column}.")
+            fill_value = custom_value
+        elif strategy in ("mean", "median"):
             if has_labelled_measurements(observations):
-                raise CleaningValidationError(f"{column} still contains currency or units. Choose Leave Missing or clean the format first.")
+                raise CleaningValidationError(
+                    f"{column} still contains currency or units, so {strategy} cannot be calculated. "
+                    "Select Clean Currency & Separators in Wrong Format Errors if it is offered, "
+                    "or choose NaN to keep these cells missing."
+                )
             observations = observations[~observations.map(lambda value: isinstance(value, (bool, np.bool_)))]
             numbers = pd.to_numeric(observations, errors="coerce")
             valid_numbers = numbers[np.isfinite(numbers)]
@@ -1670,26 +1848,10 @@ def apply_missing_value_strategies(
             fill_value = valid_numbers.mean() if strategy == "mean" else valid_numbers.median()
             if not np.isfinite(fill_value):
                 raise CleaningValidationError(f"{column} could not produce a finite {strategy}.")
-            if not target_integer and missing.any():
-                decimal_places = 1
-                if (valid_numbers % 1 != 0).any():
-                    valid_observations = observations[np.isfinite(numbers)]
-                    if original_data is not None and format_key in numeric_columns:
-                        original_observations = original_data.iloc[:, position].loc[valid_numbers.index]
-                        if {"clean_currency", "currency"}.intersection(format_choices):
-                            original_observations = original_observations.map(
-                                lambda value: clean_numeric_str(value, remove_currency=True) if isinstance(value, str) else value
-                            )
-                        original_numbers = pd.to_numeric(original_observations, errors="coerce")
-                        valid_observations = original_observations.where(np.isfinite(original_numbers), valid_observations)
-                    observed_precision = max(-Decimal(str(value)).as_tuple().exponent for value in valid_observations)
-                    decimal_places = max(1, observed_precision)
-                fill_value = round(float(fill_value), decimal_places)
         elif strategy == "mode":
-            modes = observations.mode()
-            if modes.empty:
+            fill_value = first_mode_value(observations, column_type)
+            if fill_value is None:
                 continue
-            fill_value = modes.iloc[0]
 
         elif strategy in ("constant", "custom", "custom data", "value"):
             fill_value = validate_custom_fill(custom_value, column_type, raw_name)
@@ -1697,12 +1859,47 @@ def apply_missing_value_strategies(
             raise CleaningValidationError(f"Unsupported cleaning strategy for {column}: {strategy or '(empty)'}.")
 
         if missing.any():
-            if target_integer and column_type == "numeric" and strategy != "mode":
-                fill_value = round(Decimal(str(fill_value)))
-            elif "decimal" in format_choices and column_type == "numeric" and isinstance(fill_value, (int, np.integer)):
-                decimal_value = float(fill_value)
-                if Decimal(str(decimal_value)) == Decimal(str(fill_value)):
-                    fill_value = decimal_value
+            if column_type == "datetime" and position + 1 in cleaned_dataframe.attrs.get("date_display_formats", {}):
+                parsed_fill = parse_strict_date(fill_value, established_date_order(observations))
+                if parsed_fill is not None:
+                    fill_value = parsed_fill.date()
+            if column_type == "numeric" and strategy not in ("mode", "normalize"):
+                is_custom = strategy in ("constant", "custom", "custom data", "value")
+                if target_integer:
+                    if is_custom:
+                        number = Decimal(str(custom_value))
+                        if number != number.to_integral_value():
+                            raise CleaningValidationError(f"{column}: enter a whole number.")
+                    else:
+                        fill_value = round(Decimal(str(fill_value)))
+                else:
+                    if is_custom:
+                        observations = observations[~observations.map(lambda value: isinstance(value, (bool, np.bool_)))]
+                        numbers = pd.to_numeric(observations, errors="coerce")
+                        valid_numbers = numbers[np.isfinite(numbers)]
+                    decimal_places = 1
+                    if (valid_numbers % 1 != 0).any():
+                        valid_observations = observations.loc[valid_numbers.index]
+                        if original_data is not None and format_key in numeric_columns:
+                            original_observations = original_data.iloc[:, position].loc[valid_numbers.index]
+                            if {"clean_currency", "currency"}.intersection(format_choices):
+                                original_observations = original_observations.map(
+                                    lambda value: clean_numeric_str(value, remove_currency=True) if isinstance(value, str) else value
+                                )
+                            original_numbers = pd.to_numeric(original_observations, errors="coerce")
+                            valid_observations = original_observations.where(np.isfinite(original_numbers), valid_observations)
+                        decimal_places = max(1, max(-Decimal(str(value)).as_tuple().exponent for value in valid_observations))
+                        if is_custom:
+                            number = Decimal(str(custom_value)).as_tuple()
+                            extra_places = -number.exponent - decimal_places
+                            if extra_places > 0 and any(number.digits[-extra_places:]):
+                                raise CleaningValidationError(f"{column}: enter a number with at most {decimal_places} decimal places.")
+                    if not is_custom:
+                        fill_value = round(float(fill_value), decimal_places)
+                if not target_integer and "decimal" in format_choices and isinstance(fill_value, (int, np.integer)):
+                    decimal_value = float(fill_value)
+                    if Decimal(str(decimal_value)) == Decimal(str(fill_value)):
+                        fill_value = decimal_value
             updated_column = column_data.astype(object)
             updated_column.loc[missing] = fill_value
             cleaned_dataframe.isetitem(position, updated_column)
@@ -1729,12 +1926,12 @@ def validate_custom_fill(value, column_type, column_name):
         decimal_value = float(number)
         return decimal_value if Decimal(str(decimal_value)) == number else str(number)
 
-    if column_type == "datetime" and not is_date_candidate_value(text):
-        raise CleaningValidationError(f"Enter a valid date for {column_name}.")
+    if column_type == "datetime" and (not is_date_candidate_value(text) or parse_strict_date(text) is None):
+        raise CleaningValidationError(f"Enter a valid, unambiguous date for {column_name}.")
     if column_type == "boolean":
         if not is_valid_boolean_value(text):
             raise CleaningValidationError(f"Enter True or False for {column_name}.")
-        return text.lower() == "true"
+        return text.lower() in {"true", "yes", "1"}
     if column_type == "identifier" and not is_valid_identifier_value(text, column_name):
         raise CleaningValidationError(f"Enter a valid identifier for {column_name}.")
     if column_type == "text" and is_corrupted_token(text):
@@ -2031,22 +2228,29 @@ def save_cleaned_dataset(dataframe, file_path, numeric_columns=(), format_decisi
                 if "decimal" in choices and "integer" not in choices:
                     decimal_positions.append(position)
 
-        if not decimal_positions:
+        date_formats = dataframe.attrs.get("date_display_formats", {})
+        if not decimal_positions and not date_formats:
             dataframe.to_excel(file_path, index=False)
-            return
-
-        with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
-            dataframe.to_excel(writer, index=False)
-            sheet = writer.sheets["Sheet1"]
-            for position in decimal_positions:
-                for (cell,) in sheet.iter_rows(min_col=position, max_col=position, min_row=2):
-                    if type(cell.value) in (int, float) and cell.value % 1 == 0:
-                        cell.number_format = "0.0"
+        else:
+            with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
+                dataframe.to_excel(writer, index=False)
+                sheet = writer.sheets["Sheet1"]
+                for position, target in date_formats.items():
+                    for (cell,) in sheet.iter_rows(min_col=position, max_col=position, min_row=2):
+                        if isinstance(cell.value, (date, datetime)):
+                            cell.number_format = EXCEL_DATE_PATTERNS[target]
+                for position in decimal_positions:
+                    for (cell,) in sheet.iter_rows(min_col=position, max_col=position, min_row=2):
+                        if type(cell.value) in (int, float) and cell.value % 1 == 0:
+                            cell.number_format = "0.0"
 
     else:
         raise ValueError(
             "Saving this file format is not supported. Use CSV or XLSX."
         )
+    excluded = dataframe.attrs.get("excluded_columns")
+    if excluded:
+        Path(f"{file_path}.exclusions.json").write_text(json.dumps(excluded), encoding="utf-8")
 
 # الحصول على أسماء الأعمدة الموجودة في Dataset
 def get_available_column_names(dataframe):
@@ -2087,9 +2291,12 @@ def validate_selected_columns(
 
 
 def analysis_blocked_columns(dataframe, selected_columns=None):
+    excluded = dataframe.attrs.get("excluded_columns", ())
     return [
         column for position, column in enumerate(dataframe.columns)
         if (selected_columns is None or column in selected_columns)
-        and has_labelled_measurements(dataframe.iloc[:, position])
-        and infer_column_data_type(dataframe.iloc[:, position], column_name=column) == "numeric"
+        and (column in excluded or (
+            has_labelled_measurements(dataframe.iloc[:, position])
+            and infer_column_data_type(dataframe.iloc[:, position], column_name=column) == "numeric"
+        ))
     ]

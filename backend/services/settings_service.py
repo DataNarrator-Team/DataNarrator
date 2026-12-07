@@ -22,6 +22,7 @@ def get_user_profile(user_id):
         "id": user.id,
         "username": user.username,
         "email": user.email,
+        "role": user.role,
         "display_name": (
             user.display_name
             if user.display_name
@@ -302,21 +303,3 @@ def update_theme(user_id, theme):
     db.session.commit()
 
     return user, None
-
-# Delete the current user's account
-def delete_user_account(user_id, current_password):
-    user = User.query.get(user_id)
-
-    if user is None:
-        return False, "User not found."
-
-    if not verify_user_password(
-        current_password,
-        user.password
-    ):
-        return False, "Current password is incorrect."
-
-    db.session.delete(user)
-    db.session.commit()
-
-    return True, None

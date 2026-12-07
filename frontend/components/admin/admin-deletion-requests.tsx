@@ -17,49 +17,41 @@ import {
   Filter,
   Check,
 } from "lucide-react";
-import {
-  AccountDeletionRequest,
-  getAccountDeletionRequests,
-  approveAccountDeletionRequest,
-  rejectAccountDeletionRequest,
-  EVENT_DELETION_REQUESTS_CHANGED,
-} from "@/lib/auth";
+import { adminApi, type AccountDeletionRequest } from "@/lib/api";
+import { EVENT_DELETION_REQUESTS_CHANGED } from "@/lib/auth";
 
 export function AdminDeletionRequests() {
   const [requests, setRequests] = useState<AccountDeletionRequest[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [toastMessage, setToastMessage] = useState<{ text: string; type: "success" | "info" } | null>(null);
+  const [toastMessage, setToastMessage] = useState<{ text: string; type: "success" | "info" | "error" } | null>(null);
 
-  const showToast = (text: string, type: "success" | "info" = "success") => {
+  const showToast = (text: string, type: "success" | "info" | "error" = "success") => {
     setToastMessage({ text, type });
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  const syncRequests = () => {
-    setRequests(getAccountDeletionRequests());
-  };
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    syncRequests();
-    window.addEventListener(EVENT_DELETION_REQUESTS_CHANGED, syncRequests);
-    window.addEventListener("storage", syncRequests);
-    return () => {
-      window.removeEventListener(EVENT_DELETION_REQUESTS_CHANGED, syncRequests);
-      window.removeEventListener("storage", syncRequests);
-    };
+    adminApi.listDeletionRequests().then(({ requests }) => setRequests(requests))
+      .catch((error) => showToast(error.message, "error"));
   }, []);
 
-  const handleApprove = (req: AccountDeletionRequest) => {
-    approveAccountDeletionRequest(req.username);
-    syncRequests();
-    showToast(`Account deletion for "${req.userDisplayName}" approved. All data permanently purged.`, "success");
-  };
-
-  const handleRestore = (req: AccountDeletionRequest) => {
-    rejectAccountDeletionRequest(req.username);
-    syncRequests();
-    showToast(`Account for "${req.userDisplayName}" restored. User can log in again.`, "info");
+  const resolve = async (req: AccountDeletionRequest, action: "approve" | "reject") => {
+    if (busy || (action === "approve" && !window.confirm("Permanently delete this account and its associated data?"))) return;
+    setBusy(true);
+    try {
+      const { message } = await adminApi.resolveDeletionRequest(req.id, action);
+      const { requests } = await adminApi.listDeletionRequests();
+      setRequests(requests);
+      window.dispatchEvent(new Event(EVENT_DELETION_REQUESTS_CHANGED));
+      showToast(message, action === "approve" ? "success" : "info");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "The request could not be resolved.", "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const filteredRequests = requests.filter((r) => {
@@ -82,7 +74,7 @@ export function AdminDeletionRequests() {
           className={`fixed bottom-6 right-6 z-50 flex items-center gap-3 px-4 py-3 rounded-xl shadow-xl border text-sm font-semibold transition-all transform animate-in fade-in slide-in-from-bottom-4 ${
             toastMessage.type === "success"
               ? "bg-emerald-500 text-white border-emerald-600 shadow-emerald-500/20"
-              : "bg-[#4a7ff7] text-white border-blue-600 shadow-blue-500/20"
+              : toastMessage.type === "error" ? "bg-rose-600 text-white border-rose-700" : "bg-[#4a7ff7] text-white border-blue-600 shadow-blue-500/20"
           }`}
         >
           {toastMessage.type === "success" ? <CheckCircle2 className="w-5 h-5 shrink-0" /> : <RotateCcw className="w-5 h-5 shrink-0" />}
@@ -229,10 +221,10 @@ export function AdminDeletionRequests() {
                         <td className="py-4 px-6 text-xs text-slate-500 dark:text-zinc-400">
                           <div className="flex flex-col">
                             <span className="font-semibold text-slate-700 dark:text-zinc-200">
-                              {new Date(req.requestedAt).toLocaleDateString()}
+                              {new Date(req.timestamp).toLocaleDateString()}
                             </span>
                             <span className="text-[11px] text-slate-400 dark:text-zinc-500">
-                              {new Date(req.requestedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                              {new Date(req.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                             </span>
                           </div>
                         </td>
@@ -257,7 +249,8 @@ export function AdminDeletionRequests() {
                               <>
                                 <button
                                   type="button"
-                                  onClick={() => handleRestore(req)}
+                                  disabled={busy}
+                              onClick={() => resolve(req, "reject")}
                                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-700 cursor-pointer transition shadow-2xs"
                                   title="Restore user account to active status"
                                 >
@@ -267,7 +260,8 @@ export function AdminDeletionRequests() {
 
                                 <button
                                   type="button"
-                                  onClick={() => handleApprove(req)}
+                                  disabled={busy}
+                              onClick={() => resolve(req, "approve")}
                                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 text-white text-xs font-bold shadow-xs cursor-pointer transition"
                                   title="Permanently purge user account and all data"
                                 >

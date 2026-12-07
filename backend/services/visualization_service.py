@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 
 from services.dataset_service import infer_column_data_type
+from services.explanation_validation import display_decimal_places, format_display_number
 
 import matplotlib
 matplotlib.use("Agg")
@@ -65,15 +66,7 @@ def validate_visualization_type(visualization_type):
     }
 
 
-# Validate that the visualization is suitable
-# for the selected analysis type and columns
-def validate_visualization_for_analysis(
-    dataframe,
-    selected_columns,
-    analysis_type,
-    visualization_type
-):
-
+def visualization_column_counts(dataframe, selected_columns):
     # تحديد الأعمدة الرقمية
     numerical_columns = [
         column
@@ -98,9 +91,22 @@ def validate_visualization_for_analysis(
         and column not in datetime_columns
     ]
 
-    numeric_count = len(numerical_columns)
-    categorical_count = len(categorical_columns)
-    datetime_count = len(datetime_columns)
+    return len(numerical_columns), len(categorical_columns), len(datetime_columns)
+
+
+# Validate that the visualization is suitable
+# for the selected analysis type and columns
+def validate_visualization_for_analysis(
+    dataframe,
+    selected_columns,
+    analysis_type,
+    visualization_type,
+    *,
+    column_counts=None,
+):
+    if column_counts is None:
+        column_counts = visualization_column_counts(dataframe, selected_columns)
+    numeric_count, categorical_count, datetime_count = column_counts
 
     is_valid = False
 
@@ -756,6 +762,7 @@ def build_trend_chart(result, chart_type):
         "aggregation_label": result["aggregation_label"],
         "time_interval": result.get("time_interval"),
         "time_intervals": result.get("time_intervals", []),
+        "coverage_note": result.get("coverage_note"),
         "data": data,
     }, None
 
@@ -1369,6 +1376,8 @@ def generate_visualization_png(visualization_result, title=None, *, palette=None
                 visualization_result["x_column"] + (f" ({interval.title()})" if interval else "")
             )
             ax.set_ylabel(export_measure_label(visualization_result, "y_column"))
+            if visualization_result.get("coverage_note") and show_title:
+                ax.set_xlabel(ax.get_xlabel() + "\n" + fill(visualization_result["coverage_note"], 58))
 
         # Vertical bar chart
         elif visualization_type == "vertical_bar_chart":
@@ -1386,7 +1395,8 @@ def generate_visualization_png(visualization_result, title=None, *, palette=None
             bars = ax.bar(range(len(values)), values, width=0.60, color=[secondary] + [primary] * (len(values) - 1))
             if len(values) <= 12:
                 ax.margins(y=0.15)
-                ax.bar_label(bars, labels=[str(value) for value in values], padding=3)
+                places = display_decimal_places(values)
+                ax.bar_label(bars, labels=[format_display_number(value, places) for value in values], padding=3)
             label_export_categories(ax, categories, fit_short_labels=not show_title)
             ax.axhline(0, color="#64748b", linewidth=0.8)
             round_comparison_bars(ax, bars, values)
@@ -1408,7 +1418,8 @@ def generate_visualization_png(visualization_result, title=None, *, palette=None
             bars = ax.barh(range(len(values)), values, height=0.43, color=[secondary] + [primary] * (len(values) - 1))
             if len(values) <= 12:
                 ax.margins(x=0.15)
-                ax.bar_label(bars, labels=[str(value) for value in values], padding=3)
+                places = display_decimal_places(values)
+                ax.bar_label(bars, labels=[format_display_number(value, places) for value in values], padding=3)
             label_export_categories(ax, categories, horizontal=True)
             ax.axvline(0, color="#64748b", linewidth=0.8)
             round_comparison_bars(ax, bars, values, horizontal=True)
@@ -1445,8 +1456,9 @@ def generate_visualization_png(visualization_result, title=None, *, palette=None
             )
             if len(values) <= 12:
                 ax.margins(y=0.15)
+                places = display_decimal_places(values)
                 for position, value in zip(positions, values):
-                    ax.annotate(str(value), (position, value), xytext=(0, 5 if value >= 0 else -5),
+                    ax.annotate(format_display_number(value, places), (position, value), xytext=(0, 5 if value >= 0 else -5),
                                 textcoords="offset points", ha="center", va="bottom" if value >= 0 else "top")
 
             label_export_categories(ax, categories)
@@ -1473,9 +1485,9 @@ def generate_visualization_png(visualization_result, title=None, *, palette=None
             if visualization_type == "donut_chart":
                 wedge_style["width"] = 0.31
             ax.pie(values, colors=colors, wedgeprops=wedge_style, startangle=90, counterclock=False)
-            labels = [f"{fill(row['category'], 27)} ({row['percentage']:.2f}%)" for row in chart["data"]]
+            labels = [f"{fill(row['category'], 27)} ({format_display_number(row['percentage'])}%)" for row in chart["data"]]
             if visualization_type == "donut_chart":
-                ax.text(0, 0, f"{chart['data'][0]['percentage']:.2f}%", ha="center", va="center")
+                ax.text(0, 0, f"{format_display_number(chart['data'][0]['percentage'])}%", ha="center", va="center")
             ax.legend(category_legend_markers([colors[i % len(colors)] for i in range(len(values))]), labels,
                       title=fill(chart["column"], 25), loc="center left", bbox_to_anchor=(0.98, 0.5),
                       frameon=False, fontsize=10 if compact else 9)
@@ -1516,7 +1528,7 @@ def generate_visualization_png(visualization_result, title=None, *, palette=None
             outline = rounded_bar_outline(ax, 0, -0.08, 100, 0.16, 0.85, 0.08)
 
             for index, (category, percentage) in enumerate(zip(categories, percentages)):
-                share_label = "<0.01%" if 0 < percentage < 0.01 else f"{percentage:.2f}%"
+                share_label = f"{format_display_number(percentage)}%"
                 bars = ax.barh(
                     [0],
                     [percentage],

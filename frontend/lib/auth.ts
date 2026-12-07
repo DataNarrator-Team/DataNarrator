@@ -1,18 +1,27 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { ApiError, authApi, settingsApi, setToken, getToken } from "@/lib/api";
+import { ApiError, authApi, settingsApi, setToken, getToken, type UserRole } from "@/lib/api";
 
 export const STORAGE_KEY_AUTH = "datanarrator_user_logged_in";
 export const STORAGE_KEY_USER_PROFILE = "datanarrator_user_profile";
 export const EVENT_AUTH_CHANGED = "datanarrator_auth_changed";
 let checkedToken: string | null = null;
+let profileCheck: { token: string; promise: Promise<void> } | null = null;
+
+function readRole(role: unknown): UserRole {
+  return role === "super_admin" || role === "admin" ? role : "user";
+}
+
+export function isAdminRole(role?: UserRole): boolean {
+  return role === "admin" || role === "super_admin";
+}
 
 export interface UserProfile {
   displayName: string;
   username: string;
   email: string;
-  role?: "admin" | "user";
+  role: UserRole;
 }
 
 
@@ -35,7 +44,7 @@ export function getStoredUserProfile(): UserProfile {
       displayName: parsed.displayName || parsed.display_name || username || "User",
       username,
       email: parsed.email || "",
-      role: parsed.role === "admin" ? "admin" : "user",
+      role: readRole(parsed.role),
     };
   } catch (e) {
     return EMPTY_PROFILE;
@@ -102,7 +111,7 @@ export function logout(): void {
 export async function loginWithBackend(identifier: string, password: string, remember = false): Promise<UserProfile> {
   const result = await authApi.login(identifier.trim(), password);
   setToken(result.access_token, remember);
-  const role: "admin" | "user" = result.role === "admin" ? "admin" : "user";
+  const role = readRole(result.role);
 
   let profile: UserProfile = {
     displayName: identifier.trim(),
@@ -117,7 +126,7 @@ export async function loginWithBackend(identifier: string, password: string, rem
       displayName: p.display_name || p.username,
       username: p.username,
       email: p.email,
-      role,
+      role: p.role,
     };
   } catch (e) {
     // keep the minimal profile
@@ -150,159 +159,7 @@ export async function registerWithBackend(data: {
 }
 
 
-export const STORAGE_KEY_DELETION_REQUESTS = "datanarrator_account_deletion_requests";
 export const EVENT_DELETION_REQUESTS_CHANGED = "datanarrator_deletion_requests_changed";
-
-export interface AccountDeletionRequest {
-  id: string;
-  username: string;
-  userDisplayName: string;
-  email: string;
-  reason: string;
-  requestedAt: string;
-  status: "pending" | "approved" | "rejected";
-}
-
-export function getAccountDeletionRequests(): AccountDeletionRequest[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_DELETION_REQUESTS);
-    return raw ? JSON.parse(raw) : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-export function saveAccountDeletionRequests(requests: AccountDeletionRequest[]): void {
-  if (typeof window === "undefined") return;
-  try {
-    localStorage.setItem(STORAGE_KEY_DELETION_REQUESTS, JSON.stringify(requests));
-    window.dispatchEvent(new Event(EVENT_DELETION_REQUESTS_CHANGED));
-    window.dispatchEvent(new Event("storage"));
-  } catch (e) {
-    // ignore
-  }
-}
-
-export function getPendingDeletionRequest(username: string): AccountDeletionRequest | null {
-  const all = getAccountDeletionRequests();
-  return all.find((r) => r.username.toLowerCase() === username.toLowerCase() && r.status === "pending") || null;
-}
-
-export function submitAccountDeletionRequest(data: {
-  username: string;
-  userDisplayName: string;
-  email: string;
-  reason: string;
-}): AccountDeletionRequest {
-  const requests = getAccountDeletionRequests();
-  const filtered = requests.filter((r) => r.username.toLowerCase() !== data.username.toLowerCase());
-  const newReq: AccountDeletionRequest = {
-    id: `del-req-${Date.now()}`,
-    username: data.username,
-    userDisplayName: data.userDisplayName,
-    email: data.email,
-    reason: data.reason || "User requested account closure",
-    requestedAt: new Date().toISOString(),
-    status: "pending",
-  };
-  filtered.unshift(newReq);
-  saveAccountDeletionRequests(filtered);
-
-  try {
-    const rawUsers = localStorage.getItem("datanarrator_admin_managed_users");
-    if (rawUsers) {
-      const users = JSON.parse(rawUsers);
-      const updatedUsers = users.map((u: any) =>
-        u.username.toLowerCase() === data.username.toLowerCase()
-          ? { ...u, status: "deletion_requested", deletionReason: newReq.reason, deletionRequestedAt: newReq.requestedAt }
-          : u
-      );
-      localStorage.setItem("datanarrator_admin_managed_users", JSON.stringify(updatedUsers));
-    }
-  } catch (e) {
-    // ignore
-  }
-
-  return newReq;
-}
-
-export function cancelAccountDeletionRequest(username: string): void {
-  const requests = getAccountDeletionRequests();
-  const updated = requests.filter((r) => r.username.toLowerCase() !== username.toLowerCase());
-  saveAccountDeletionRequests(updated);
-
-  try {
-    const rawUsers = localStorage.getItem("datanarrator_admin_managed_users");
-    if (rawUsers) {
-      const users = JSON.parse(rawUsers);
-      const updatedUsers = users.map((u: any) =>
-        u.username.toLowerCase() === username.toLowerCase()
-          ? { ...u, status: "active", deletionReason: undefined, deletionRequestedAt: undefined }
-          : u
-      );
-      localStorage.setItem("datanarrator_admin_managed_users", JSON.stringify(updatedUsers));
-    }
-  } catch (e) {
-    // ignore
-  }
-}
-
-export function approveAccountDeletionRequest(username: string): void {
-  const requests = getAccountDeletionRequests();
-  const updated = requests.map((r) =>
-    r.username.toLowerCase() === username.toLowerCase() ? { ...r, status: "approved" as const } : r
-  );
-  saveAccountDeletionRequests(updated);
-
-  try {
-    const rawUsers = localStorage.getItem("datanarrator_admin_managed_users");
-    if (rawUsers) {
-      const users = JSON.parse(rawUsers);
-      const updatedUsers = users.filter((u: any) => u.username.toLowerCase() !== username.toLowerCase());
-      localStorage.setItem("datanarrator_admin_managed_users", JSON.stringify(updatedUsers));
-    }
-  } catch (e) {
-    // ignore
-  }
-
-  const currentProfile = getStoredUserProfile();
-  if (currentProfile.username.toLowerCase() === username.toLowerCase()) {
-    logout();
-  }
-}
-
-export function rejectAccountDeletionRequest(username: string): void {
-  const requests = getAccountDeletionRequests();
-  const updated = requests.filter((r) => r.username.toLowerCase() !== username.toLowerCase());
-  saveAccountDeletionRequests(updated);
-
-  try {
-    const rawUsers = localStorage.getItem("datanarrator_admin_managed_users");
-    if (rawUsers) {
-      const users = JSON.parse(rawUsers);
-      const updatedUsers = users.map((u: any) =>
-        u.username.toLowerCase() === username.toLowerCase()
-          ? { ...u, status: "active", deletionReason: undefined, deletionRequestedAt: undefined }
-          : u
-      );
-      localStorage.setItem("datanarrator_admin_managed_users", JSON.stringify(updatedUsers));
-    }
-  } catch (e) {
-    // ignore
-  }
-}
-
-export function userDeleteAccount(profile: UserProfile): void {
-  submitAccountDeletionRequest({
-    username: profile.username,
-    userDisplayName: profile.displayName || profile.username,
-    email: profile.email || "user@example.com",
-    reason: "User permanently deleted account from settings",
-  });
-  logout();
-}
-
 
 export function login(): void {
   setLoggedIn(true);
@@ -314,6 +171,7 @@ export function useAuth() {
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   useEffect(() => {
+    let disposed = false;
     let expiry: ReturnType<typeof setTimeout> | undefined;
     const expireSession = () => setLoggedIn(false);
     const handleAuthChange = () => {
@@ -330,16 +188,39 @@ export function useAuth() {
           }
           expiry = setTimeout(expireSession, remaining);
           if (checkedToken !== token) {
-            checkedToken = token;
-            settingsApi.getProfile().catch((error) => {
-              if (getToken() === token && error instanceof ApiError && error.status === 404) expireSession();
+            if (profileCheck?.token !== token) {
+              const promise = settingsApi.getProfile().then(({ profile: actual }) => {
+                if (getToken() !== token) return;
+                checkedToken = token;
+                saveStoredUserProfile({
+                  displayName: actual.display_name, username: actual.username,
+                  email: actual.email, role: actual.role,
+                });
+              }).catch((error) => {
+                if (getToken() === token && error instanceof ApiError && [401, 404, 422].includes(error.status)) {
+                  expireSession();
+                }
+              }).finally(() => {
+                if (profileCheck?.token === token) profileCheck = null;
+              });
+              profileCheck = { token, promise };
+            }
+            setIsLoading(true);
+            profileCheck.promise.then(() => {
+              if (!disposed && getToken() === token) {
+                setProfileState(getStoredUserProfile());
+                setIsLoading(false);
+              }
             });
+          } else {
+            setIsLoading(false);
           }
         } catch {
           expireSession();
           return;
         }
       }
+      if (!loggedIn) setIsLoading(false);
       setIsLoggedInState(loggedIn);
       setProfileState(loggedIn ? getStoredUserProfile() : EMPTY_PROFILE);
     };
@@ -348,9 +229,9 @@ export function useAuth() {
     window.addEventListener("storage", handleAuthChange);
     window.addEventListener("datanarrator_session_expired", expireSession);
     handleAuthChange();
-    setIsLoading(false);
 
     return () => {
+      disposed = true;
       window.removeEventListener(EVENT_AUTH_CHANGED, handleAuthChange);
       window.removeEventListener("storage", handleAuthChange);
       window.removeEventListener("datanarrator_session_expired", expireSession);
@@ -358,7 +239,7 @@ export function useAuth() {
     };
   }, []);
 
-  const isAdmin = isLoggedIn && profile.role === "admin";
+  const isAdmin = isLoggedIn && !isLoading && checkedToken === getToken() && isAdminRole(profile.role);
 
   return {
     isLoggedIn,
